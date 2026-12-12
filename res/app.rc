@@ -1,0 +1,82 @@
+#include <windows.h>
+
+/* 应用程序清单：启用 ComCtl32 v6 视觉样式 + DPI 感知 */
+1 24 "app.manifest"
+
+/* 程序图标（资源 ID 1，多尺寸 16~256） */
+1 ICON "app.ico"
+
+/* 整窗界面底图（1942x1214）。打包进 exe，运行时直接从内存解码，
+   不再依赖 exe 同目录的 skin\full.png，也省掉一次磁盘读取 */
+
+/* 版本信息 */
+1 VERSIONINFO
+FILEVERSION 6,0,0,0
+PRODUCTVERSION 6,0,0,0
+FILEFLAGSMASK 0x3fL
+FILEFLAGS 0x0L
+FILEOS 0x40004L
+FILETYPE 0x1L
+FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "080404B0"
+        BEGIN
+            VALUE "CompanyName", "ClamAV Guard Project"
+            VALUE "FileDescription", "ClamAV Guard - Antivirus Frontend"
+            VALUE "FileVersion", "6.0.0.0"
+            VALUE "InternalName", "ClamAVGuard"
+            VALUE "LegalCopyright", "Copyright (c) 2026 ClamAV Guard Project. Licensed under the MIT License."
+            VALUE "OriginalFilename", "ClamAVGuard.exe"
+            VALUE "ProductName", "ClamAV Guard"
+            VALUE "ProductVersion", "6.0.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x804, 1200
+    END
+END
+
+/* 整窗界面底图，打包进 exe（RCDATA），运行时直接从内存解码，不依赖 skin 目录 */
+1000 10 "..\\skin\\full.png"
+
+/* 其余界面贴图同样打包（ID = 2000 + SkinId），程序内按需懒加载 */
+2000 10 "..\\skin\\titlebar.png"
+2001 10 "..\\skin\\panel.png"
+2002 10 "..\\skin\\band.png"
+2003 10 "..\\skin\\row-normal.png"
+2004 10 "..\\skin\\row-down.png"
+2005 10 "..\\skin\\big-normal.png"
+2006 10 "..\\skin\\big-down.png"
+2007 10 "..\\skin\\small-normal.png"
+2008 10 "..\\skin\\small-down.png"
+2009 10 "..\\skin\\tab-active.png"
+2010 10 "..\\skin\\tab-normal.png"
+2011 10 "..\\skin\\art.png"
+2012 10 "..\\skin\\toparea.png"
+2014 10 "..\\skin\\badge-on.png"
+2015 10 "..\\skin\\badge-off.png"
+/* 扫描中的旋转放大镜（取自"查杀病毒木马"大按钮上的放大镜，已抠成半透明） */
+2016 10 "..\\skin\\spinner.png"
+/* 关闭自启动时：书本上那束绿叶的红色版本（与底图同位置同尺寸，只在关闭态覆盖绘制） */
+2017 10 "..\\skin\\leaf-red.png"
+/* 升级病毒库时：屏幕上层叠上浮的蓝色向上箭头 */
+2018 10 "..\\skin\\arrow-up.png"
+/* 大按钮周边的白色霓虹亮边（悬停时才覆盖绘制，默认状态底图里没有白光） */
+2019 10 "..\\skin\\btn-glow.png"
+/* 行按钮悬停：六个图标放大 8% 且边缘羽化的小图（贴着图标原位绘制，做"浮起"效果） */
+2020 10 "..\\skin\\lift-pc.png"
+2021 10 "..\\skin\\lift-doc.png"
+2022 10 "..\\skin\\lift-mem.png"
+2023 10 "..\\skin\\lift-cus.png"
+2024 10 "..\\skin\\lift-upd.png"
+2025 10 "..\\skin\\lift-stop.png"
+/* 顶部页签悬停：掠过页签表面的一道柔光（带透明通道，横向滑动绘制） */
+2026 10 "..\\skin\\tab-sheen.png"
+/* 大按钮悬停：左侧放大镜图标放大版（只含图标透明通道，无背景） */
+2027 10 "..\\skin\\lift-mag.png"
+/* 右侧插画徽章悬停：绿对勾/红叉两种状态各一张放大 + 边缘羽化版（贴回原位，做"浮起"效果） */
+2028 10 "..\\skin\\lift-badge-on.png"
+2029 10 "..\\skin\\lift-badge-off.png"

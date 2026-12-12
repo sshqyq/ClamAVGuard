@@ -1,0 +1,1324 @@
+/* scan.cpp : 扫描任务、输出解析、威胁处理、隔离区、版本探测 */
+#include "app.h"
+#include <tlhelp32.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <winver.h>
+
+#ifndef TH32CS_SNAPMODULE32
+#define TH32CS_SNAPMODULE32 0x00000010
+#endif
+
+ScanStats g_scan;
+std::vector<ThreatItem> g_threats;
+
+static int s_jobKind = 0;   /* 1=扫描 2=升级 */
+
+/* 全面查杀：第 1 步（内存检查）结束后自动接第 2 步（全盘）。
+   中途被用户停止或任务出错时置 false，就不再往下走。 */
+static bool s_chainAfterMem = false;
+/* 链式扫描时，上一步已经扫过的文件数（"Scanned files:" 是赋值不是累加，用它在解析时补基数） */
+static int  s_baseScanned = 0;
+
+/* ---------------- 运行日志：逐文件 / 逐进程明细 ----------------
+   s_fileLogCount 控制明细条数，超上限后只记威胁与结论，避免日志被
+   全盘扫描的几十万行撑爆（界面与日志文件都会变慢）。
+   s_allProc* 保存"进程映像路径 -> 进程名 (PID)"，s_proc* 只保留本次
+   真正要扫的那些映像。 */
+static int  s_fileLogCount = 0;
+static bool s_fileLogCapped = false;
+static const int kFileLogMax = 5000;
+
+static std::vector<std::wstring> s_allProcPath;
+static std::vector<std::wstring> s_allProcDesc;
+static std::vector<std::wstring> s_procPath;
+static std::vector<std::wstring> s_procDesc;
+
+/* 内存扫描用：把进程映像路径去重收集（大小写不敏感） */
+static void MemoryAddImage(std::vector<std::wstring>& v, const std::wstring& p)
+{
+    if (p.empty()) return;
+    size_t a = 0, b = p.size();
+    while (a < b && p[a] == L'"') a++;
+    while (b > a && (p[b - 1] == L'"' || p[b - 1] == L'\r' || p[b - 1] == L'\n')) b--;
+    std::wstring path = p.substr(a, b - a);
+    if (path.empty()) return;
+
+    for (size_t i = 0; i < v.size(); i++)
+        if (lstrcmpiW(v[i].c_str(), path.c_str()) == 0) return;
+    v.push_back(path);
+}
+
+/* ==================================================================
+   小工具
+   ================================================================== */
+std::wstring Win32ErrText(DWORD code)
+{
+    wchar_t* buf = NULL;
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_ALLOCATE_BUFFER | FORMAT_MESSAGE_FROM_SYSTEM |
+                             FORMAT_MESSAGE_IGNORE_INSERTS, NULL, code, 0, (LPWSTR)&buf, 0, NULL);
+    std::wstring out;
+    if (n && buf)
+    {
+        out.assign(buf, n);
+        out = TrimW(out);
+    }
+    LocalFree(buf);
+    if (out.empty()) out = LS(L"错误码 ", L"Error code ") + WInt((int)code);
+    return out;
+}
+
+static std::wstring EscapeRegex(const std::wstring& s)
+{
+    std::wstring r;
+    for (size_t i = 0; i < s.size(); i++)
+    {
+        wchar_t c = s[i];
+        if (c == L'\\') { r += L"[\\\\/]"; continue; }
+        if (c == L'/' ) { r += L"[\\\\/]"; continue; }
+        if (c == L'.' || c == L'+' || c == L'(' || c == L')' || c == L'[' || c == L']' ||
+            c == L'{' || c == L'}' || c == L'^' || c == L'$' || c == L'|' || c == L'?' || c == L'*')
+            r += L'\\';
+        r += c;
+    }
+    return r;
+}
+
+/* ==================================================================
+   逐文件结果行解析
+   ================================================================== */
+/* 运行日志里的进程名只显示英文字符：中文等非 ASCII 字符一律换成空格再压紧。
+   过滤后只剩扩展名（“微信.exe” 变成 “.exe”）或什么都不剩时，用 unknown.exe 兜底，
+   避免日志里出现半个空名字。 */
+static std::wstring AsciiProcName(const std::wstring& s)
+{
+    std::wstring t;
+    bool sp = false;
+    for (size_t i = 0; i < s.size(); i++)
+    {
+        wchar_t c = s[i];
+        if (c > 0x20 && c < 0x7F)
+        {
+            t += c;
+            sp = false;
+        }
+        else if (!sp && !t.empty())
+        {
+            t += L' ';
+            sp = true;
+        }
+    }
+    while (!t.empty() && t[t.size() - 1] == L' ') t.erase(t.size() - 1);
+
+    size_t dot = t.rfind(L'.');
+    std::wstring stem = (dot == std::wstring::npos) ? t : t.substr(0, dot);
+    while (!stem.empty() && stem[stem.size() - 1] == L' ') stem.erase(stem.size() - 1);
+    if (stem.empty())
+        t = (dot == std::wstring::npos) ? L"unknown.exe" : (L"unknown" + t.substr(dot));
+    return t;
+}
+
+static bool ProcDescOf(const std::wstring& path, std::wstring& desc)
+{
+    for (size_t i = 0; i < s_procPath.size(); i++)
+    {
+        if (lstrcmpiW(s_procPath[i].c_str(), path.c_str()) == 0)
+        {
+            desc = s_procDesc[i];
+            return true;
+        }
+    }
+    return false;
+}
+
+/* <path>: OK / <path>: <错误> / <path>: <病毒名> FOUND
+   用"含路径分隔符"来区分文件结果行与 "Scanned files: 12" 这类汇总行 */
+static bool TryFileResultLine(const std::wstring& t)
+{
+    size_t p = t.rfind(L": ");
+    if (p == std::wstring::npos || p < 2) return false;
+
+    std::wstring file = t.substr(0, p);
+    if (file.find(L'\\') == std::wstring::npos && file.find(L'/') == std::wstring::npos)
+        return false;
+
+    std::wstring verdict = TrimW(t.substr(p + 2));
+    if (verdict.empty()) return false;
+
+    std::wstring pd;
+    bool isProc = ProcDescOf(file, pd);
+
+    if (EndsWithW(verdict, L"FOUND"))
+    {
+        std::wstring name = TrimW(verdict.substr(0, verdict.size() - 5));
+        ThreatItem it;
+        it.file = file;
+        it.name = name;
+        it.action = L"";
+        it.row = GetThreatRowCount();
+        g_threats.push_back(it);
+        AddThreatRow(g_threats[g_threats.size() - 1]);
+        g_scan.infectedFiles = (int)g_threats.size();
+        LogLine(LS(L"[威胁] ", L"[Threat] ") + name + L"  " +
+                (isProc ? (pd + L"  ") : L"") + file);
+        return true;
+    }
+
+    if (s_fileLogCount < kFileLogMax)
+    {
+        s_fileLogCount++;
+        if (isProc)
+            LogLine(LS(L"[进程] ", L"[Process] ") + pd + L"  " + file);
+        else if (verdict == L"OK")
+            LogLine(LS(L"[正常] ", L"[OK] ") + file);
+        else
+            LogLine(LS(L"[注意] ", L"[Note] ") + file + L" - " + verdict);
+    }
+    else if (!s_fileLogCapped)
+    {
+        s_fileLogCapped = true;
+        LogLine(LS(L"[提示] 文件明细已记录 ", L"[Info] File details logged: ") + WInt(s_fileLogCount) +
+                LS(L" 条，其余不再逐条列出，最终数量见扫描汇总。", L" entries; the rest are not listed individually. See the scan summary."));
+    }
+    return true;
+}
+
+/* ==================================================================
+   命令行构造
+   ================================================================== */
+static std::wstring BuildScanArgs(const std::vector<std::wstring>& targets)
+{
+    std::wstring a;
+    a += L"--database=\"" + g_cfg.dbDir + L"\"";
+    /* 不再加 --infected：需要把引擎逐个扫描的文件结果都写进运行日志 */
+    if (g_cfg.recursive) a += L" -r";
+    if (g_cfg.heuristic) a += L" --heuristic-alerts";
+    if (g_cfg.detectPua) a += L" --detect-pua";
+    if (g_cfg.maxFileSizeMB > 0) a += L" --max-filesize=" + WInt(g_cfg.maxFileSizeMB) + L"M";
+    for (size_t i = 0; i < g_cfg.excludeDirs.size(); i++)
+        a += L" --exclude-dir=\"" + EscapeRegex(g_cfg.excludeDirs[i]) + L"\"";
+    for (size_t i = 0; i < targets.size(); i++)
+        a += L" " + QuoteArgW(targets[i]);
+    return a;
+}
+
+/* ==================================================================
+   启动扫描
+   ================================================================== */
+static bool CheckClamscan()
+{
+    if (FileExistsW(g_cfg.clamscanPath)) return true;
+    std::wstring msg = LS(L"未找到 clamscan.exe：\n\n", L"clamscan.exe was not found:\n\n") + g_cfg.clamscanPath +
+                       LS(L"\n\n是否现在设置 ClamAV 路径？", L"\n\nSet the ClamAV path now?");
+    if (ShowConfirm(g_hMain, LS(L"未找到 clamscan", L"clamscan not found"), msg, LS(L"去设置…", L"Open settings..."), LS(L"取消", L"Cancel")))
+        ShowSettingsDialog(g_hMain);
+    return FileExistsW(g_cfg.clamscanPath);
+}
+
+/* chain = true 表示"接着上一步继续扫"：不清空威胁列表、不清日志、统计继续累加 */
+static void StartScan(int mode, const std::wstring& desc, const std::vector<std::wstring>& targets,
+                      const std::wstring& fileList = std::wstring(), bool chain = false)
+{
+    if (!chain && JobRunning())
+    {
+        ShowNotice(g_hMain, LS(L"任务进行中", L"Task in progress"), LS(L"当前有任务正在运行，请先停止任务。", L"Another task is running. Stop it first."), false);
+        return;
+    }
+    if (!chain && NoticeActive()) return;
+    if (!CheckClamscan()) return;
+    if (targets.empty() && fileList.empty()) return;
+
+    if (!DirExistsW(g_cfg.dbDir) || !FileExistsW(JoinPath(g_cfg.dbDir, L"daily.cld")))
+    {
+        if (!FileExistsW(JoinPath(g_cfg.dbDir, L"daily.cvd")) &&
+            !FileExistsW(JoinPath(g_cfg.dbDir, L"main.cvd")) &&
+            !FileExistsW(JoinPath(g_cfg.dbDir, L"main.cld")))
+        {
+            if (ShowConfirm(g_hMain, LS(L"缺少病毒库", L"Virus database missing"),
+                            LS(L"病毒库目录中还没有病毒库文件，扫描将失败。\n是否先升级病毒库？", L"No virus database files were found. The scan would fail.\nUpdate the database first?"),
+                            LS(L"先升级病毒库", L"Update first"), LS(L"仍然继续", L"Continue anyway")))
+            {
+                UpdateDatabase();
+                return;
+            }
+        }
+    }
+
+    g_scan.running = true;
+    g_scan.mode = mode;
+    g_scan.target = desc;
+
+    /* 逐文件明细重新计数；非内存扫描时清掉进程映射 */
+    s_fileLogCount = 0;
+    s_fileLogCapped = false;
+    if (mode != 6)
+    {
+        s_procPath.clear();
+        s_procDesc.clear();
+    }
+
+    s_jobKind = 1;
+    if (chain)
+    {
+        /* 第 2 步：保留第 1 步的威胁清单与已扫文件数，用时按总时长算 */
+        s_baseScanned = g_scan.scannedFiles;
+        LogLine(L"");
+        LogLine(LS(L"==== 继续下一步 ====", L"==== Next step ===="));
+    }
+    else
+    {
+        g_threats.clear();
+        ClearThreats();
+        g_scan.scannedFiles = 0;
+        g_scan.infectedFiles = 0;
+        g_scan.errorCount = 0;
+        g_scan.knownViruses = 0;
+        g_scan.startTick = GetTickCount();
+        g_scan.lastSummary.clear();
+        s_baseScanned = 0;
+        LogBeginSession(desc);
+        LogLine(LS(L"==== 开始扫描 ====", L"==== Scan started ===="));
+    }
+    LogLine(LS(L"目标：", L"Target: ") + desc);
+    std::wstring args = BuildScanArgs(targets);
+    if (!fileList.empty()) args += L" --file-list=\"" + fileList + L"\"";
+    LogLine(LS(L"参数：", L"Arguments: ") + args);
+
+    /* 与 clamscan 启动时打印的信息对齐：先把引擎 / 病毒库版本写进运行日志 */
+    LoadOfflineVerInfo();
+    std::wstring eng = g_scan.engine.empty() ? g_cfg.cacheEngine : g_scan.engine;
+    std::wstring sig = g_scan.sigs.empty() ? g_cfg.cacheSigs : g_scan.sigs;
+    std::wstring dat = g_scan.sigDate.empty() ? g_cfg.cacheSigDate : g_scan.sigDate;
+    if (!dat.empty()) dat = DateCn(dat);
+    if (eng.empty()) eng = L"-";
+    if (sig.empty()) sig = L"-";
+    if (dat.empty()) dat = L"-";
+    if (!g_cfg.cacheKnown.empty()) sig += LS(L"（", L" (") + g_cfg.cacheKnown + LS(L" 条特征）", L" signatures)");
+    LogLine(LS(L"引擎版本：", L"Engine version: ") + eng);
+    LogLine(LS(L"病毒库版本：", L"Virus DB version: ") + sig);
+    LogLine(LS(L"病毒库更新时间：", L"Virus DB updated: ") + dat);
+
+    /* 内存查杀：先把这次要检查的进程（名字 + PID + 映像路径）写进日志 */
+    if (mode == 6 && !s_procPath.empty())
+    {
+        LogLine(LS(L"---- 本次检查的进程映像（", L"---- Process images checked (") + WInt((int)s_procPath.size()) + LS(L" 个）----", L") ----"));
+        for (size_t i = 0; i < s_procPath.size(); i++)
+            LogLine(LS(L"[进程] ", L"[Process] ") + s_procDesc[i] + L"  " + s_procPath[i]);
+        LogLine(LS(L"---- 以下为引擎逐个文件的扫描结果 ----", L"---- Per-file scan results from the engine ----"));
+    }
+
+    SetBusy(true);
+    if (!StartJob(g_cfg.clamscanPath, args))
+    {
+        LogLine(LS(L"[错误] 无法启动 clamscan.exe，请检查路径与权限。", L"[Error] Cannot start clamscan.exe. Check the path and permissions."));
+        g_scan.running = false;
+        s_jobKind = 0;
+        SetBusy(false);
+    }
+}
+
+void ScanQuick()
+{
+    std::vector<std::wstring> t;
+    std::wstring up = GetEnvW(L"USERPROFILE");
+    if (!up.empty())
+    {
+        const wchar_t* subs[] = { L"Desktop", L"Downloads", L"Documents", L"Pictures" };
+        for (int i = 0; i < 4; i++)
+        {
+            std::wstring d = JoinPath(up, subs[i]);
+            if (DirExistsW(d)) t.push_back(d);
+        }
+    }
+    std::wstring tmp = GetEnvW(L"TEMP");
+    if (!tmp.empty() && DirExistsW(tmp)) t.push_back(tmp);
+    if (t.empty()) t.push_back(up);
+    StartScan(1, LS(L"快速扫描（用户常用目录）", L"Quick scan (common user folders)"), t);
+}
+
+/* 枚举运行中进程的映像文件，写成 clamscan 的 --file-list（UTF-8，一行一个）。
+   返回 false 只表示"取不到/写不了"这类硬错误（errMsg 是给用户看的原因）；
+   返回 true 但 targetCount == 0 表示过滤之后没有可扫的文件，由调用方决定怎么提示。 */
+static bool BuildMemImageList(std::wstring& listFile, int& procCount, int& imgCount,
+                              int& targetCount, int& skipSys, int& skipBig,
+                              std::wstring& errMsg)
+{
+    listFile.clear();
+    procCount = imgCount = targetCount = skipSys = skipBig = 0;
+    errMsg.clear();
+
+    /* QueryFullProcessImageNameW 是 Vista 之后才有的，动态取，取不到就只靠模块快照 */
+    typedef BOOL (WINAPI *PFN_QFIN)(HANDLE, DWORD, LPWSTR, PDWORD);
+    static PFN_QFIN pQFIN = NULL;
+    if (!pQFIN)
+    {
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (k32) pQFIN = (PFN_QFIN)GetProcAddress(k32, "QueryFullProcessImageNameW");
+    }
+#ifndef PROCESS_QUERY_LIMITED_INFORMATION
+#define PROCESS_QUERY_LIMITED_INFORMATION 0x1000
+#endif
+
+    std::vector<std::wstring> images;   /* 去重后的进程映像文件 */
+    s_allProcPath.clear();
+    s_allProcDesc.clear();
+    s_procPath.clear();
+    s_procDesc.clear();
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE)
+    {
+        errMsg = LS(L"无法枚举运行中的进程，请以管理员身份重试。", L"Cannot enumerate running processes. Try running as administrator.");
+        return false;
+    }
+
+    PROCESSENTRY32W pe;
+    ZeroMemory(&pe, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe))
+    {
+        do
+        {
+            DWORD pid = pe.th32ProcessID;
+            if (pid == 0 || pid == 4) continue;
+            procCount++;
+
+            /* 1) 进程主映像：可跨 32/64 位拿到完整路径 */
+            if (pQFIN)
+            {
+                HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                if (hp)
+                {
+                    wchar_t buf[MAX_PATH * 2];
+                    DWORD sz = MAX_PATH * 2 - 1;
+                    buf[0] = 0;
+                    if (pQFIN(hp, 0, buf, &sz) && buf[0])
+                    {
+                        std::wstring img(buf);
+                        MemoryAddImage(images, img);
+                        /* 记下"路径 -> 进程名 (PID)"，供运行日志展示 */
+                        s_allProcPath.push_back(img);
+                        s_allProcDesc.push_back(AsciiProcName(pe.szExeFile) +
+                                                L" (PID " + WInt((int)pid) + L")");
+                    }
+                    CloseHandle(hp);
+                }
+            }
+
+            /* 2) 已加载模块（同位数进程可拿到全部 DLL，跨位数会失败，忽略即可） */
+            HANDLE ms = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+            if (ms != INVALID_HANDLE_VALUE)
+            {
+                MODULEENTRY32W me;
+                ZeroMemory(&me, sizeof(me));
+                me.dwSize = sizeof(me);
+                if (Module32FirstW(ms, &me))
+                {
+                    do
+                    {
+                        MemoryAddImage(images, std::wstring(me.szExePath));
+                    } while (Module32NextW(ms, &me));
+                }
+                CloseHandle(ms);
+            }
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+
+    if (images.empty())
+    {
+        errMsg = LS(L"没有取到任何进程映像，请以管理员身份运行本程序后再试。", L"No process images were collected. Run this program as administrator and try again.");
+        return false;
+    }
+    imgCount = (int)images.size();
+
+    /* 过滤：跳过 Windows 系统目录里的模块（已受系统保护、扫起来极慢），
+       再跳过体积过大的单体（大软件的主程序几百 MB，扫一个就要几十秒） */
+    std::wstring sysRoot = GetEnvW(L"WINDIR");
+    if (sysRoot.empty()) sysRoot = L"C:\\Windows";
+    const unsigned __int64 kMaxPerFile = 32ULL * 1024ULL * 1024ULL;
+
+    std::vector<std::wstring> targets;
+    for (size_t i = 0; i < images.size(); i++)
+    {
+        if (!sysRoot.empty() && images[i].size() > sysRoot.size() &&
+            lstrcmpiW(images[i].substr(0, sysRoot.size()).c_str(), sysRoot.c_str()) == 0)
+        {
+            skipSys++;
+            continue;
+        }
+        unsigned __int64 sz = 0;
+        if (!FileSizeW(images[i], &sz)) sz = 0;
+        if (sz > kMaxPerFile) { skipBig++; continue; }
+        targets.push_back(images[i]);
+    }
+    targetCount = (int)targets.size();
+    if (targets.empty()) return true;
+
+    /* 只保留真正要扫的映像对应的进程信息，日志里不会列出被跳过的系统模块 */
+    for (size_t i = 0; i < targets.size(); i++)
+    {
+        for (size_t j = 0; j < s_allProcPath.size(); j++)
+        {
+            if (lstrcmpiW(s_allProcPath[j].c_str(), targets[i].c_str()) == 0)
+            {
+                s_procPath.push_back(targets[i]);
+                s_procDesc.push_back(s_allProcDesc[j]);
+                break;
+            }
+        }
+    }
+
+    /* 写成 clamscan 的 --file-list（UTF-8，一行一个） */
+    std::wstring lf = JoinPath(GetEnvW(L"TEMP"), L"ClamAVGuard_mem.txt");
+    std::string buf;
+    for (size_t i = 0; i < targets.size(); i++)
+    {
+        buf += WideToUtf8(targets[i]);
+        buf += "\r\n";
+    }
+    if (!WriteFileBytes(lf, buf))
+    {
+        errMsg = LS(L"写入进程清单失败，请检查临时目录权限。", L"Cannot write the process list. Check permissions on the temp folder.");
+        return false;
+    }
+    listFile = lf;
+    return true;
+}
+
+static std::wstring MemDescPrefix(int procCount, int imgCount, int targetCount, int skipSys, int skipBig)
+{
+    return WInt(procCount) + LS(L" 个进程，取到 ", L" processes, ") + WInt(imgCount) + LS(L" 个映像，待扫 ", L" images, to scan ") +
+           WInt(targetCount) + LS(L" 个（跳过系统模块 ", L" (skipped system modules: ") + WInt(skipSys) +
+           LS(L" 个、超大文件 ", L", oversized files: ") + WInt(skipBig) + L")";
+}
+
+void ScanMemory()
+{
+    if (JobRunning())
+    {
+        ShowNotice(g_hMain, LS(L"任务进行中", L"Task in progress"), LS(L"当前有任务正在运行，请先停止任务。", L"Another task is running. Stop it first."), false);
+        return;
+    }
+    if (!CheckClamscan()) return;
+
+    std::wstring listFile, err;
+    int procCount = 0, imgCount = 0, targetCount = 0, skipSys = 0, skipBig = 0;
+    if (!BuildMemImageList(listFile, procCount, imgCount, targetCount, skipSys, skipBig, err))
+    {
+        ShowNotice(g_hMain, LS(L"内存查杀", L"Memory scan"), err, true);
+        return;
+    }
+    if (targetCount == 0)
+    {
+        ShowNotice(g_hMain, LS(L"内存查杀", L"Memory scan"), LS(L"过滤后没有需要扫描的进程映像。", L"No process images left to scan after filtering."), false);
+        return;
+    }
+
+    std::wstring desc = LSW(L"扫描内存：", L"Memory scan: ") + MemDescPrefix(procCount, imgCount, targetCount, skipSys, skipBig);
+    std::vector<std::wstring> none;
+    StartScan(6, desc, none, listFile);
+}
+
+/* 一键全面查杀：第 1 步检查运行中的进程映像，结束后自动接着全盘扫描。
+   与"我的文档（快速扫描）"的区别就在这里——那个只扫用户目录和临时目录。 */
+void ScanAll()
+{
+    if (JobRunning())
+    {
+        ShowNotice(g_hMain, LS(L"任务进行中", L"Task in progress"), LS(L"当前有任务正在运行，请先停止任务。", L"Another task is running. Stop it first."), false);
+        return;
+    }
+    if (!CheckClamscan()) return;
+
+    std::vector<std::wstring> drives = FixedDrives();
+    if (drives.empty()) drives.push_back(L"C:\\");
+
+    std::wstring driveText;
+    for (size_t i = 0; i < drives.size(); i++)
+    {
+        if (i) driveText += L"  ";
+        driveText += drives[i];
+    }
+
+    std::wstring tip = LSW(L"全面查杀分两步执行：\n\n", L"The full scan runs in two steps:\n\n")
+                       + LS(L"1) 检查当前运行中的程序（进程映像）\n", L"1) Check running programs (process images)\n")
+                       + LS(L"2) 全盘扫描：", L"2) Scan all drives: ") + driveText + L"\n\n"
+                       + LS(L"整个过程可能持续较长时间（取决于磁盘容量和文件数量），", L"This can take a long time depending on disk size and file count. ")
+                       + LS(L"期间可以点「停止」中止。\n确定开始吗？", L"You can click Stop at any time.\nStart now?");
+    if (!ShowConfirm(g_hMain, LS(L"全面查杀", L"Full scan"), tip, LS(L"开始查杀", L"Start"), LS(L"取消", L"Cancel"))) return;
+
+    /* 先拿进程映像清单；取不到就退化成纯全盘，不影响第 2 步 */
+    std::wstring listFile, err;
+    int procCount = 0, imgCount = 0, targetCount = 0, skipSys = 0, skipBig = 0;
+    bool memOk = BuildMemImageList(listFile, procCount, imgCount, targetCount, skipSys, skipBig, err);
+    if (!memOk)
+    {
+        LogLine(LS(L"[全面查杀] 进程映像清单未取到（", L"[Full scan] Process image list unavailable (") + err + LS(L"），跳过第 1 步，直接全盘扫描。", L"), skipping step 1."));
+        listFile.clear();
+        targetCount = 0;
+    }
+
+    if (targetCount > 0)
+    {
+        s_chainAfterMem = true;
+        std::wstring desc = LSW(L"全面查杀 1/2：进程映像（", L"Full scan 1/2: process images (") +
+                            MemDescPrefix(procCount, imgCount, targetCount, skipSys, skipBig) + L")";
+        std::vector<std::wstring> none;
+        StartScan(6, desc, none, listFile);
+        if (!JobRunning() && !g_scan.running) s_chainAfterMem = false;   /* 没起来就别往下链 */
+    }
+    else
+    {
+        LogLine(LS(L"[全面查杀] 没有需要扫描的进程映像，直接全盘扫描。", L"[Full scan] No process images to scan; going to full disk scan."));
+        StartScan(2, LSW(L"全面查杀 2/2：全盘扫描（", L"Full scan 2/2: all drives (") + driveText + L")", drives);
+    }
+}
+
+void ScanFull()
+{
+    std::vector<std::wstring> t = FixedDrives();
+    if (t.empty()) t.push_back(L"C:\\");
+    std::wstring desc = LS(L"全盘扫描（", L"Full scan (");
+    for (size_t i = 0; i < t.size(); i++)
+    {
+        if (i) desc += L" ";
+        desc += t[i];
+    }
+    desc += L")";
+    if (!ShowConfirm(g_hMain, LS(L"全盘扫描", L"Full scan"),
+                     LS(L"全盘扫描可能持续较长时间（视磁盘容量和文件数量而定），确定开始吗？", L"A full scan can take a long time depending on disk size and file count. Start now?"),
+                     LS(L"开始扫描", L"Start scan"), LS(L"取消", L"Cancel"))) return;
+    StartScan(2, desc, t);
+}
+
+void ScanFolder(const std::wstring& dir)
+{
+    if (dir.empty()) return;
+    if (!DirExistsW(dir))
+    {
+        ShowNotice(g_hMain, LS(L"扫描目录", L"Scan folder"), LS(L"目录不存在。", L"The folder does not exist."), true);
+        return;
+    }
+    std::vector<std::wstring> t;
+    t.push_back(dir);
+    StartScan(3, LSW(L"自定义目录：", L"Custom folder: ") + dir, t);
+}
+
+void ScanFiles(const std::vector<std::wstring>& files)
+{
+    if (files.empty()) return;
+    std::wstring desc = (files.size() == 1) ? (LSW(L"单个文件：", L"Single file: ") + files[0])
+                                            : (LSW(L"多个文件（", L"Multiple files (") + WInt((int)files.size()) + LS(L" 个）", L")"));
+    StartScan(4, desc, files);
+}
+
+/* ==================================================================
+   升级病毒库
+   ================================================================== */
+void UpdateDatabase()
+{
+    /* 提示框开着的时候不要再起新任务：提示框的模态循环仍会派发托盘菜单消息，
+       否则用户点"确定"之后会发现又有一个升级在后台跑 */
+    if (NoticeActive()) return;
+    if (JobRunning())
+    {
+        if (!g_silentJob)
+            ShowNotice(g_hMain, LS(L"任务进行中", L"Task in progress"), LS(L"当前有任务正在运行，请先停止任务。", L"Another task is running. Stop it first."), false);
+        else
+            g_silentJob = false;
+        return;
+    }
+    if (!FileExistsW(g_cfg.freshclamPath))
+    {
+        if (g_silentJob)
+        {
+            LogLine(LS(L"[提示] 未找到 freshclam.exe，跳过启动时自动升级。", L"[Info] freshclam.exe not found; skipping startup update."));
+            g_silentJob = false;
+            return;
+        }
+        std::wstring msg = LS(L"未找到 freshclam.exe：\n\n", L"freshclam.exe was not found:\n\n") + g_cfg.freshclamPath +
+                           LS(L"\n\n是否现在设置 ClamAV 路径？", L"\n\nSet the ClamAV path now?");
+        if (ShowConfirm(g_hMain, LS(L"未找到 freshclam", L"freshclam not found"), msg, LS(L"去设置…", L"Open settings..."), LS(L"取消", L"Cancel")))
+            ShowSettingsDialog(g_hMain);
+        return;
+    }
+    if (!FileExistsW(g_cfg.freshclamConf)) EnsureFreshclamConf(false);
+    EnsureDirW(g_cfg.dbDir);
+
+    std::wstring args = L"--config=\"" + g_cfg.freshclamConf + L"\"";
+    args += L" --datadir=\"" + g_cfg.dbDir + L"\"";
+
+    g_scan.running = true;
+    g_scan.mode = 5;
+    g_scan.target = LS(L"升级病毒库", L"Update database");
+    g_scan.startTick = GetTickCount();
+    g_scan.errorCount = 0;   /* freshclam 输出的 ERROR / Can't 行计入这里，用来兜住"退出码 0 但其实失败" */
+    s_jobKind = 2;
+
+    LogBeginSession(LS(L"升级病毒库", L"Update database"));
+    LogLine(LS(L"==== 开始升级病毒库 ====", L"==== Database update started ===="));
+    LogLine(LS(L"参数：", L"Arguments: ") + args);
+    SetBusy(true);
+    if (!StartJob(g_cfg.freshclamPath, args))
+    {
+        LogLine(LS(L"[错误] 无法启动 freshclam.exe。", L"[Error] Cannot start freshclam.exe."));
+        g_scan.running = false;
+        s_jobKind = 0;
+        SetBusy(false);
+        /* 启动失败也要给用户一个明确的提示（启动时的静默升级除外） */
+        std::wstring msg = LS(L"无法启动 freshclam.exe，升级没有执行。\n\n程序路径：", L"Cannot start freshclam.exe; the update did not run.\n\nProgram path: ") +
+                           g_cfg.freshclamPath +
+                           LS(L"\n\n请检查文件是否存在、是否有执行权限，或到「工具 - 选项」里重新指定 ClamAV 路径。", L"\n\nCheck that the file exists and is executable, or set the ClamAV path again in Tools - Options.");
+        if (!g_silentJob)
+            ShowNotice(g_hMain, LS(L"病毒库升级未启动", L"Database update not started"), msg, true);
+        else
+            LogLine(LS(L"[静默升级] 无法启动 freshclam.exe，已跳过。", L"[Silent update] Cannot start freshclam.exe; skipped."));
+        g_silentJob = false;
+    }
+}
+
+void StopScan()
+{
+    if (!JobRunning()) return;
+    s_chainAfterMem = false;   /* 用户主动停止：全面查杀不要再自动接全盘 */
+    LogLine(LS(L"[用户操作] 正在停止任务……", L"[User] Stopping the task..."));
+    StopJob();
+}
+
+/* ==================================================================
+   输出解析
+   ================================================================== */
+static int ParseIntAfter(const std::wstring& s, size_t pos)
+{
+    while (pos < s.size() && (s[pos] == L' ' || s[pos] == L':')) pos++;
+    return _wtoi(s.c_str() + pos);
+}
+
+static void ParseFreshclamLine(const std::wstring& t)
+{
+    /* daily.cld updated (version: 27556, sigs: 1234567, f-level: 90, builder: xxx) */
+    size_t p = t.find(L"(version:");
+    if (p != std::wstring::npos)
+    {
+        int v = ParseIntAfter(t, p + 9);
+        if (v > 0) g_scan.sigs = WInt(v);
+    }
+    if (ContainsW(t, L"up to date")) g_scan.lastSummary = LS(L"病毒库已是最新", L"Virus database is up to date");
+    if (ContainsW(t, L"updated (version")) g_scan.lastSummary = LS(L"病毒库已更新", L"Virus database updated");
+    if (ContainsW(t, L"ERROR") || ContainsW(t, L"Can't")) g_scan.errorCount++;
+}
+
+/* ------------------------------------------------------------------
+   clamscan 启动时的进度行：
+   Loading:   10s, ETA:   0s [==============>] 3.63M/3.63M sigs
+   Compiling:  2s, ETA:   0s [==============>]    41/41 tasks
+   这些行用 \r 原地刷新，只把"进度跑满"的那一条写进运行日志
+   ------------------------------------------------------------------ */
+static bool ProgressDone(const std::wstring& t, const wchar_t* prefix,
+                         const wchar_t* unit, const wchar_t* label)
+{
+    size_t plen = wcslen(prefix);
+    size_t p = t.find(prefix);
+    if (p == std::wstring::npos) return false;
+    size_t u = t.find(unit, p + plen);
+    if (u == std::wstring::npos) return false;
+
+    std::wstring mid = t.substr(p + plen, u - p - plen);
+    std::wstring cnt = mid;
+    size_t br = mid.rfind(L']');
+    if (br != std::wstring::npos) cnt = mid.substr(br + 1);
+    cnt = TrimW(cnt);
+
+    size_t sl = cnt.find(L'/');
+    if (sl == std::wstring::npos) return false;
+    std::wstring a = TrimW(cnt.substr(0, sl));
+    std::wstring b = TrimW(cnt.substr(sl + 1));
+    if (a.empty() || b.empty() || a != b) return false;   /* 还没跑满 */
+
+    std::wstring dur;
+    size_t comma = mid.find(L',');
+    if (comma != std::wstring::npos) dur = TrimW(mid.substr(0, comma));
+
+    std::wstring msg = LSW(L"", L"") + label + LS(L"：", L": ") + a + L"/" + b;
+    if (!dur.empty()) msg += LS(L"（耗时 ", L" (") + dur + L")";
+    LogLine(msg);
+    return true;
+}
+
+/* 把 clamscan 输出里的常见英文行翻成中文（只用于显示，解析仍用原文） */
+static std::wstring TranslateClamLine(const std::wstring& raw)
+{
+    std::wstring t = TrimW(raw);
+    if (t.empty()) return raw;
+    /* 英文界面：直接显示 clamscan 原文 */
+    if (g_lang == LANG_EN) return raw;
+
+    struct Pair { const wchar_t* en; const wchar_t* cn; };
+    static const Pair map[] =
+    {
+        { L"----------- SCAN SUMMARY -----------", L"----------- 扫描结果汇总 -----------" },
+        { L"Known viruses:",        L"已知病毒特征：" },
+        { L"Engine version:",       L"引擎版本：" },
+        { L"Scanned directories:",  L"扫描目录数：" },
+        { L"Scanned files:",        L"已扫描文件：" },
+        { L"Infected files:",       L"感染文件：" },
+        { L"Data scanned:",         L"扫描数据量：" },
+        { L"Data read:",            L"读取数据量：" },
+        { L"Time:",                 L"耗时：" },
+        { L"Start Date:",           L"开始时间：" },
+        { L"End Date:",             L"结束时间：" },
+        { L"Total errors:",         L"错误数：" },
+    };
+    for (size_t i = 0; i < sizeof(map) / sizeof(map[0]); i++)
+    {
+        std::wstring k = map[i].en;
+        if (t.size() >= k.size() && t.substr(0, k.size()) == k)
+            return std::wstring(map[i].cn) + t.substr(k.size());
+    }
+
+    /* xxxx: OK / FOUND 行保持原样，方便和技术文档对照 */
+    return raw;
+}
+
+void OnOutputLine(const std::wstring& line)
+{
+    /* 先截住进度条，避免几十条半成品刷屏；跑满时记一条可读日志 */
+    if (ContainsW(line, L"Loading:") || ContainsW(line, L"Compiling:"))
+    {
+        if (!ProgressDone(line, L"Loading:", L"sigs", LS(L"病毒库加载", L"Loading virus database")))
+            ProgressDone(line, L"Compiling:", L"tasks", LS(L"引擎编译", L"Compiling engine"));
+        return;
+    }
+    std::wstring t = TrimW(line);
+    if (t.empty()) return;
+
+    /* 0) 逐文件结果（含进程映像）：/path/file: OK
+                                /path/file: Win.Test.EICAR_HDB-1 FOUND
+       这一行自己写日志（带 [扫描]/[进程]/[威胁] 前缀），不再走通用翻译 */
+    if (TryFileResultLine(t)) return;
+
+    LogLine(TranslateClamLine(line));
+
+    /* 2) 扫描统计 */
+    if (StartsWithW(t, L"Scanned files:"))     { g_scan.scannedFiles = s_baseScanned + ParseIntAfter(t, 14); return; }
+    if (StartsWithW(t, L"Infected files:"))    { int n = ParseIntAfter(t, 15); if (n > g_scan.infectedFiles) g_scan.infectedFiles = n; return; }
+    if (StartsWithW(t, L"Engine version:"))    { g_scan.engine = TrimW(t.substr(15)); return; }
+    if (StartsWithW(t, L"Known viruses:"))     { g_scan.knownViruses = ParseIntAfter(t, 14); return; }
+    if (StartsWithW(t, L"Total errors:"))      { g_scan.errorCount = ParseIntAfter(t, 13); return; }
+    if (StartsWithW(t, L"Data scanned:"))      { g_scan.lastSummary = TrimW(t); return; }
+    if (StartsWithW(t, L"Scanned directories:")) return;
+
+    /* 3) 错误 */
+    if (ContainsW(t, L"LibClamAV Error")) g_scan.errorCount++;
+
+    /* 4) freshclam */
+    if (s_jobKind == 2) ParseFreshclamLine(t);
+}
+
+/* ==================================================================
+   任务结束
+   ================================================================== */
+void ApplyThreatActions(int forceAction /* -1 = 用设置里的默认方式 */)
+{
+    int mode = (forceAction >= 0) ? forceAction : g_cfg.action;
+    for (size_t i = 0; i < g_threats.size(); i++)
+    {
+        if (!g_threats[i].action.empty()) continue;
+        std::wstring act;
+        if (mode == 1)
+        {
+            std::wstring err;
+            if (QuarantineFile(g_threats[i].file, g_threats[i].name, err)) act = LS(L"已隔离", L"Quarantined");
+            else act = LSW(L"隔离失败：", L"Quarantine failed: ") + err;
+        }
+        else if (mode == 2)
+        {
+            if (DeleteFileW(g_threats[i].file.c_str())) act = LS(L"已删除", L"Deleted");
+            else act = LSW(L"删除失败：", L"Delete failed: ") + Win32ErrText(GetLastError());
+        }
+        else act = LS(L"仅报告", L"Reported");
+        g_threats[i].action = act;
+        UpdateThreatAction(g_threats[i].row, act);
+        if (act != LS(L"仅报告", L"Reported")) LogLine(LS(L"[处理] ", L"[Action] ") + g_threats[i].file + L" -> " + act);
+    }
+}
+
+void OnJobFinished(DWORD exitCode)
+{
+    bool wasScan = (s_jobKind == 1);
+    bool wasUpdate = (s_jobKind == 2);
+    s_jobKind = 0;
+    g_scan.running = false;
+    /* 升级结束的提示框弹出期间，右下角的箭头动画继续播放，
+       等用户点掉提示框再收工（见下面 wasUpdate 分支结尾的 SetBusy(false)） */
+    if (!wasUpdate) SetBusy(false);
+
+    DWORD elapsed = (GetTickCount() - g_scan.startTick) / 1000;
+
+    if (wasScan)
+    {
+        /* 全面查杀的第 1 步（进程映像）结束了：不弹"查杀完成"，直接接第 2 步全盘。
+           威胁清单和已扫文件数都保留，最后统一提示。 */
+        if (s_chainAfterMem)
+        {
+            s_chainAfterMem = false;
+            LogLine(LS(L"==== 第 1 步（进程映像）结束 ====", L"==== Step 1 (process images) finished ===="));
+            LogLine(LS(L"用时：", L"Elapsed: ") + FormatDuration(elapsed));
+            LogLine(LS(L"已扫描文件：", L"Files scanned: ") + WInt(g_scan.scannedFiles) +
+                    LS(L"，发现威胁：", L", threats found: ") + WInt((int)g_threats.size()) +
+                    LS(L"，错误：", L", errors: ") + WInt(g_scan.errorCount));
+
+            std::vector<std::wstring> dv = FixedDrives();
+            if (dv.empty()) dv.push_back(L"C:\\");
+            std::wstring dt;
+            for (size_t i = 0; i < dv.size(); i++)
+            {
+                if (i) dt += L"  ";
+                dt += dv[i];
+            }
+            LogLine(LS(L"[全面查杀] 继续第 2 步：全盘扫描（", L"[Full scan] Step 2: all drives (") + dt + L")");
+            SetStatusPart(0, LS(L"运行中", L"Working"));
+            RefreshInfoPanel();
+            StartScan(2, LSW(L"全面查杀 2/2：全盘扫描（", L"Full scan 2/2: all drives (") + dt + L")", dv, std::wstring(), true);
+            return;
+        }
+
+        LogLine(LS(L"==== 扫描结束 ====", L"==== Scan finished ===="));
+        LogLine(LS(L"用时：", L"Elapsed: ") + FormatDuration(elapsed));
+        LogLine(LS(L"已扫描文件：", L"Files scanned: ") + WInt(g_scan.scannedFiles) +
+                LS(L"，发现威胁：", L", threats found: ") + WInt((int)g_threats.size()) +
+                LS(L"，错误：", L", errors: ") + WInt(g_scan.errorCount));
+        /* 设置了"自动隔离/自动删除"时立刻处理；选"仅提示"时留给弹窗让用户选 */
+        if (g_cfg.action == 1 || g_cfg.action == 2) ApplyThreatActions(-1);
+        RefreshInfoPanel();
+
+        /* 记住本次的特征总数，下次扫描开始时就能直接在日志里显示 */
+        if (g_scan.knownViruses > 0)
+        {
+            std::wstring k = WInt(g_scan.knownViruses);
+            if (g_cfg.cacheKnown != k)
+            {
+                g_cfg.cacheKnown = k;
+                SaveSettings();
+            }
+        }
+
+        std::wstring msg;
+        bool warn = false;
+        if (exitCode == 1 || !g_threats.empty())
+        {
+            msg = LS(L"扫描完成，发现 ", L"Scan finished. Threats found: ") + WInt((int)g_threats.size()) + L".\n\n";
+            int show = 0;
+            for (size_t i = 0; i < g_threats.size() && show < 5; i++, show++)
+                msg += L"- " + g_threats[i].name + L"\n  " + g_threats[i].file + L"\n";
+            if ((int)g_threats.size() > show) msg += LS(L"…… 其余请在列表中查看。\n", L"... see the list for the rest.\n");
+            warn = true;
+        }
+        else if (exitCode == 2)
+        {
+            msg = LS(L"扫描过程中出现错误，未能完成。\n请到日志中查看详情。", L"The scan could not complete due to errors.\nSee the log for details.");
+            warn = true;
+        }
+        else
+        {
+            msg = LS(L"扫描完成，未发现威胁。\n\n已扫描文件：", L"Scan finished. No threats found.\n\nFiles scanned: ") + WInt(g_scan.scannedFiles) +
+                  LS(L"\n用时：", L"\nElapsed: ") + FormatDuration(elapsed);
+        }
+        SetStatusPart(0, exitCode == 1 ? LS(L"发现威胁", L"Threats found") : LS(L"就绪", L"Ready"));
+        if (warn && !g_threats.empty())
+        {
+            /* 有威胁时不弹窗：全部列在"查杀清单"里，点某一条再决定怎么处理 */
+            LogLine(LS(L"[提示] 发现 ", L"[Info] Threats found: ") + WInt((int)g_threats.size()) +
+                    LS(L" 个威胁，已在查杀清单中列出；点击清单条目可单独选择 隔离 / 删除 / 忽略。", L" - listed in the results. Click an entry to quarantine / delete / ignore it."));
+            SetStatusPart(0, LSW(L"发现 ", L"Threats: ") + WInt((int)g_threats.size()) + LS(L" 个威胁，请在清单中处理", L" - handle them in the list"));
+        }
+        else if (!warn)
+        {
+            ShowNotice(g_hMain, LS(L"查杀完成", L"Scan finished"), msg, false);
+        }
+        else
+        {
+            ShowNotice(g_hMain, LS(L"查杀完成 · 出现问题", L"Scan finished with problems"), msg, true);
+        }
+        RefreshVersionInfoAsync();
+    }
+    else if (wasUpdate)
+    {
+        LogLine(LS(L"==== 升级结束 ====", L"==== Update finished ===="));
+        LogLine(LS(L"用时：", L"Elapsed: ") + FormatDuration(elapsed));
+        RefreshInfoPanel();
+        RefreshDbFileInfo();
+        std::wstring msg;
+        /* 只看退出码会漏判：freshclam 遇到镜像连不上、部分库下载失败时
+           仍可能返回 0，输出里却全是 ERROR / Can't download。
+           这些行在 ParseFreshclamLine 里已经累计到 g_scan.errorCount，
+           所以"退出码 0 + 有错误行"同样按升级失败提示。 */
+        bool updFailed = (exitCode != 0) || (g_scan.errorCount > 0);
+        if (!updFailed)
+        {
+            std::wstring ver = g_scan.sigs.empty() ? g_cfg.cacheSigs : g_scan.sigs;
+            std::wstring dat = g_scan.sigDate.empty() ? g_cfg.cacheSigDate : g_scan.sigDate;
+            if (ver.empty()) ver = L"-";
+            if (dat.empty()) dat = L"-";
+            msg = LS(L"病毒库检查/更新完成，当前已是最新版本。\n\n病毒库版本：", L"Virus database is up to date.\n\nDatabase version: ") + ver +
+                  LS(L"\n库更新时间：", L"\nUpdated: ") + dat;
+        }
+        else
+        {
+            msg = LS(L"病毒库升级未成功", L"Database update failed");
+            if (exitCode != 0)
+                msg += LS(L"（退出码 ", L" (exit code ") + WInt((int)exitCode) + L"）";
+            msg += L"。\n\n";
+            if (g_scan.errorCount > 0)
+                msg += LS(L"本次升级日志中有 ", L"The update log contains ") + WInt(g_scan.errorCount) +
+                       LS(L" 条错误/下载失败记录，通常是镜像地址无法访问或网络不通。\n", L" error/download-failure lines; the mirror is usually unreachable or the network is down.\n");
+            msg += LS(L"可尝试：\n1) 检查本机网络；\n2) 在「工具 - 升级病毒库 - 编辑 freshclam.conf」里换一个可用的镜像地址；\n3) 详细信息见运行日志。",
+                      L"Try: \n1) Check the network;\n2) pick another mirror in Tools - Update - Edit freshclam.conf;\n3) see the run log for details.");
+            g_scan.lastSummary = LS(L"升级失败", L"Update failed");
+        }
+        /* 失败时先把可能还在跑的 freshclam 结束掉：否则用户点掉提示框以后，
+           后台还会继续下载/重试，看起来像"升级没有终止" */
+        if (updFailed && JobRunning())
+        {
+            StopJob();
+            LogLine(LS(L"[提示] 升级已失败，已终止仍在运行的 freshclam.exe。", L"[Info] Update failed; the running freshclam.exe was terminated."));
+        }
+        /* 失败一律弹框：启动时的静默升级失败也要让人知道，
+           否则用户会觉得"点了没反应" */
+        ShowNotice(g_hMain, updFailed ? LS(L"病毒库升级未完成", L"Database update incomplete")
+                                      : LS(L"病毒库已是最新", L"Database is up to date"),
+                   msg, updFailed);
+        if (g_silentJob)
+            LogLine(LS(L"[静默升级] ", L"[Silent update] ") + msg);
+        g_silentJob = false;
+        /* 关掉提示框之后再确认一次空闲状态，避免界面残留"升级中" */
+        g_scan.running = false;
+        SetBusy(false);
+        InvalidateRect(g_hMain, NULL, FALSE);
+        RefreshDbFileInfo();
+        RefreshVersionInfoAsync();
+    }
+    SetStatusPart(0, LS(L"就绪", L"Ready"));
+    RefreshInfoPanel();
+
+    /* 静默标记只在"后台自动任务"这一轮里有效，任务一结束就复位，
+       否则后续手动操作的提示框会被它一直压住，出现"失败却不弹框" */
+    g_silentJob = false;
+}
+
+/* ==================================================================
+   版本 / 病毒库信息探测
+   ================================================================== */
+struct ProbeCtx { int dummy; };
+
+static DWORD WINAPI VersionProbeThread(LPVOID)
+{
+    VerInfo* vi = new VerInfo;
+    vi->ok = false;
+    std::wstring out;
+    DWORD code = 0;
+    bool ran = false;
+    /* 启动瞬间 clamscan 可能还没准备好，最多尝试 3 次 */
+    for (int attempt = 0; attempt < 3; attempt++)
+    {
+        if (attempt > 0) Sleep(1200);
+        out.clear();
+        ran = RunCapture(g_cfg.clamscanPath, L"--version", out, 20000, &code);
+        if (!ran)
+        {
+            /* 退而求其次：用 freshclam 读取库版本 */
+            ran = RunCapture(g_cfg.freshclamPath, L"--version", out, 20000, &code);
+        }
+        if (ran && !TrimW(out).empty()) break;
+    }
+    vi->raw = TrimW(out);
+    if (ran && !vi->raw.empty())
+    {
+        std::wstring first = SplitLines(vi->raw).size() ? SplitLines(vi->raw)[0] : vi->raw;
+        /* 形如： ClamAV 1.4.2/27555/Wed Dec 10 09:12:33 2025 */
+        size_t sp = first.find(L' ');
+        std::wstring rest = (sp == std::wstring::npos) ? first : first.substr(sp + 1);
+        std::vector<std::wstring> parts = SplitW(rest, L'/');
+        if (parts.size() >= 1) vi->engine = TrimW(parts[0]);
+        if (parts.size() >= 2) vi->sigs = TrimW(parts[1]);
+        if (parts.size() >= 3)
+        {
+            std::wstring d = TrimW(parts[2]);
+            vi->sigDate = NormalizeDateW(d);
+        }
+        vi->ok = !vi->engine.empty();
+    }
+    if (g_hMain) PostMessageW(g_hMain, WM_APP_VERINFO, 0, (LPARAM)vi);
+    else delete vi;
+    return 0;
+}
+
+void RefreshVersionInfoAsync()
+{
+    DWORD tid = 0;
+    HANDLE h = CreateThread(NULL, 0, VersionProbeThread, NULL, 0, &tid);
+    if (h) CloseHandle(h);
+    RefreshDbFileInfo();
+}
+
+/* ------------------------------------------------------------------
+   离线读取版本信息（不启动任何进程，启动瞬间就能显示）
+   ------------------------------------------------------------------ */
+static std::wstring ExeFileVersion(const std::wstring& path)
+{
+    std::wstring out;
+    if (path.empty() || !FileExistsW(path)) return out;
+    std::vector<wchar_t> pbuf(path.begin(), path.end());
+    pbuf.push_back(0);
+    DWORD dummy = 0;
+    DWORD sz = GetFileVersionInfoSizeW(&pbuf[0], &dummy);
+    if (sz == 0) return out;
+    std::vector<BYTE> buf(sz);
+    if (!GetFileVersionInfoW(&pbuf[0], 0, sz, &buf[0])) return out;
+    VS_FIXEDFILEINFO* fi = NULL;
+    UINT len = 0;
+    if (!VerQueryValueW(&buf[0], L"\\", (void**)&fi, &len) || !fi) return out;
+    if (fi->dwSignature != 0xFEEF04BD) return out;
+    int a = (int)HIWORD(fi->dwFileVersionMS);
+    int b = (int)LOWORD(fi->dwFileVersionMS);
+    int c = (int)HIWORD(fi->dwFileVersionLS);
+    out = WInt(a) + L"." + WInt(b) + L"." + WInt(c);
+    return out;
+}
+
+/* 解析 CVD/CLD 文件头： ClamAV-VDB:10 Dec 2026 06-26 +0000:28207:355835:90:...:epoch */
+static bool ParseDbHeader(const std::wstring& path, std::wstring& ver,
+                          std::wstring& timeStr, long long* epoch)
+{
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    char buf[512];
+    ZeroMemory(buf, sizeof(buf));
+    size_t n = fread(buf, 1, 511, f);
+    fclose(f);
+    if (n < 24) return false;
+    if (strncmp(buf, "ClamAV-VDB:", 11) != 0) return false;
+
+    /* 按 ':' 切分 */
+    std::vector<std::string> f2;
+    std::string cur;
+    for (size_t i = 11; i < n; i++)
+    {
+        if (buf[i] == '\n' || buf[i] == '\r') break;
+        if (buf[i] == ':') { f2.push_back(cur); cur.clear(); }
+        else cur += buf[i];
+    }
+    if (!cur.empty()) f2.push_back(cur);
+    if (f2.size() < 3) return false;
+
+    std::wstring tm, vs;
+    for (size_t i = 0; i < f2[0].size(); i++) tm += (wchar_t)f2[0][i];
+    for (size_t i = 0; i < f2[1].size(); i++) vs += (wchar_t)f2[1][i];
+    if (TrimW(vs).empty()) return false;
+
+    ver = TrimW(vs);
+    if (timeStr.empty()) timeStr = TrimW(tm);
+    if (epoch && f2.size() >= 2)
+    {
+        std::string last = f2[f2.size() - 1];
+        while (!last.empty() && (last[0] == ' ')) last.erase(0, 1);
+        *epoch = _atoi64(last.c_str());
+    }
+    return true;
+}
+
+void LoadOfflineVerInfo()
+{
+    /* 引擎版本：读 clamscan.exe 的文件版本资源 */
+    if (g_scan.engine.empty())
+    {
+        std::wstring v = ExeFileVersion(g_cfg.clamscanPath);
+        if (v.empty()) v = ExeFileVersion(g_cfg.freshclamPath);
+        if (!v.empty()) g_scan.engine = v;
+    }
+
+    /* 病毒库版本：读 daily/main 库文件头 */
+    const wchar_t* names[] = { L"daily.cld", L"daily.cvd", L"main.cld", L"main.cvd",
+                               L"bytecode.cvd", L"bytecode.cld" };
+    for (int i = 0; i < 6; i++)
+    {
+        std::wstring p = JoinPath(g_cfg.dbDir, names[i]);
+        if (!FileExistsW(p)) continue;
+        std::wstring ver, tm;
+        long long epoch = 0;
+        if (!ParseDbHeader(p, ver, tm, &epoch)) continue;
+        if (g_scan.sigs.empty()) g_scan.sigs = ver;
+        if (g_scan.sigDate.empty())
+        {
+            if (epoch > 0)
+            {
+                time_t t = (time_t)epoch;
+                struct tm* lt = localtime(&t);
+                if (lt)
+                {
+                    wchar_t b[64];
+                    wcsftime(b, 64, L"%Y-%m-%d %H:%M", lt);
+                    g_scan.sigDate = b;
+                }
+            }
+            if (g_scan.sigDate.empty()) g_scan.sigDate = tm;
+        }
+        if (!g_scan.sigs.empty() && !g_scan.sigDate.empty()) break;
+    }
+}
+
+void RefreshDbFileInfo()
+{    if (g_scan.sigDate.empty() || g_scan.sigDate == L"-")
+    {
+        const wchar_t* names[] = { L"daily.cld", L"daily.cvd", L"main.cvd", L"main.cld", L"bytecode.cvd" };
+        FILETIME best;
+        ZeroMemory(&best, sizeof(best));
+        bool has = false;
+        for (int i = 0; i < 5; i++)
+        {
+            std::wstring p = JoinPath(g_cfg.dbDir, names[i]);
+            WIN32_FILE_ATTRIBUTE_DATA fad;
+            if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) continue;
+            if (!has || CompareFileTime(&fad.ftLastWriteTime, &best) > 0)
+            {
+                best = fad.ftLastWriteTime;
+                has = true;
+            }
+        }
+        if (has) g_scan.sigDate = FormatFileTimeW(best);
+    }
+}
+
+/* ==================================================================
+   隔离区
+   ================================================================== */
+static std::wstring QuarIndexPath()
+{
+    return JoinPath(g_cfg.quarantineDir, L"index.txt");
+}
+
+std::vector<QuarEntry> LoadQuarantine()
+{
+    std::vector<QuarEntry> out;
+    std::wstring text = ReadTextFileW(QuarIndexPath());
+    std::vector<std::wstring> lines = SplitLines(text);
+    for (size_t i = 0; i < lines.size(); i++)
+    {
+        if (TrimW(lines[i]).empty()) continue;
+        std::vector<std::wstring> f = SplitW(lines[i], L'\t');
+        if (f.size() < 3) continue;
+        QuarEntry e;
+        e.id = f[0];
+        e.origPath = f[1];
+        e.threat = f[2];
+        e.when = (f.size() > 3) ? f[3] : L"";
+        out.push_back(e);
+    }
+    return out;
+}
+
+static void SaveQuarantine(const std::vector<QuarEntry>& v)
+{
+    EnsureDirW(g_cfg.quarantineDir);
+    std::wstring text;
+    for (size_t i = 0; i < v.size(); i++)
+    {
+        text += v[i].id + L"\t" + v[i].origPath + L"\t" + v[i].threat + L"\t" + v[i].when + L"\r\n";
+    }
+    WriteFileBytes(QuarIndexPath(), WideToUtf8(text));
+}
+
+static std::wstring NewQuarId()
+{
+    std::wstring base = NowString(L"%Y%m%d-%H%M%S");
+    std::wstring id = base;
+    int n = 1;
+    while (FileExistsW(JoinPath(g_cfg.quarantineDir, id + L".qtn")))
+    {
+        n++;
+        id = base + L"-" + WInt(n);
+    }
+    return id;
+}
+
+bool QuarantineFile(const std::wstring& file, const std::wstring& threat, std::wstring& err)
+{
+    err.clear();
+    if (!FileExistsW(file)) { err = LS(L"文件不存在", L"File not found"); return false; }
+    if (!EnsureDirW(g_cfg.quarantineDir)) { err = LS(L"无法创建隔离区目录", L"Cannot create the quarantine folder"); return false; }
+
+    std::wstring id = NewQuarId();
+    std::wstring dest = JoinPath(g_cfg.quarantineDir, id + L".qtn");
+    if (!MoveFileExW(file.c_str(), dest.c_str(), MOVEFILE_COPY_ALLOWED))
+    {
+        err = Win32ErrText(GetLastError());
+        return false;
+    }
+    std::vector<QuarEntry> v = LoadQuarantine();
+    QuarEntry e;
+    e.id = id;
+    e.origPath = file;
+    e.threat = threat;
+    e.when = NowString(L"%Y-%m-%d %H:%M");
+    v.push_back(e);
+    SaveQuarantine(v);
+    return true;
+}
+
+static bool FindQuar(const std::vector<QuarEntry>& v, const std::wstring& id, size_t* idx)
+{
+    for (size_t i = 0; i < v.size(); i++)
+        if (v[i].id == id) { if (idx) *idx = i; return true; }
+    return false;
+}
+
+bool RestoreQuarantine(const std::wstring& id, std::wstring& err)
+{
+    err.clear();
+    std::vector<QuarEntry> v = LoadQuarantine();
+    size_t idx = 0;
+    if (!FindQuar(v, id, &idx)) { err = LS(L"记录不存在", L"Record not found"); return false; }
+    std::wstring src = JoinPath(g_cfg.quarantineDir, id + L".qtn");
+    std::wstring dst = v[idx].origPath;
+    if (FileExistsW(dst)) dst += L".restored";
+    EnsureDirW(DirNameOf(dst));
+    if (!MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_COPY_ALLOWED))
+    {
+        err = Win32ErrText(GetLastError());
+        return false;
+    }
+    v.erase(v.begin() + (int)idx);
+    SaveQuarantine(v);
+    return true;
+}
+
+bool DeleteQuarantine(const std::wstring& id, std::wstring& err)
+{
+    err.clear();
+    std::vector<QuarEntry> v = LoadQuarantine();
+    size_t idx = 0;
+    if (!FindQuar(v, id, &idx)) { err = LS(L"记录不存在", L"Record not found"); return false; }
+    std::wstring src = JoinPath(g_cfg.quarantineDir, id + L".qtn");
+    if (FileExistsW(src) && !DeleteFileW(src.c_str()))
+    {
+        err = Win32ErrText(GetLastError());
+        return false;
+    }
+    v.erase(v.begin() + (int)idx);
+    SaveQuarantine(v);
+    return true;
+}
+
+void ClearQuarantine()
+{
+    std::vector<QuarEntry> v = LoadQuarantine();
+    for (size_t i = 0; i < v.size(); i++)
+    {
+        std::wstring src = JoinPath(g_cfg.quarantineDir, v[i].id + L".qtn");
+        DeleteFileW(src.c_str());
+    }
+    v.clear();
+    SaveQuarantine(v);
+}

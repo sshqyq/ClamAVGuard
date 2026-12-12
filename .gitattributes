@@ -1,0 +1,19 @@
+# 默认：文本文件统一按 LF 存库，检出时按平台自动转换
+* text=auto eol=lf
+
+# Windows 专用脚本 / 工程文件：检出为 CRLF，避免 Dev-C++、cmd 解析问题
+*.ps1   text eol=crlf
+*.bat   text eol=crlf
+*.dev   text eol=crlf
+*.rc    text eol=crlf
+
+# 二进制资源：不做任何行尾转换与文本 diff
+*.png   binary
+*.jpg   binary
+*.ico   binary
+*.exe   binary
+*.res   binary
+
+# GitHub 语言统计：把资源目录当作文档，避免被识别成"图片仓库"
+skin/*   linguist-documentation
+images/* linguist-documentation

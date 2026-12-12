@@ -1,0 +1,141 @@
+# ---------------------------------------------------------------
+# 编译产物
+# ---------------------------------------------------------------
+/bin/
+/build/
+*.o
+*.obj
+*.res
+*.exe
+*.dll
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# ---------------------------------------------------------------
+# 运行期数据（绿色版数据目录，绝不入库）
+# ---------------------------------------------------------------
+/config/
+/logs/
+/quarantine/
+settings.ini
+freshclam.conf
+*.log
+
+# ---------------------------------------------------------------
+# 根目录下的开发过程文件：界面截图稿、临时调试脚本
+# （成品截图放 images/，成品脚本放 tools/，都在白名单外，会正常入库）
+# ---------------------------------------------------------------
+/*.png
+/*.jpg
+/*.jpeg
+/*.bmp
+/*.gif
+/*.ps1
+!/build.ps1
+!/build-x64.ps1
+/*.txt
+/*.cs
+/*.zip
+
+# 已废弃的构建入口（内部调用会崩溃的 g++，且遗漏 skin 单元，仅留作本地参考）
+/build.bat
+/build-ld.bat
+
+# ---------------------------------------------------------------
+# 早期试验目录（启动画面 / 素材草稿，非发布内容）
+# ---------------------------------------------------------------
+/assets/
+/boot*/
+/boot
+/res/app-old.ico
+
+# ---------------------------------------------------------------
+# skin：只保留编译必需的贴图，其余为改图过程稿
+# ---------------------------------------------------------------
+/skin/*
+!/skin/full.png
+!/skin/titlebar.png
+!/skin/panel.png
+!/skin/band.png
+!/skin/row-normal.png
+!/skin/row-down.png
+!/skin/big-normal.png
+!/skin/big-down.png
+!/skin/small-normal.png
+!/skin/small-down.png
+!/skin/tab-active.png
+!/skin/tab-normal.png
+!/skin/art.png
+!/skin/toparea.png
+!/skin/badge-on.png
+!/skin/badge-off.png
+!/skin/spinner.png
+!/skin/leaf-red.png
+!/skin/arrow-up.png
+!/skin/btn-glow.png
+!/skin/lift-pc.png
+!/skin/lift-doc.png
+!/skin/lift-mem.png
+!/skin/lift-cus.png
+!/skin/lift-upd.png
+!/skin/lift-stop.png
+!/skin/tab-sheen.png
+!/skin/lift-mag.png
+!/skin/lift-badge-on.png
+!/skin/lift-badge-off.png
+
+# ---------------------------------------------------------------
+# 编辑器 / 系统
+# ---------------------------------------------------------------
+*.layout
+*.depend
+*.win
+*.bak
+*.orig
+*~
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+.DS_Store
+
+# ---------------------------------------------------------------
+# 打包暂存目录 / 改图与压缩试验产物 / 旧源码备份（本地过程文件）
+# ---------------------------------------------------------------
+/_pack_stage/
+/tools/_bak*/
+/tools/_compress_test/
+/tools/_probe*/
+
+# ---------------------------------------------------------------
+# tools：只保留可复用的成品脚本，其余为一次性探测/截图过程稿
+# ---------------------------------------------------------------
+/tools/*
+/tools/_*
+!/tools/shot-hover.ps1
+!/tools/shot-seq.ps1
+!/tools/shot-fresh.ps1
+!/tools/shot-cn2.ps1
+!/tools/shot-settings.ps1
+!/tools/crop-cmp.ps1
+!/tools/diff-hover.ps1
+!/tools/zoom-upd.ps1
+!/tools/check-top2.ps1
+!/tools/grab-clean.ps1
+!/tools/grab-now.ps1
+!/tools/grab-idle.ps1
+!/tools/grab-x64.ps1
+!/tools/stress-gdi.ps1
+!/tools/shift-icons-v3.ps1
+!/tools/shift-icons-mask.ps1
+!/tools/bake-lift2.ps1
+!/tools/bake-lift-mag.ps1
+!/tools/bake-badge-lift.ps1
+!/tools/make_spinner.ps1
+!/tools/pack-repo.ps1
+!/tools/README.md
+
+# 64 位构建中间产物
+/build-x64/

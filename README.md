@@ -107,8 +107,8 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build.ps1 -DevCpp "D:\Dev-
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build-x64.ps1
-# 工具链不在 D:\w64devkit 时：
-powershell -NoProfile -ExecutionPolicy Bypass -File .\build-x64.ps1 -DevKit "D:\w64devkit"
+# 工具链不在 C:\Dev-Cpp\w64devkit 时：
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build-x64.ps1 -DevKit "D:\Tools\w64devkit"
 ```
 
 用 [w64devkit](https://github.com/skeeto/w64devkit)（x86_64-w64-mingw32 GCC）编译：`windres` 编资源 → `g++ -m64 -c -O2` 逐单元编译 → `g++ -m64 -mwindows -static` 链接，产物为 `bin\ClamAVGuard-x64.exe`（静态链接 libstdc++/libgcc，不依赖任何 DLL）。两个 exe 版本号相同，可并存；单实例判定会忽略文件名里的 `-x64`，所以先启动哪个就用哪个。

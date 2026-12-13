@@ -23,6 +23,7 @@
 | 简体中文 | English |
 | --- | --- |
 | ![选项设置：程序与目录（中文）](images/screenshot-settings-cn.png) | ![选项设置：程序与目录（英文）](images/screenshot-settings-en.png) |
+| ![选项设置：自动化与定时内存巡检（中文）](images/screenshot-settings-auto-cn.png) | ![选项设置：自动化与定时内存巡检（英文）](images/screenshot-settings-auto-en.png) |
 | ![选项设置：实时防护（中文）](images/screenshot-settings-rt-cn.png) | ![选项设置：实时防护（英文）](images/screenshot-settings-rt-en.png) |
 
 ### 实时防护命中

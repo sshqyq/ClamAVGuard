@@ -80,7 +80,11 @@ static bool CmdLineWantsTray()
 {
     const wchar_t* cl = GetCommandLineW();
     if (!cl) return false;
-    return (wcsstr(cl, L"/tray") || wcsstr(cl, L"-tray") || wcsstr(cl, L"/min")) != NULL;
+    /* 除了我们自己写的 /tray，也认几个常见写法：任务计划、第三方"启动管理"工具
+       或用户手打时，经常会把 /tray 写成 /min、/silent、/background 之类 */
+    return (wcsstr(cl, L"/tray") || wcsstr(cl, L"-tray") || wcsstr(cl, L"/min")
+         || wcsstr(cl, L"-min")   || wcsstr(cl, L"/silent") || wcsstr(cl, L"-silent")
+         || wcsstr(cl, L"/background") || wcsstr(cl, L"/autostart")) != NULL;
 }
 static bool   g_userShown = false;
 static int    g_dpi = 96;
@@ -940,6 +944,7 @@ static HBITMAP g_preBmp = NULL;
 static int     g_preW = 0, g_preH = 0;
 
 static void PrewarmUI(HWND h);   /* 先声明：静默启动后首次唤出要现场补一张完整首帧 */
+static void RepaintAll(HWND h);  /* 先声明：唤出/收回后统一做"整窗真重绘" */
 
 static void ShowMainWindow(HWND h)
 {
@@ -954,10 +959,64 @@ static void ShowMainWindow(HWND h)
     SetForegroundWindow(h);
     g_shownTick = GetTickCount();
     HoverForceRescan();      /* 窗口刚显示：控件矩形重新问一遍 */
-    /* 首帧快照消费掉之后，再把子控件整体刷一遍（页签、表头、状态栏文字） */
-    RedrawWindow(h, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    /* 唤出就是"真重绘"的时刻：父窗与全部子控件一起作废重画，快照不完整也会被纠正 */
+    RepaintAll(h);
+    /* 一次性自愈：900ms 后再整窗校一次。首帧万一还有没画到的部分（快照过期、
+       尺寸刚变、子控件晚一拍就位），这里补齐，彻底杜绝"有窗无字"。 */
+    SetTimer(h, 13, 900, NULL);
+    LogLine(LS(L"[启动] 用户唤出主界面（已强制整窗重绘）", L"[Startup] main window shown to user (full repaint forced)"));
     /* 静默启动后首次露面：若还没有库信息，补探一次并整窗重绘 */
     if (g_scan.engine.empty()) RefreshVersionInfoAsync();
+}
+
+/* ------------------------------------------------------------------
+   隐藏模式（/tray 开机自启）的硬约束 + 画面自愈
+
+   以前的写法是"窗口期"思路：WM_WINDOWPOSCHANGING 里摘 SWP_SHOWWINDOW，
+   再靠一个会过期的看护定时器兜底。一旦看护过期，或者碰上根本不走
+   SetWindowPos 的路径（会话恢复、壳层还原、SC_RESTORE/SC_MAXIMIZE、
+   第三方"启动优化"工具），窗口就会停在桌面上；而且它是从隐藏态被直接
+   亮出来的，没走过一次完整 WM_PAINT，于是就成了"有背景图、一个字都没有"
+   的半成品，并且再也不会自己长回来。
+
+   现在改成不设时间窗的三道硬拦 + 一处自愈：
+     1) WM_WINDOWPOSCHANGING 摘 SWP_SHOWWINDOW（挡 ShowWindow/SetWindowPos）
+     2) WM_SHOWWINDOW 一旦看见被显示，立刻排队收回（挡所有非常规路径）
+     3) WM_SYSCOMMAND 拦 SC_RESTORE / SC_MAXIMIZE
+     4) 定时器 9 常驻：500ms 一次，兼补挂 explorer 晚就绪的托盘图标
+   收回后整窗与全部子控件一并作废，下次唤出必定是完整的一帧。
+   ------------------------------------------------------------------ */
+static BOOL CALLBACK InvalidateChildProc(HWND c, LPARAM lp)
+{
+    (void)lp;
+    InvalidateRect(c, NULL, TRUE);
+    return TRUE;
+}
+
+/* 强制整窗真重绘：父窗 + 全部子控件一起作废，再同步刷出来。
+   首帧快照只要有一处不对（尺寸不符、子控件当时还没就位），这一步都会纠正，
+   不会留下"窗口在、字没有"的僵死画面。 */
+static void RepaintAll(HWND h)
+{
+    if (!h || !IsWindow(h)) return;
+    InvalidateRect(h, NULL, TRUE);
+    EnumChildWindows(h, InvalidateChildProc, 0);
+    RedrawWindow(h, NULL, NULL,
+        RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+}
+
+static void SilentPullBack(HWND h, const wchar_t* why)
+{
+    if (!h || !IsWindow(h)) return;
+    if (!g_startHidden || g_userShown) return;
+    if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
+    RepaintAll(h);      /* 收回去的同时准备好下一帧完整画面 */
+    static int logged = 0;
+    if (logged < 20)
+    {
+        logged++;
+        LogLine(std::wstring(LS(L"[启动] 隐藏模式下收回主界面：", L"[Startup] main window pulled back: ")) + why);
+    }
 }
 
 /* ==================================================================
@@ -4343,6 +4402,46 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    case WM_SHOWWINDOW:
+    {
+        /* 隐藏模式下，任何"把它显示出来"的请求都当外部唤醒处理：
+           会话恢复、壳层还原、SC_RESTORE、第三方启动管理工具，甚至我们自己
+           某条漏网的 ShowWindow，全都在这里被排队收回。
+           用 PostMessage 而不是当场 ShowWindow(SW_HIDE)：避免在同一次
+           ShowWindow 里嵌套调用 ShowWindow，也保证系统先把消息链走完。 */
+        if (wp && g_startHidden && !g_userShown)
+        {
+            static int asked = 0;
+            if (asked < 20)
+            {
+                asked++;
+                LogLine(LS(L"[启动] 有来源请求显示主界面，已排队收回", L"[Startup] show request detected, pull-back queued"));
+            }
+            PostMessageW(h, WM_APP_QUIET_HIDE, 0, 0);
+        }
+        break;
+    }
+
+    case WM_APP_QUIET_HIDE:
+        SilentPullBack(h, LS(L"检测到显示请求（WM_SHOWWINDOW）", L"show request (WM_SHOWWINDOW)"));
+        return 0;
+
+    case WM_SYSCOMMAND:
+    {
+        /* 还原/最大化是"把窗口弄到眼前"的另一条路，不走 ShowWindow 的可见性判断；
+           隐藏模式下直接吞掉，改成收回托盘。 */
+        if (g_startHidden && !g_userShown)
+        {
+            UINT sc = (UINT)(wp & 0xFFF0);
+            if (sc == SC_RESTORE || sc == SC_MAXIMIZE || sc == SC_TASKLIST)
+            {
+                SilentPullBack(h, LS(L"系统还原/最大化命令", L"SC_RESTORE/SC_MAXIMIZE"));
+                return 0;
+            }
+        }
+        break;
+    }
+
     case WM_WINDOWPOSCHANGING:
     {
         /* 静默启动（/tray）期间，任何来源想把这扇窗显示出来都拦掉：
@@ -4838,10 +4937,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                定时器即停，不会跟用户抢窗口。 */
             if (!g_trayAdded) TrayAdd(h);   /* explorer 晚就绪时补挂托盘图标 */
             if (g_startHidden && !g_userShown && IsWindowVisible(h))
-            {
-                ShowWindow(h, SW_HIDE);
-                LogLine(LS(L"[启动] 已自动收回被系统弹出的主界面", L"[Startup] main window pulled back to tray"));
-            }
+                SilentPullBack(h, LS(L"常驻看护定时器兜底", L"resident watchdog"));
+            return 0;
+        }
+        if (wp == 13)
+        {
+            /* 唤出后的一次性自愈：900ms 再整窗校一次，补偿首帧快照可能的缺项 */
+            KillTimer(h, 13);
+            RepaintAll(h);
             return 0;
         }
         if (wp == 11)
@@ -5128,6 +5231,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
         if (py < wa.top) py = wa.top;
     }
 
+    /* 启动模式在建窗口之前就定下来：隐藏模式要作为一个"先于窗口存在"的约束，
+       否则建窗到置标志之间理论上还有一条缝 */
+    bool startHidden = CmdLineWantsTray();
+    g_startHidden = startHidden;
+
     g_hMain = CreateWindowExW(g_uiBmp ? WS_EX_APPWINDOW : 0,
         clsName.c_str(), LS(APP_TITLE, APP_TITLE_EN),
         g_uiBmp ? (WS_POPUP | WS_CLIPCHILDREN) : (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN),
@@ -5139,16 +5247,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     if (g_uiBmp) ApplyMainRoundRgn(g_hMain);
 
     /* 开机自启（带 /tray）：只在托盘显示，不弹主界面 */
-    bool startHidden = CmdLineWantsTray();
     if (startHidden)
     {
-        g_startHidden = true;
         /* 先离屏把完整首帧画好（此时窗口不可见），这样用户待会儿从托盘唤出，
            第一眼就是完整画面；也避免"空底图 + 文字后补"的半成品被截到 */
         PrewarmUI(g_hMain);
         ShowWindow(g_hMain, SW_HIDE);
         TrayAdd(g_hMain);
-        /* 托盘图标兜底重试 + **常驻**看护：用户主动唤出前，窗口一露头就收回 */
+        /* 托盘图标兜底重试 + **常驻**看护（500ms）：用户主动唤出前，窗口一露头就收回；
+           不走 ShowWindow 的路径由 WM_SHOWWINDOW / WM_SYSCOMMAND 那两道拦 */
         SetTimer(g_hMain, 9, 500, NULL);
     }
     else
@@ -5159,7 +5266,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
         ShowWindow(g_hMain, nShow ? nShow : SW_SHOW);
         UpdateWindow(g_hMain);
         /* 父窗口首帧贴完，立刻把子控件也一次画齐，别让它们落后一拍 */
-        RedrawWindow(g_hMain, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        RepaintAll(g_hMain);
+        /* 与唤出路径同款的"一次性自愈"：900ms 后再校一次，防止首帧缺项 */
+        SetTimer(g_hMain, 13, 900, NULL);
 
         g_shownTick = GetTickCount();
         TrayAdd(g_hMain);   /* 界面已经画出来了，再挂托盘 */

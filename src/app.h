@@ -55,6 +55,7 @@ inline std::wstring LSW(const std::wstring& zh, const std::wstring& en)
 #define WM_APP_RT       (WM_APP + 5)   /* LPARAM = new RtEvent（实时防护事件） */
 #define WM_APP_RT_DONE  (WM_APP + 6)   /* 实时防护启动/重启线程结束 */
 #define WM_APP_MEMCHK   (WM_APP + 7)   /* WPARAM = 采样到的 CPU 利用率（百分比） */
+#define WM_APP_QUIET_HIDE (WM_APP + 8) /* 隐藏模式下"把主界面收回去"的内部请求 */
 
 /* 实时防护 -> 主线程的事件 */
 enum {

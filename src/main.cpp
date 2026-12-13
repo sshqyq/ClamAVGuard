@@ -4129,6 +4129,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         RefreshInfoPanel();
         LogClear();
         LogLine(std::wstring(L"##### ") + LS(APP_NAME, APP_TITLE_EN) + L" " + APP_VER + LS(L" 已启动", L" started"));
+        /* 记下"这一份"是谁、什么模式起的：排查"到底哪个实例在主界面上"时全靠这两行 */
+        {
+            wchar_t self[MAX_PATH * 2];
+            self[0] = 0;
+            GetModuleFileNameW(NULL, self, MAX_PATH * 2 - 1);
+            LogLine(std::wstring(L"[启动] 程序=") + self
+                + (CmdLineWantsTray() ? L" ；模式=静默(/tray，不显示主界面）" : L" ；模式=正常（显示主界面）"));
+        }
 
         ACCEL acc[6];
         acc[0].fVirt = FVIRTKEY;              acc[0].key = VK_F5; acc[0].cmd = IDM_SCAN_QUICK;
@@ -5004,7 +5012,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
         DWORD otherPid = 0;
         if (FindSameProcess(&otherPid))
         {
-            if (!CmdLineWantsTray())
+            bool wantTray = CmdLineWantsTray();
+            if (!wantTray)
             {
                 FindWinCtx c;
                 c.pid = otherPid;
@@ -5012,7 +5021,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
                 EnumWindows(FindWinProc, (LPARAM)&c);
                 if (c.hwnd) PostMessageW(c.hwnd, WM_COMMAND, (WPARAM)IDM_TRAY_SHOW, 0);
             }
-            return 0;
+            return 0;   /* 已有实例在跑（含 32/64 另一架构），本进程直接退出，不建窗口 */
         }
     }
 

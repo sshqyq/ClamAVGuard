@@ -992,9 +992,15 @@ static void TrayRemove(HWND h)
     g_trayAdded = false;
 }
 
-/* 托盘气泡：实时防护发现威胁时提示。5 秒内多条合并成一条，避免一口气弹几十个 */
-static void TrayBalloon(const std::wstring& title, const std::wstring& text, DWORD flags)
+/* 用户点了气泡之后要跳到哪一条查杀记录（-1 = 不跳，只开界面） */
+static int g_balloonThreat = -1;
+
+/* 托盘气泡：实时防护发现威胁时提示。5 秒内多条合并成一条，避免一口气弹几十个。
+   threatRow >= 0 时记下来，用户点气泡（NIN_BALLOONUSERCLICK）就定位到这条记录。 */
+static void TrayBalloon(const std::wstring& title, const std::wstring& text, DWORD flags, int threatRow)
 {
+    g_balloonThreat = threatRow;
+
     HWND hOwner = g_hHost ? g_hHost : g_hMain;   /* 托盘图标挂在宿主窗上（6.5） */
     if (!hOwner) return;
     if (!g_trayAdded) TrayAdd(hOwner);
@@ -4237,6 +4243,46 @@ static void ShutdownApp()
 }
 
 /* ==================================================================
+   气泡点击 → 打开主界面并定位到那条查杀记录
+   ------------------------------------------------------------------
+   实时防护命中时托盘会弹气泡；用户点气泡就把他送到「查杀结果」里对应的那一行，
+   省得自己在列表里翻。row < 0（例如"实时防护提示"这类不含威胁的气泡）只开界面。
+   ================================================================== */
+static void FocusThreatRow(int row)
+{
+    if (!EnsureMainWindow()) return;
+
+    /* 先切回「查杀结果」子页签：面板可能正停在「运行日志」上 */
+    if (g_subSel != 0 && g_hList && g_hLog)
+    {
+        g_subSel = 0;
+        ShowWindow(g_hList, SW_SHOW);
+        ShowWindow(g_hLog, SW_HIDE);
+        HoverForceRescan();      /* 控件显隐变了，悬停矩形必须重算 */
+        if (g_hSubTab[0]) InvalidateRect(g_hSubTab[0], NULL, FALSE);
+        if (g_hSubTab[1]) InvalidateRect(g_hSubTab[1], NULL, FALSE);
+    }
+
+    ShowMainWindow();            /* 建窗 + 预热首帧 + 整窗重绘（已存在则只唤出） */
+    if (!g_hList) return;
+    if (row < 0 || row >= (int)g_threats.size()) return;
+
+    /* 清掉原有选中/焦点，再点中目标行并滚到可见处 */
+    LVITEMW it;
+    ZeroMemory(&it, sizeof(it));
+    it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+    it.state = 0;
+    SendMessageW(g_hList, LVM_SETITEMSTATE, (WPARAM)(INT_PTR)-1, (LPARAM)&it);
+    it.state = LVIS_SELECTED | LVIS_FOCUSED;
+    SendMessageW(g_hList, LVM_SETITEMSTATE, (WPARAM)row, (LPARAM)&it);
+    ListView_EnsureVisible(g_hList, row, FALSE);
+    SetFocus(g_hList);
+
+    LogLine(LS(L"[实时] 已从气泡跳转到查杀记录第 ", L"[RT] jumped from balloon to result row ")
+            + WInt(row + 1) + LS(L" 行", L""));
+}
+
+/* ==================================================================
    窗口过程
    ================================================================== */
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -4810,7 +4856,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                     body += LSW(L"\n（另有 ", L"\n(plus ") + WInt(s_pending - 1) +
                             LSW(L" 项待处理）", L" more)");
                 s_pending = 0;
-                TrayBalloon(LS(L"实时防护发现威胁", L"Real-time protection alert"), body, NIIF_WARNING);
+                /* 记下这一批里最新那条的行号：用户点气泡就跳到它 */
+                TrayBalloon(LS(L"实时防护发现威胁", L"Real-time protection alert"), body, NIIF_WARNING,
+                            (int)g_threats.size() - 1);
             }
 
             /* 状态栏只报防护状态，不报数量（数量在查杀结果里一眼可见） */
@@ -4823,7 +4871,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         {
             LogLine(LS(L"[实时][错误] ", L"[RT][Error] ") +
                     (ev->file.empty() ? std::wstring(L"") : (ev->file + L"  ")) + ev->name);
-            TrayBalloon(LS(L"实时防护提示", L"Real-time protection"), ev->name, NIIF_ERROR);
+            TrayBalloon(LS(L"实时防护提示", L"Real-time protection"), ev->name, NIIF_ERROR, -1);
             RefreshInfoPanel();
             InvalidateRect(h, NULL, FALSE);
         }
@@ -4839,6 +4887,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_TRAY:
     {
         if (lp == WM_LBUTTONDBLCLK) ShowMainWindow();
+        else if (lp == NIN_BALLOONUSERCLICK)
+        {
+            /* 点了气泡：打开主界面，并定位到气泡里说的那条查杀记录 */
+            int row = g_balloonThreat;
+            g_balloonThreat = -1;
+            FocusThreatRow(row);
+        }
         else if (lp == WM_RBUTTONUP)
         {
             POINT pt;
@@ -5317,6 +5372,20 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
 
     /* 只有显式 /main（或 /show）才在启动时把主界面亮出来 */
     if (CmdLineWantsMain()) ShowMainWindow();
+
+    /* 调试开关：CLAMV_FAKE_THREAT=1 造一条"实时监控"命中记录并把它挂到气泡上，
+       用于离屏核对"点气泡 → 打开主界面 → 定位到该条记录"的整条链路 */
+    if (GetEnvironmentVariableW(L"CLAMV_FAKE_THREAT", NULL, 0) > 0)
+    {
+        ThreatItem it;
+        it.file = L"D:\\Tools\\Clamav\\ClamAVGuard\\quarantine\\eicar-test.txt";
+        it.name = L"Eicar-Test-Signature";
+        it.src = LS(L"实时监控", L"Real-time");
+        it.row = 0;
+        g_threats.push_back(it);
+        g_balloonThreat = 0;
+        LogLine(L"[调试] 已注入 1 条假的实时命中记录（CLAMV_FAKE_THREAT）");
+    }
 
     /* 支持命令行直接扫描： ClamAVGuard.exe /scan "D:\某目录"  或  ClamAVGuard.exe "D:\某文件" */
     {

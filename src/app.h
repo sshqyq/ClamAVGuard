@@ -57,6 +57,14 @@ inline std::wstring LSW(const std::wstring& zh, const std::wstring& en)
 #define WM_APP_MEMCHK   (WM_APP + 7)   /* WPARAM = 采样到的 CPU 利用率（百分比） */
 #define WM_APP_QUIET_HIDE (WM_APP + 8) /* 隐藏模式下"把主界面收回去"的内部请求 */
 
+/* 老 MinGW（GCC 3.4.2 那套 shellapi.h）没有这几个气泡通知码，自己补 */
+#ifndef NIN_BALLOONUSERCLICK
+#define NIN_BALLOONUSERCLICK (WM_USER + 5)   /* 用户点击了气泡 */
+#endif
+#ifndef NIN_BALLOONTIMEOUT
+#define NIN_BALLOONTIMEOUT   (WM_USER + 4)   /* 气泡超时自动消失 */
+#endif
+
 /* 实时防护 -> 主线程的事件 */
 enum {
     RT_EV_STARTED = 0,   /* file = 监视目录数 */

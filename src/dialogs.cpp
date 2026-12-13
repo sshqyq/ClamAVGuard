@@ -131,7 +131,8 @@ static std::wstring PickFile(HWND owner, const wchar_t* title, const wchar_t* fi
 enum {
     IDS_DIR = IDS_BASE, IDS_CLAMSCAN, IDS_FRESHCLAM, IDS_DB, IDS_CONF, IDS_QUAR, IDS_LOGDIR,
     IDS_BR_DIR, IDS_BR_CLAMSCAN, IDS_BR_FRESHCLAM, IDS_BR_DB, IDS_BR_CONF, IDS_BR_QUAR, IDS_BR_LOGDIR,
-    IDS_CHK_REC, IDS_CHK_HEUR, IDS_CHK_PUA, IDS_MAXSIZE, IDS_EXCL,
+    IDS_CHK_REC, IDS_CHK_HEUR, IDS_CHK_PUA, IDS_MAXSIZE, IDS_EXCL, IDS_EXCLFILE,
+    IDS_EXLIST, IDS_EXADD, IDS_EXDEL, IDS_EXCLR,
     IDS_ACTION, IDS_CHK_UPD, IDS_CHK_TRAY, IDS_CHK_SCHED, IDS_SCHEDTIME, IDS_SCHEDMODE,
     IDS_LANG, IDS_AUTO_START,
     IDS_RT_ENABLE, IDS_RT_DIRS, IDS_RT_ACTION, IDS_RT_DEVICE, IDS_RT_ARCHIVE,
@@ -142,7 +143,8 @@ enum {
 
 struct SetUi {
     HWND dir, clamscan, freshclam, db, conf, quar, logdir;
-    HWND chkRec, chkHeur, chkPua, maxsize, excl;
+    HWND chkRec, chkHeur, chkPua, maxsize, excl, exclFile;
+    HWND exList, exAdd, exDel, exClr;
     HWND action, chkUpd, chkTray, chkSched, schedTime, schedMode, lang, autoStart;
     HWND memSched, memMin, memCpu, memL1, memL2, memL3, memL4;
     HWND rtEnable, rtDirs, rtAction, rtDevice, rtArchive;
@@ -151,7 +153,7 @@ struct SetUi {
 static SetUi* g_su = NULL;
 
 /* ---- 选项设置分成 4 个页签：0=程序与目录 1=扫描设置 2=自动化 3=实时防护 ---- */
-#define SET_PAGES 4
+#define SET_PAGES 5
 static std::vector<HWND> g_pgCtl[SET_PAGES];
 static int  g_pgCur = 0;
 
@@ -204,6 +206,24 @@ static void MemSchedEnableSync(bool rtOn)
     EnableWindow(u->memL4, en);
 }
 
+/* 排除文件列表：加一条，重复（不区分大小写）就跳过 */
+static void ExListAdd(HWND lb, const std::wstring& path)
+{
+    if (!lb) return;
+    std::wstring p = TrimW(path);
+    if (p.empty()) return;
+    int n = (int)SendMessageW(lb, LB_GETCOUNT, 0, 0);
+    for (int i = 0; i < n; i++)
+    {
+        int len = (int)SendMessageW(lb, LB_GETTEXTLEN, (WPARAM)i, 0);
+        if (len <= 0) continue;
+        std::vector<wchar_t> t(len + 1);
+        SendMessageW(lb, LB_GETTEXT, (WPARAM)i, (LPARAM)&t[0]);
+        if (_wcsicmp(&t[0], p.c_str()) == 0) return;
+    }
+    SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)p.c_str());
+}
+
 static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
@@ -222,7 +242,8 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 LS(L"程序与目录", L"Program && folders"),
                 LS(L"扫描设置", L"Scan settings"),
                 LS(L"自动化", L"Automation"),
-                LS(L"实时防护", L"Real-time protection")
+                LS(L"实时防护", L"Real-time protection"),
+                LS(L"排除文件", L"Exclusions")
             };
             for (int p = 0; p < SET_PAGES; p++)
             {
@@ -259,10 +280,14 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             u->maxsize = PCtl(P, h, L"EDIT", L"", WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, 500, 64, 60, 24, IDS_MAXSIZE, g_fUI);
             PCtl(P, h, L"STATIC", LS(L"0 表示不限制", L"0 = no limit"), SS_LEFT, 566, 68, 90, 20, -1, g_fUI);
 
-            PCtl(P, h, L"STATIC", LS(L"排除目录（每行一个）：", L"Excluded folders (one per line):"), SS_LEFT, 26, 148, 340, 20, -1, g_fUI);
+            PCtl(P, h, L"STATIC", LS(L"排除目录（每行一个）：", L"Excluded folders (one per line):"), SS_LEFT, 26, 144, 340, 20, -1, g_fUI);
             u->excl = PCtl(P, h, L"EDIT", L"",
                 WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_TABSTOP,
-                26, 170, W - 52, 78, IDS_EXCL, g_fUI);
+                26, 164, W - 52, 72, IDS_EXCL, g_fUI);
+
+            PCtl(P, h, L"STATIC", LS(L"单个文件的排除请到「排除文件」页签添加/删除。",
+                                    L"To exclude single files, use the Exclusions tab."),
+                 SS_LEFT, 26, 244, W - 52, 20, -1, g_fUI);
         }
 
         /* ---------- 页 2：威胁处理与自动化 ---------- */
@@ -338,6 +363,28 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 BS_AUTOCHECKBOX | WS_TABSTOP, 26, 206, W - 52, 22, IDS_RT_ARCHIVE, g_fUI);
         }
 
+        /* ---------- 页 4：排除文件（不在查杀结果里也能手工维护） ---------- */
+        {
+            int P = 4;
+            PCtl(P, h, L"BUTTON", LS(L" 排除文件（扫描与实时防护都会跳过） ", L" Excluded files (skipped by scan and real-time protection) "),
+                 BS_GROUPBOX, 10, 42, W - 20, 244, -1, g_fUI);
+            u->exList = PCtl(P, h, L"LISTBOX", L"",
+                WS_BORDER | WS_VSCROLL | WS_HSCROLL | ES_AUTOHSCROLL | WS_TABSTOP |
+                LBS_NOINTEGRALHEIGHT | LBS_EXTENDEDSEL | LBS_NOTIFY,
+                26, 68, W - 200, 168, IDS_EXLIST, g_fUI);
+            u->exAdd = PCtl(P, h, L"BUTTON", LS(L"添加文件…", L"Add files..."), WS_TABSTOP | BS_PUSHBUTTON,
+                W - 164, 68, 138, 30, IDS_EXADD, g_fUI);
+            u->exDel = PCtl(P, h, L"BUTTON", LS(L"删除选中", L"Remove selected"), WS_TABSTOP | BS_PUSHBUTTON,
+                W - 164, 104, 138, 30, IDS_EXDEL, g_fUI);
+            u->exClr = PCtl(P, h, L"BUTTON", LS(L"清空列表", L"Clear all"), WS_TABSTOP | BS_PUSHBUTTON,
+                W - 164, 140, 138, 30, IDS_EXCLR, g_fUI);
+            PCtl(P, h, L"STATIC", LS(L"保存后立即生效；清单另存为 config\\exclusions.ini。",
+                                    L"Applies after saving; list kept in config\\exclusions.ini."),
+                 SS_LEFT, 26, 244, W - 52, 20, -1, g_fUI);
+            for (size_t i = 0; i < g_cfg.excludeFiles.size(); i++)
+                ExListAdd(u->exList, g_cfg.excludeFiles[i]);
+        }
+
         DlgCtl(h, L"BUTTON", LS(L"保存", L"Save"), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 226, 310, 96, 30, IDS_OK, g_fUI);
         DlgCtl(h, L"BUTTON", LS(L"取消", L"Cancel"), WS_TABSTOP | BS_PUSHBUTTON, W - 120, 310, 96, 30, IDS_CANCEL, g_fUI);
         SettingsShowPage(0);
@@ -392,6 +439,59 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         if (id == IDS_CANCEL) { DestroyWindow(h); return 0; }
+
+        /* ---- 排除文件列表：添加 / 删除选中 / 清空 ---- */
+        if (id == IDS_EXADD)
+        {
+            std::vector<wchar_t> buf(32768);
+            ZeroMemory(&buf[0], sizeof(wchar_t) * buf.size());
+            OPENFILENAMEW ofn;
+            ZeroMemory(&ofn, sizeof(ofn));
+            ofn.lStructSize = sizeof(ofn);
+            ofn.hwndOwner = h;
+            ofn.lpstrFilter = LS(L"所有文件\0*.*\0", L"All files\0*.*\0");
+            ofn.lpstrFile = &buf[0];
+            ofn.nMaxFile = (DWORD)buf.size();
+            ofn.Flags = OFN_EXPLORER | OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_ALLOWMULTISELECT;
+            ofn.lpstrTitle = LS(L"选择要排除的文件（可多选）", L"Select files to exclude (multi-select allowed)");
+            if (GetOpenFileNameW(&ofn))
+            {
+                /* 多选时：首段是目录，后面每段是文件名，双 \0 结束 */
+                const wchar_t* p = &buf[0];
+                std::wstring first = p;
+                p += first.size() + 1;
+                if (*p == 0)
+                {
+                    ExListAdd(u->exList, first);           /* 只选了一个文件 */
+                }
+                else
+                {
+                    while (*p)
+                    {
+                        std::wstring name = p;
+                        p += name.size() + 1;
+                        std::wstring full = first;
+                        if (!full.empty() && full[full.size() - 1] != L'\\') full += L"\\";
+                        full += name;
+                        ExListAdd(u->exList, full);
+                    }
+                }
+            }
+            return 0;
+        }
+        if (id == IDS_EXDEL || id == IDS_EXCLR)
+        {
+            if (id == IDS_EXCLR) SendMessageW(u->exList, LB_RESETCONTENT, 0, 0);
+            else
+            {
+                int n = (int)SendMessageW(u->exList, LB_GETCOUNT, 0, 0);
+                /* 从后往前删，避免索引错位 */
+                for (int i = n - 1; i >= 0; i--)
+                    if (SendMessageW(u->exList, LB_GETSEL, (WPARAM)i, 0) > 0)
+                        SendMessageW(u->exList, LB_DELETESTRING, (WPARAM)i, 0);
+            }
+            return 0;
+        }
 
         if (id == IDS_OK)
         {
@@ -474,6 +574,20 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 if (!t.empty()) g_cfg.excludeDirs.push_back(t);
             }
 
+            g_cfg.excludeFiles.clear();
+            {
+                int n = (int)SendMessageW(u->exList, LB_GETCOUNT, 0, 0);
+                for (int i = 0; i < n; i++)
+                {
+                    int len = (int)SendMessageW(u->exList, LB_GETTEXTLEN, (WPARAM)i, 0);
+                    if (len <= 0) continue;
+                    std::vector<wchar_t> t(len + 1);
+                    SendMessageW(u->exList, LB_GETTEXT, (WPARAM)i, (LPARAM)&t[0]);
+                    std::wstring p = TrimW(&t[0]);
+                    if (!p.empty()) g_cfg.excludeFiles.push_back(p);
+                }
+            }
+
             if (g_cfg.clamscanPath.empty() || !FileExistsW(g_cfg.clamscanPath))
                 MessageBoxW(h, LS(L"提示：指定的 clamscan.exe 不存在，请检查路径。",
                                   L"Note: the specified clamscan.exe does not exist."), APP_NAME, MB_ICONWARNING);
@@ -554,6 +668,7 @@ void ShowSettingsDialog(HWND owner)
         ex += g_cfg.excludeDirs[i];
     }
     SetTxt(u.excl, ex);
+
 
     /* 实时防护 */
     SendMessageW(u.rtEnable, BM_SETCHECK, g_cfg.rtEnabled ? BST_CHECKED : BST_UNCHECKED, 0);

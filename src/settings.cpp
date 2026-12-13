@@ -62,6 +62,12 @@ std::wstring SettingsPath()
     return JoinPath(JoinPath(AppRootDir(), L"config"), L"settings.ini");
 }
 
+/* 排除清单专用文件（6.6 起从 settings.ini 拆出来，便于手工维护和备份） */
+std::wstring ExclusionsPath()
+{
+    return JoinPath(JoinPath(AppRootDir(), L"config"), L"exclusions.ini");
+}
+
 /* ==================================================================
    默认值 / 路径探测
    ================================================================== */
@@ -157,6 +163,102 @@ void DetectClamAV(Settings& s)
     if (s.freshclamConf.empty()) s.freshclamConf = JoinPath(s.clamavDir, L"freshclam.conf");
 }
 
+/* ==================================================================
+   排除清单（config\exclusions.ini）
+
+   格式（UTF-8，带 BOM，记事本可直接编辑）：
+       # 注释
+       [Files]
+       C:\完整\文件路径.exe
+       [Dirs]
+       D:\整个目录
+   实时防护与手动扫描都从同一个内存列表判断，命中即不送扫描引擎。
+   ================================================================== */
+static bool ExclHasFile(const std::wstring& p)
+{
+    for (size_t i = 0; i < g_cfg.excludeFiles.size(); i++)
+        if (_wcsicmp(g_cfg.excludeFiles[i].c_str(), p.c_str()) == 0) return true;
+    return false;
+}
+
+static bool ExclHasDir(const std::wstring& p)
+{
+    std::wstring t = p;
+    while (!t.empty() && (t[t.size() - 1] == L'\\' || t[t.size() - 1] == L'/')) t.erase(t.size() - 1);
+    for (size_t i = 0; i < g_cfg.excludeDirs.size(); i++)
+    {
+        std::wstring d = g_cfg.excludeDirs[i];
+        while (!d.empty() && (d[d.size() - 1] == L'\\' || d[d.size() - 1] == L'/')) d.erase(d.size() - 1);
+        if (_wcsicmp(d.c_str(), t.c_str()) == 0) return true;
+    }
+    return false;
+}
+
+void LoadExclusions()
+{
+    std::wstring p = ExclusionsPath();
+
+    if (!FileExistsW(p))
+    {
+        /* 首次升级：settings.ini 里可能还有旧的 ExcludeDirs / ExcludeFiles，
+           直接落成专用文件，之后 settings.ini 不再作为排除项来源 */
+        if (!g_cfg.excludeFiles.empty() || !g_cfg.excludeDirs.empty()) SaveExclusions();
+        else WriteTextFileW(p, L"");   /* 占位，保证文件始终存在 */
+        return;
+    }
+
+    std::wstring txt = ReadTextFileW(p);
+    std::vector<std::wstring> lines = SplitW(txt, L'\n');
+    std::vector<std::wstring> files, dirs;
+    int sec = 1;   /* 1=Files 2=Dirs；没写节名时按文件处理 */
+    for (size_t i = 0; i < lines.size(); i++)
+    {
+        std::wstring ln = lines[i];
+        if (!ln.empty() && ln[ln.size() - 1] == L'\r') ln.erase(ln.size() - 1);
+        ln = TrimW(ln);
+        if (ln.empty()) continue;
+        if (ln[0] == L'#' || ln[0] == L';') continue;
+        if (ln[0] == L'[')
+        {
+            std::wstring low = ln;
+            for (size_t k = 0; k < low.size(); k++)
+                if (low[k] >= L'A' && low[k] <= L'Z') low[k] = (wchar_t)(low[k] + 32);
+            sec = (low.find(L"dir") != std::wstring::npos) ? 2 : 1;
+            continue;
+        }
+        if (sec == 2) { if (!ExclHasDir(ln)) dirs.push_back(ln); }
+        else          { if (!ExclHasFile(ln)) files.push_back(ln); }
+    }
+    g_cfg.excludeFiles = files;
+    g_cfg.excludeDirs  = dirs;
+    LogLine(LSW(L"[排除] 已加载清单：", L"[EXCL] loaded list: ")
+            + WInt((int)g_cfg.excludeFiles.size()) + LSW(L" 个文件 / ", L" file(s) / ")
+            + WInt((int)g_cfg.excludeDirs.size()) + LSW(L" 个目录  <- ", L" dir(s)  <- ")
+            + p);
+}
+
+void SaveExclusions()
+{
+    std::wstring p = ExclusionsPath();
+    EnsureDirW(DirNameOf(p));
+
+    std::wstring t;
+    t += L"# ClamAV Guard 排除清单（UTF-8，可用记事本编辑）\r\n";
+    t += L"# 由「选项设置 → 排除文件」维护；每行一条，支持 # 或 ; 开头的注释。\r\n";
+    t += L"# 文件必须写完整路径；目录会连同其下所有子目录一起跳过。\r\n";
+    t += L"# 清单里的项目在手动扫描和实时防护中都不会被送交扫描引擎。\r\n\r\n";
+    t += L"[Files]\r\n";
+    for (size_t i = 0; i < g_cfg.excludeFiles.size(); i++)
+        t += g_cfg.excludeFiles[i] + L"\r\n";
+    t += L"\r\n[Dirs]\r\n";
+    for (size_t i = 0; i < g_cfg.excludeDirs.size(); i++)
+        t += g_cfg.excludeDirs[i] + L"\r\n";
+    WriteTextFileW(p, t);
+    LogLine(LSW(L"[排除] 已保存清单：", L"[EXCL] saved list: ")
+            + WInt((int)g_cfg.excludeFiles.size()) + LSW(L" 个文件 / ", L" file(s) / ")
+            + WInt((int)g_cfg.excludeDirs.size()) + LSW(L" 个目录", L" dir(s)"));
+}
+
 void LoadSettings()
 {
     Defaults(g_cfg);
@@ -198,6 +300,15 @@ void LoadSettings()
         if (!t.empty()) g_cfg.excludeDirs.push_back(t);
     }
 
+    g_cfg.excludeFiles.clear();
+    std::wstring exf = ini.Get(L"ExcludeFiles", L"");
+    std::vector<std::wstring> fparts = SplitW(exf, L'|');
+    for (size_t i = 0; i < fparts.size(); i++)
+    {
+        std::wstring t = TrimW(fparts[i]);
+        if (!t.empty()) g_cfg.excludeFiles.push_back(t);
+    }
+
     g_cfg.rtEnabled    = ini.GetInt(L"RTEnabled", g_cfg.rtEnabled ? 1 : 0) != 0;
     g_cfg.rtAction     = ini.GetInt(L"RTAction", g_cfg.rtAction);
     g_cfg.rtAutoDevice = ini.GetInt(L"RTAutoDevice", g_cfg.rtAutoDevice ? 1 : 0) != 0;
@@ -235,6 +346,9 @@ void LoadSettings()
     if (g_cfg.schedMin < 0 || g_cfg.schedMin > 59) g_cfg.schedMin = 0;
     EnsureDirW(g_cfg.quarantineDir);
     EnsureDirW(g_cfg.logDir);
+
+    /* 排除项以 config\exclusions.ini 为准（上面从 settings.ini 读的旧键仅用于首次迁移） */
+    LoadExclusions();
 }
 
 void SaveSettings()
@@ -276,6 +390,14 @@ void SaveSettings()
     }
     ini.Set(L"ExcludeDirs", ex);
 
+    std::wstring exf;
+    for (size_t i = 0; i < g_cfg.excludeFiles.size(); i++)
+    {
+        if (!exf.empty()) exf += L"|";
+        exf += g_cfg.excludeFiles[i];
+    }
+    ini.Set(L"ExcludeFiles", exf);
+
     ini.Set(L"RTEnabled", g_cfg.rtEnabled ? L"1" : L"0");
     ini.Set(L"RTAction", WInt(g_cfg.rtAction));
     ini.Set(L"RTAutoDevice", g_cfg.rtAutoDevice ? L"1" : L"0");
@@ -291,6 +413,8 @@ void SaveSettings()
     }
     ini.Set(L"RTDirs", rtd);
     ini.Save(path);
+    /* settings.ini 里的 ExcludeDirs/ExcludeFiles 只为向下兼容保留；权威副本写进专用文件 */
+    SaveExclusions();
     EnsureDirW(g_cfg.quarantineDir);
     EnsureDirW(g_cfg.logDir);
 }

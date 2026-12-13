@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 6.5  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 6.5  -  Antivirus Frontend"
-#define APP_VER     L"6.5.0"
+#define APP_TITLE   L"ClamAV Guard 6.6  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 6.6  -  Antivirus Frontend"
+#define APP_VER     L"6.6.0"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -207,6 +207,7 @@ struct Settings {
     int  schedMin;
     int  schedMode;              /* 0=快速 1=全盘              */
     std::vector<std::wstring> excludeDirs;
+    std::vector<std::wstring> excludeFiles;   /* 单个文件级排除（对话框里"排除此文件"写入） */
 
     /* ---- 实时防护 ---- */
     bool rtEnabled;              /* 实时防护总开关             */
@@ -316,6 +317,9 @@ std::vector<std::wstring> FixedDrives();
 
 /* ---------------- settings.cpp ---------------- */
 std::wstring SettingsPath();
+std::wstring ExclusionsPath();      /* config\exclusions.ini —— 排除清单专用文件 */
+void LoadExclusions();              /* 读取清单到 g_cfg.excludeFiles / excludeDirs */
+void SaveExclusions();              /* 把当前内存中的清单写回专用文件 */
 void LoadSettings();
 void SaveSettings();
 void ApplyAutoStart(bool on);

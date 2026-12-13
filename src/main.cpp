@@ -887,6 +887,17 @@ static void ApplyOneThreat(HWND h, int row, int act)
         if (DeleteFileW(f.c_str())) out = LS(L"已删除", L"Deleted");
         else out = LSW(L"删除失败：", L"Delete failed: ") + Win32ErrText(GetLastError());
     }
+    else if (act == 3)
+    {
+        /* 排除此文件：写进 settings.ini 的 ExcludeFiles，扫描与实时防护都会跳过它 */
+        bool dup = false;
+        for (size_t i = 0; i < g_cfg.excludeFiles.size(); i++)
+            if (_wcsicmp(g_cfg.excludeFiles[i].c_str(), f.c_str()) == 0) { dup = true; break; }
+        if (!dup) g_cfg.excludeFiles.push_back(f);
+        SaveSettings();
+        out = dup ? LS(L"已排除（此前已存在）", L"Excluded (already listed)")
+                  : LS(L"已排除", L"Excluded");
+    }
     else out = LS(L"未处理", L"Ignored");
 
     g_threats[row].action = out;
@@ -896,6 +907,23 @@ static void ApplyOneThreat(HWND h, int row, int act)
             f + L" -> " + out);
     if (g_hStatus) SetStatusPart(1, LSW(L"已完成 ", L"Done: ") + out);
     InvalidateRect(h, NULL, FALSE);
+}
+
+/* 点清单某一条 -> 弹出该文件的处理对话框（隔离 / 删除 / 忽略 / 排除此文件） */
+static void ShowThreatDialogForRow(HWND h, int row)
+{
+    if (row < 0 || row >= (int)g_threats.size()) return;
+    std::wstring body = LS(L"威胁名称：", L"Threat: ") + g_threats[row].name +
+                        LS(L"\n特征家族：", L"\nFamily: ") + ThreatFamily(g_threats[row].name) +
+                        LS(L"\n病毒类型：", L"\nType: ") + ThreatKindCn(g_threats[row].name) +
+                        LS(L"\n发现来源：", L"\nSource: ") +
+                        (g_threats[row].src.empty() ? std::wstring(LS(L"扫描", L"Scan")) : g_threats[row].src) +
+                        LS(L"\n\n文件路径：", L"\n\nFile: ") + g_threats[row].file +
+                        LS(L"\n\n当前状态：", L"\n\nStatus: ") +
+                        (g_threats[row].action.empty() ? LSW(L"待处理", L"Pending")
+                                                       : g_threats[row].action);
+    int act = AskThreatAction(h, body);
+    if (act == 1 || act == 2 || act == 3) ApplyOneThreat(h, row, act);
 }
 
 /* ==================================================================
@@ -2467,7 +2495,7 @@ static void PaintChrome3(HDC hdc, int W, int H)
     RECT vr;
     vr.left = S(70) + szName.cx + szSpace.cx;
     vr.right = vr.left + S(70); vr.top = S(4); vr.bottom = hdrH - S(18);
-    DrawTextW(hdc, L"6.5", -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, L"6.6", -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     SelectObject(hdc, g_fSmall);
     SetTextColor(hdc, RGB(84, 122, 162));
@@ -2654,8 +2682,8 @@ static void PaintChrome3(HDC hdc, int W, int H)
    ================================================================== */
 static HWND  g_ntWnd = NULL;
 static RECT  g_ntBtnRect;          /* 主按钮（蓝色实心）*/
-static RECT  g_ntBtnR[3];          /* 从右往左排列的按钮 */
-static std::wstring g_ntBtnT[3];
+static RECT  g_ntBtnR[4];          /* 从右往左排列的按钮 */
+static std::wstring g_ntBtnT[4];
 static int   g_ntBtnN = 1;
 static int   g_ntPrimary = 0;
 static int   g_ntEscIdx = 0;
@@ -2896,7 +2924,7 @@ static int ShowNoticeEx(HWND owner, const wchar_t* title, const std::wstring& bo
     g_ntTitle = title ? title : LS(L"提示", L"Notice");
     g_ntBody = body;
     g_ntWarn = warn;
-    g_ntBtnN = (labelN < 1) ? 1 : (labelN > 3 ? 3 : labelN);
+    g_ntBtnN = (labelN < 1) ? 1 : (labelN > 4 ? 4 : labelN);
     for (int i = 0; i < g_ntBtnN; i++) g_ntBtnT[i] = labels[i] ? labels[i] : LS(L"确定", L"OK");
     g_ntPrimary = (primary >= 0 && primary < g_ntBtnN) ? primary : 0;
     g_ntEscIdx = (escIdx >= 0 && escIdx < g_ntBtnN) ? escIdx : 0;
@@ -3030,12 +3058,16 @@ bool ShowConfirm(HWND owner, const wchar_t* title, const std::wstring& body,
 
 int AskThreatAction(HWND owner, const std::wstring& body)
 {
-    /* 按钮：左"忽略" / 中"删除文件" / 右"隔离文件"（默认）
-       返回：1 = 隔离，2 = 删除，0 = 忽略 */
-    const wchar_t* labels[3] = { LS(L"忽略", L"Ignore"), LS(L"删除文件", L"Delete file"), LS(L"隔离文件", L"Quarantine file") };
-    int r = ShowNoticeEx(owner, LS(L"威胁处理", L"Threat handling"), body, true, labels, 3, 2, 0);
-    if (r == 2) return 1;
-    if (r == 1) return 2;
+    /* 按钮（左→右）：忽略 / 排除此文件 / 删除文件 / 隔离文件（默认，最右）
+       返回：1 = 隔离，2 = 删除，3 = 排除此文件，0 = 忽略 */
+    const wchar_t* labels[4] = { LS(L"忽略", L"Ignore"),
+                                 LS(L"排除此文件", L"Exclude file"),
+                                 LS(L"删除文件", L"Delete file"),
+                                 LS(L"隔离文件", L"Quarantine file") };
+    int r = ShowNoticeEx(owner, LS(L"威胁处理", L"Threat handling"), body, true, labels, 4, 3, 0);
+    if (r == 3) return 1;
+    if (r == 2) return 2;
+    if (r == 1) return 3;
     return 0;
 }
 
@@ -3447,7 +3479,7 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
 
     /* 产品名 + 版本号（盾牌在底图里） */
     UIText(hdc, APP_NAME, 262, 152, 900, 252, DK(66), RGB(15, 58, 112), true, DT_LEFT);
-    UIText(hdc, L"6.5", 765, 152, 1030, 252, DK(66), RGB(146, 192, 236), true, DT_LEFT);
+    UIText(hdc, L"6.6", 765, 152, 1030, 252, DK(66), RGB(146, 192, 236), true, DT_LEFT);
 
     /* 右侧库信息 */
     {
@@ -4717,19 +4749,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             int hit = (int)SendMessageW(g_hList, LVM_SUBITEMHITTEST, 0, (LPARAM)&hti);
             if (hit < 0) hit = (int)SendMessageW(g_hList, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
             if (hit >= 0 && hit < (int)g_threats.size())
-            {
-                std::wstring body = LS(L"威胁名称：", L"Threat: ") + g_threats[hit].name +
-                                    LS(L"\n特征家族：", L"\nFamily: ") + ThreatFamily(g_threats[hit].name) +
-                                    LS(L"\n病毒类型：", L"\nType: ") + ThreatKindCn(g_threats[hit].name) +
-                                    LS(L"\n发现来源：", L"\nSource: ") +
-                                    (g_threats[hit].src.empty() ? std::wstring(LS(L"扫描", L"Scan")) : g_threats[hit].src) +
-                                    LS(L"\n\n文件路径：", L"\n\nFile: ") + g_threats[hit].file +
-                                    LS(L"\n\n当前状态：", L"\n\nStatus: ") +
-                                    (g_threats[hit].action.empty() ? LSW(L"待处理", L"Pending")
-                                                                   : g_threats[hit].action);
-                int act = AskThreatAction(h, body);
-                if (act == 1 || act == 2) ApplyOneThreat(h, hit, act);
-            }
+                ShowThreatDialogForRow(h, hit);
             return 0;
         }
         if (nh->idFrom == IDC_LIST && nh->code == NM_DBLCLK)
@@ -4931,6 +4951,25 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 RECT ur = UpdRect();
                 InflateRect(&ur, 2, 2);
                 InvalidateRect(h, &ur, FALSE);
+            }
+            return 0;
+        }
+        if (wp == 14)
+        {
+            /* 调试开关：CLAMV_THREAT_DLG=1 自动弹出处置对话框；CLAMV_EXCL_TEST=1 直接做一次"排除" */
+            KillTimer(h, 14);
+            if (!g_threats.empty())
+            {
+                if (GetEnvironmentVariableW(L"CLAMV_EXCL_TEST", NULL, 0) > 0)
+                {
+                    LogLine(L"[调试] 自动执行一次“排除此文件”（CLAMV_EXCL_TEST）");
+                    ApplyOneThreat(h, 0, 3);
+                }
+                else
+                {
+                    LogLine(L"[调试] 自动打开威胁处置对话框（CLAMV_THREAT_DLG）");
+                    ShowThreatDialogForRow(h, 0);
+                }
             }
             return 0;
         }
@@ -5370,11 +5409,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
         UpdateDatabase();
     }
 
-    /* 只有显式 /main（或 /show）才在启动时把主界面亮出来 */
-    if (CmdLineWantsMain()) ShowMainWindow();
-
     /* 调试开关：CLAMV_FAKE_THREAT=1 造一条"实时监控"命中记录并把它挂到气泡上，
-       用于离屏核对"点气泡 → 打开主界面 → 定位到该条记录"的整条链路 */
+       用于离屏核对"点气泡 → 打开主界面 → 定位到该条记录"的整条链路。
+       必须写在建主界面之前，否则列表已经填过、这条不会再出现。 */
     if (GetEnvironmentVariableW(L"CLAMV_FAKE_THREAT", NULL, 0) > 0)
     {
         ThreatItem it;
@@ -5386,6 +5423,20 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
         g_balloonThreat = 0;
         LogLine(L"[调试] 已注入 1 条假的实时命中记录（CLAMV_FAKE_THREAT）");
     }
+
+    /* 只有显式 /main（或 /show）才在启动时把主界面亮出来 */
+    if (CmdLineWantsMain()) ShowMainWindow();
+
+    /* 调试开关：CLAMV_THREAT_DLG=1 启动后自动弹出第一条记录的处置对话框（离屏核对按钮布局）。
+       走定时器而不是直接调用：等主消息循环跑起来再弹，和真实点击的时序一致。 */
+    if (g_hMain && !g_threats.empty() &&
+        (GetEnvironmentVariableW(L"CLAMV_THREAT_DLG", NULL, 0) > 0 ||
+         GetEnvironmentVariableW(L"CLAMV_EXCL_TEST", NULL, 0) > 0))
+        SetTimer(g_hMain, 14, 900, NULL);
+
+    /* 调试开关：CLAMV_OPEN_SETTINGS=1 启动后自动打开选项设置（离屏核对用） */
+    if (g_hMain && GetEnvironmentVariableW(L"CLAMV_OPEN_SETTINGS", NULL, 0) > 0)
+        SetTimer(g_hMain, 10, 900, NULL);
 
     /* 支持命令行直接扫描： ClamAVGuard.exe /scan "D:\某目录"  或  ClamAVGuard.exe "D:\某文件" */
     {

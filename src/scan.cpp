@@ -199,6 +199,9 @@ static std::wstring BuildScanArgs(const std::vector<std::wstring>& targets)
     if (g_cfg.maxFileSizeMB > 0) a += L" --max-filesize=" + WInt(g_cfg.maxFileSizeMB) + L"M";
     for (size_t i = 0; i < g_cfg.excludeDirs.size(); i++)
         a += L" --exclude-dir=\"" + EscapeRegex(g_cfg.excludeDirs[i]) + L"\"";
+    /* 单个文件的排除：锚定整条路径，避免误伤同名前缀的其它文件 */
+    for (size_t i = 0; i < g_cfg.excludeFiles.size(); i++)
+        a += L" --exclude=\"^" + EscapeRegex(g_cfg.excludeFiles[i]) + L"$\"";
     for (size_t i = 0; i < targets.size(); i++)
         a += L" " + QuoteArgW(targets[i]);
     return a;

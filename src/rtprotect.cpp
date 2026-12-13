@@ -22,8 +22,7 @@
 /* ---------------- 内部状态 ---------------- */
 struct RtDir {
     HANDLE h;
-    HANDLE ev;
-    OVERLAPPED ov;
+    HANDLE th;          /* 该目录自己的监视线程 */
     std::vector<char> buf;
     std::wstring root;
 };
@@ -114,7 +113,21 @@ static bool RtSkipPath(const std::wstring& path)
     if (!g_cfg.clamavDir.empty()     && RtUnder(path, g_cfg.clamavDir))     return true;
     if (!g_cfg.dbDir.empty()         && RtUnder(path, g_cfg.dbDir))         return true;
     for (size_t i = 0; i < g_cfg.excludeDirs.size(); i++)
-        if (RtUnder(path, g_cfg.excludeDirs[i])) return true;
+        if (RtUnder(path, g_cfg.excludeDirs[i]))
+        {
+            RtDbg(L"EXCL dir skip " + path);
+            return true;
+        }
+    /* 文件级排除：只认这一条路径（不区分大小写） */
+    {
+        std::wstring lp = RtLower(path);
+        for (size_t i = 0; i < g_cfg.excludeFiles.size(); i++)
+            if (lp == RtLower(g_cfg.excludeFiles[i]))
+            {
+                RtDbg(L"EXCL file skip " + path);
+                return true;
+            }
+    }
     return false;
 }
 
@@ -641,48 +654,60 @@ static void RtEnqueue(const std::wstring& path)
 }
 
 /* ---------------- 线程 ---------------- */
-static DWORD WINAPI RtWatchThread(LPVOID)
+static void RtParseNotify(RtDir* d, DWORD bytes)
 {
-    HANDLE evs[RT_WATCH_MAX + 1];
-    evs[0] = g_rtStopEv;
-    for (int i = 0; i < g_rtDirCount; i++) evs[i + 1] = g_rtDirs[i].ev;
-
+    if (!bytes) return;
+    BYTE* p = (BYTE*)&d->buf[0];
     for (;;)
     {
-        DWORD w = WaitForMultipleObjects((DWORD)g_rtDirCount + 1, evs, FALSE, INFINITE);
-        if (w == WAIT_OBJECT_0 || w == WAIT_FAILED) break;
-        int idx = (int)w - WAIT_OBJECT_0 - 1;
-        if (idx < 0 || idx >= g_rtDirCount) break;
-
-        RtDir* d = &g_rtDirs[idx];
-        DWORD bytes = 0;
-        BOOL ok = GetOverlappedResult(d->h, &d->ov, &bytes, FALSE);
-        if (ok && bytes > 0)
+        FILE_NOTIFY_INFORMATION* fni = (FILE_NOTIFY_INFORMATION*)p;
+        if (fni->Action == FILE_ACTION_ADDED ||
+            fni->Action == FILE_ACTION_MODIFIED ||
+            fni->Action == FILE_ACTION_RENAMED_NEW_NAME)
         {
-            BYTE* p = (BYTE*)&d->buf[0];
-            for (;;)
-            {
-                FILE_NOTIFY_INFORMATION* fni = (FILE_NOTIFY_INFORMATION*)p;
-                if (fni->Action == FILE_ACTION_ADDED ||
-                    fni->Action == FILE_ACTION_MODIFIED ||
-                    fni->Action == FILE_ACTION_RENAMED_NEW_NAME)
-                {
-                    std::wstring rel(fni->FileName, fni->FileNameLength / sizeof(WCHAR));
-                    if (!rel.empty() && rel[0] == L'\\') rel.erase(0, 1);
-                    RtEnqueue(JoinPath(d->root, rel));
-                }
-                if (fni->NextEntryOffset == 0) break;
-                p += fni->NextEntryOffset;
-            }
+            std::wstring rel(fni->FileName, fni->FileNameLength / sizeof(WCHAR));
+            if (!rel.empty() && rel[0] == L'\\') rel.erase(0, 1);
+            RtEnqueue(JoinPath(d->root, rel));
         }
+        if (fni->NextEntryOffset == 0) break;
+        p += fni->NextEntryOffset;
+    }
+}
 
-        ResetEvent(d->ev);
-        ZeroMemory(&d->ov, sizeof(d->ov));
-        d->ov.hEvent = d->ev;
-        ReadDirectoryChangesW(d->h, &d->buf[0], (DWORD)d->buf.size(), TRUE,
-                              FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE |
-                              FILE_NOTIFY_CHANGE_LAST_WRITE,
-                              NULL, &d->ov, NULL);
+/* 每个被监视目录一个线程，直接同步阻塞在 ReadDirectoryChangesW 上。
+   不用 OVERLAPPED + 事件：实测那条路径会出现"事件已置位但 GetOverlappedResult
+   返回 ERROR_OPERATION_ABORTED(995)/IO_INCOMPLETE"，之后目录再也收不到通知，
+   表现为实时防护看着在跑、实际整批文件被漏掉。同步阻塞没有这些状态，停止时
+   由 RtStop 关闭目录句柄把阻塞的调用顶回来。 */
+static DWORD WINAPI RtDirThread(LPVOID param)
+{
+    RtDir* d = (RtDir*)param;
+    RtDbg(L"dir thread start " + d->root + L" stop=" + WInt((int)InterlockedCompareExchange(&g_rtStop, 0, 0)) + L" ok=1" +
+          L" stop=" + WInt((int)InterlockedCompareExchange(&g_rtStop, 0, 0)));
+    for (;;)
+    {
+        if (InterlockedCompareExchange(&g_rtStop, 0, 0)) break;
+        if (!d->h || d->h == INVALID_HANDLE_VALUE) break;
+        DWORD bytes = 0;
+        BOOL ok = ReadDirectoryChangesW(d->h, &d->buf[0], (DWORD)d->buf.size(), TRUE,
+                                        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE |
+                                        FILE_NOTIFY_CHANGE_LAST_WRITE,
+                                        &bytes, NULL, NULL);
+        DWORD e = GetLastError();
+        if (!ok)
+        {
+            if (InterlockedCompareExchange(&g_rtStop, 0, 0)) break;
+            RtDbg(L"watch read fail " + d->root + L" err=" + WInt((int)e));
+            /* 目录被删/改名/句柄失效：重开一次再挂上 */
+            if (d->h && d->h != INVALID_HANDLE_VALUE) CloseHandle(d->h);
+            d->h = CreateFileW(d->root.c_str(), FILE_LIST_DIRECTORY,
+                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                               NULL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, NULL);
+            if (d->h == INVALID_HANDLE_VALUE) { d->h = NULL; Sleep(1000); continue; }
+            continue;
+        }
+        RtDbg(L"wake " + d->root + L" bytes=" + WInt((int)bytes));
+        RtParseNotify(d, bytes);
     }
     return 0;
 }
@@ -733,6 +758,8 @@ void RtResetHitCount()
 
 bool RtStart()
 {
+    RtDbg(L"RtStart enter active=" + WInt((int)InterlockedCompareExchange(&g_rtActive, 0, 0)) +
+          L" dirCount=" + WInt(g_rtDirCount));
     if (RtIsActive()) return true;
     /* 命中策略完全由设置里的 RTAction 决定（默认 0 = 只提示不处理），这里不得强行改写 */
     InterlockedExchange(&g_rtStop, 0);
@@ -787,24 +814,13 @@ bool RtStart()
         HANDLE h = CreateFileW(dirs[i].c_str(), FILE_LIST_DIRECTORY,
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_EXISTING,
-                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED, NULL);
+                               FILE_FLAG_BACKUP_SEMANTICS, NULL);   /* 同步句柄，不用 OVERLAPPED */
         if (h == INVALID_HANDLE_VALUE) continue;
         RtDir* d = &g_rtDirs[g_rtDirCount];
         d->h = h;
+        d->th = NULL;
         d->root = dirs[i];
         d->buf.resize(RT_BUF_SIZE);
-        d->ev = CreateEventW(NULL, TRUE, FALSE, NULL);
-        ZeroMemory(&d->ov, sizeof(d->ov));
-        d->ov.hEvent = d->ev;
-        if (!ReadDirectoryChangesW(h, &d->buf[0], (DWORD)d->buf.size(), TRUE,
-                                   FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE |
-                                   FILE_NOTIFY_CHANGE_LAST_WRITE,
-                                   NULL, &d->ov, NULL))
-        {
-            CloseHandle(d->ev);
-            CloseHandle(h);
-            continue;
-        }
         g_rtDirCount++;
     }
 
@@ -818,7 +834,9 @@ bool RtStart()
     }
 
     DWORD tid = 0;
-    g_rtWatchTh = CreateThread(NULL, 0, RtWatchThread, NULL, 0, &tid);
+    for (int i = 0; i < g_rtDirCount; i++)
+        g_rtDirs[i].th = CreateThread(NULL, 0, RtDirThread, &g_rtDirs[i], 0, &tid);
+    g_rtWatchTh = NULL;
     g_rtScanTh  = CreateThread(NULL, 0, RtScanThread, NULL, 0, &tid);
     InterlockedExchange(&g_rtActive, 1);
 
@@ -828,6 +846,8 @@ bool RtStart()
 
 void RtStop()
 {
+    RtDbg(L"RtStop enter active=" + WInt((int)InterlockedCompareExchange(&g_rtActive, 0, 0)) +
+          L" dirCount=" + WInt(g_rtDirCount));
     InterlockedExchange(&g_rtStop, 1);   /* 先叫停：启动中的 clamd 等待循环会立即退出 */
 
     /* 有后台启动线程在跑（正在载库或正在建线程）：等它自己收尾再动手，
@@ -861,11 +881,17 @@ void RtStop()
         if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
     }
 
+    /* 每个目录一个监视线程，且是同步阻塞在 ReadDirectoryChangesW 上：
+       先关句柄把阻塞的调用顶回来，再等线程退出（顺序不能反，否则会等 5 秒超时）。 */
     for (int i = 0; i < g_rtDirCount; i++)
     {
-        if (g_rtDirs[i].h) CancelIo(g_rtDirs[i].h);
-        if (g_rtDirs[i].ev) { CloseHandle(g_rtDirs[i].ev); g_rtDirs[i].ev = NULL; }
-        if (g_rtDirs[i].h)  { CloseHandle(g_rtDirs[i].h);  g_rtDirs[i].h = NULL; }
+        if (g_rtDirs[i].h) { CloseHandle(g_rtDirs[i].h); g_rtDirs[i].h = NULL; }
+    }
+    for (int i = 0; i < g_rtDirCount; i++)
+    {
+        HANDLE th = g_rtDirs[i].th;
+        g_rtDirs[i].th = NULL;
+        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
         g_rtDirs[i].buf.clear();
     }
     g_rtDirCount = 0;

@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 6.0  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 6.0  -  Antivirus Frontend"
-#define APP_VER     L"6.0.0"
+#define APP_TITLE   L"ClamAV Guard 6.2  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 6.2  -  Antivirus Frontend"
+#define APP_VER     L"6.2.0"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -52,6 +52,21 @@ inline std::wstring LSW(const std::wstring& zh, const std::wstring& en)
 #define WM_APP_DONE     (WM_APP + 2)   /* WPARAM = 进程退出码 */
 #define WM_APP_VERINFO  (WM_APP + 3)   /* LPARAM = new VerInfo */
 #define WM_APP_TRAY     (WM_APP + 4)
+#define WM_APP_RT       (WM_APP + 5)   /* LPARAM = new RtEvent（实时防护事件） */
+#define WM_APP_RT_DONE  (WM_APP + 6)   /* 实时防护启动/重启线程结束 */
+
+/* 实时防护 -> 主线程的事件 */
+enum {
+    RT_EV_STARTED = 0,   /* file = 监视目录数 */
+    RT_EV_HIT     = 1,   /* file = 路径，name = 病毒名 */
+    RT_EV_ERROR   = 2,   /* file = 附带路径，name = 错误说明 */
+    RT_EV_STOPPED = 3
+};
+struct RtEvent {
+    int kind;
+    std::wstring file;
+    std::wstring name;
+};
 
 /* ---------------- 老 SDK 常量补丁 ---------------- */
 #ifndef CLEARTYPE_QUALITY
@@ -182,12 +197,19 @@ struct Settings {
     int  schedMin;
     int  schedMode;              /* 0=快速 1=全盘              */
     std::vector<std::wstring> excludeDirs;
+
+    /* ---- 实时防护 ---- */
+    bool rtEnabled;              /* 实时防护总开关             */
+    std::vector<std::wstring> rtDirs;  /* 监视目录（空 = 默认目录）  */
+    int  rtAction;               /* 命中动作 0=仅报告 1=隔离 2=删除 */
+    bool rtAutoDevice;           /* 插入可移动盘自动纳入监视   */
 };
 
 /* ---------------- 扫描 / 威胁 ---------------- */
 struct ThreatItem {
     std::wstring file;
     std::wstring name;
+    std::wstring src;      /* 来源：实时监控 / 扫描 */
     std::wstring action;
     int row;
 };
@@ -339,6 +361,18 @@ std::wstring DateCn(const std::wstring& s);
 void AddThreatRow(const ThreatItem& t);
 void UpdateThreatAction(int row, const std::wstring& action);
 int  GetThreatRowCount();
+
+/* ---------------- rtprotect.cpp（实时防护） ---------------- */
+bool RtStart();
+void RtStop();
+void RtRestart();
+void RtRestartAsync();
+bool RtIsActive();
+bool RtEngineReady();
+int  RtHitCount();
+void RtResetHitCount();
+void RtWatchedDirs(std::vector<std::wstring>& v);
+void RtDefaultDirs(std::vector<std::wstring>& v);
 
 /* ---------------- dialogs.cpp ---------------- */
 void ShowSettingsDialog(HWND owner);

@@ -33,7 +33,7 @@ if ($LASTEXITCODE -ne 0) { Pop-Location; throw "windres 失败" }
 Pop-Location
 
 Write-Host "[2/3] 编译源文件 ..."
-$units = @("main", "scan", "dialogs", "settings", "proc", "util", "skin")
+$units = @("main", "scan", "dialogs", "settings", "proc", "util", "skin", "rtprotect")
 $objs  = @()
 $cflags = @("-m64", "-c", "-O2", "-DUNICODE", "-D_UNICODE", "-fno-strict-aliasing")
 if ($Std -ne "") { $cflags += "-std=$Std" }
@@ -57,7 +57,7 @@ if ($failed.Count -gt 0) {
 
 Write-Host "[3/3] 链接 ..."
 & $gpp -m64 -O2 -mwindows -static -o "bin\ClamAVGuard-x64.exe" @objs "build-x64\app.res" `
-    -lkernel32 -luser32 -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lversion
+    -lkernel32 -luser32 -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lversion -lws2_32
 if ($LASTEXITCODE -ne 0) { throw "链接失败" }
 
 Write-Host ""

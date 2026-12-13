@@ -56,7 +56,7 @@ if ($LASTEXITCODE -ne 0) { Pop-Location; throw "windres 失败" }
 Pop-Location
 
 Write-Host "[2/3] 编译源文件 ..."
-$units = @("main", "scan", "dialogs", "settings", "proc", "util", "skin")
+$units = @("main", "scan", "dialogs", "settings", "proc", "util", "skin", "rtprotect")
 $objs = @()
 foreach ($u in $units) {
     Write-Host "    src\$u.cpp"
@@ -71,7 +71,7 @@ Write-Host "[3/3] 链接 ..."
     $objs "build\app.res" `
     -L"$devcpp\lib" -L"$gcclib" `
     --start-group -lmingw32 -lmingwex -lgcc -lstdc++ -lmsvcrt `
-    -lkernel32 -luser32 -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lversion `
+    -lkernel32 -luser32 -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lversion -lws2_32 `
     --end-group "$gcclib\crtend.o"
 if ($LASTEXITCODE -ne 0) { throw "链接失败" }
 

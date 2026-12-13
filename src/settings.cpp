@@ -92,6 +92,10 @@ static void Defaults(Settings& s)
     s.schedMin       = 0;
     s.schedMode      = 0;
     s.excludeDirs.clear();
+    s.rtEnabled      = false;
+    s.rtDirs.clear();
+    s.rtAction       = 0;   /* 默认只提示不处理，由用户在查杀列表里自行选择 */
+    s.rtAutoDevice   = true;
 }
 
 /* 在常见位置查找 ClamAV */
@@ -190,6 +194,19 @@ void LoadSettings()
         if (!t.empty()) g_cfg.excludeDirs.push_back(t);
     }
 
+    g_cfg.rtEnabled    = ini.GetInt(L"RTEnabled", g_cfg.rtEnabled ? 1 : 0) != 0;
+    g_cfg.rtAction     = ini.GetInt(L"RTAction", g_cfg.rtAction);
+    g_cfg.rtAutoDevice = ini.GetInt(L"RTAutoDevice", g_cfg.rtAutoDevice ? 1 : 0) != 0;
+
+    g_cfg.rtDirs.clear();
+    std::wstring rtd = ini.Get(L"RTDirs", L"");
+    std::vector<std::wstring> rparts = SplitW(rtd, L'|');
+    for (size_t i = 0; i < rparts.size(); i++)
+    {
+        std::wstring t = TrimW(rparts[i]);
+        if (!t.empty()) g_cfg.rtDirs.push_back(t);
+    }
+
     DetectClamAV(g_cfg);
     /* 未配置时默认放在 exe 同级目录；用户自定义过就尊重配置 */
     {
@@ -198,6 +215,7 @@ void LoadSettings()
         if (g_cfg.quarantineDir.empty()) g_cfg.quarantineDir = JoinPath(root, L"quarantine");
     }
     if (g_cfg.action < 0 || g_cfg.action > 2) g_cfg.action = 0;
+    if (g_cfg.rtAction < 0 || g_cfg.rtAction > 2) g_cfg.rtAction = 0;
     if (g_cfg.lang != LANG_EN) g_cfg.lang = LANG_ZH;
     g_lang = g_cfg.lang;
     if (g_cfg.maxFileSizeMB < 0) g_cfg.maxFileSizeMB = 0;
@@ -245,6 +263,17 @@ void SaveSettings()
         ex += g_cfg.excludeDirs[i];
     }
     ini.Set(L"ExcludeDirs", ex);
+
+    ini.Set(L"RTEnabled", g_cfg.rtEnabled ? L"1" : L"0");
+    ini.Set(L"RTAction", WInt(g_cfg.rtAction));
+    ini.Set(L"RTAutoDevice", g_cfg.rtAutoDevice ? L"1" : L"0");
+    std::wstring rtd;
+    for (size_t i = 0; i < g_cfg.rtDirs.size(); i++)
+    {
+        if (!rtd.empty()) rtd += L"|";
+        rtd += g_cfg.rtDirs[i];
+    }
+    ini.Set(L"RTDirs", rtd);
     ini.Save(path);
     EnsureDirW(g_cfg.quarantineDir);
     EnsureDirW(g_cfg.logDir);

@@ -754,10 +754,10 @@ static void SetColumnWidths()
     RECT rc;
     GetClientRect(g_hList, &rc);
     int w = rc.right - rc.left;
-    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 0, (LPARAM)0);
-    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 0, (LPARAM)(int)(w * 0.52));
-    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 1, (LPARAM)(int)(w * 0.28));
-    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 2, (LPARAM)(w - (int)(w * 0.80) - S(4)));
+    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 0, (LPARAM)(int)(w * 0.44));
+    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 1, (LPARAM)(int)(w * 0.26));
+    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 2, (LPARAM)(int)(w * 0.14));
+    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 3, (LPARAM)(w - (int)(w * 0.84) - S(4)));
 }
 
 void AddThreatRow(const ThreatItem& t)
@@ -771,14 +771,16 @@ void AddThreatRow(const ThreatItem& t)
     it.pszText = (LPWSTR)t.file.c_str();
     int row = (int)SendMessageW(g_hList, LVM_INSERTITEMW, 0, (LPARAM)&it);
     ListView_SetItemText(g_hList, row, 1, (LPWSTR)t.name.c_str());
-    ListView_SetItemText(g_hList, row, 2, (LPWSTR)LS(L"待处理", L"Pending"));
+    std::wstring src = t.src.empty() ? std::wstring(LS(L"扫描", L"Scan")) : t.src;
+    ListView_SetItemText(g_hList, row, 2, (LPWSTR)src.c_str());
+    ListView_SetItemText(g_hList, row, 3, (LPWSTR)LS(L"待处理", L"Pending"));
     SendMessageW(g_hList, LVM_ENSUREVISIBLE, (WPARAM)row, FALSE);
 }
 
 void UpdateThreatAction(int row, const std::wstring& action)
 {
     if (!g_hList) return;
-    ListView_SetItemText(g_hList, row, 2, (LPWSTR)action.c_str());
+    ListView_SetItemText(g_hList, row, 3, (LPWSTR)action.c_str());
 }
 
 /* 处理单条威胁：1 = 隔离，2 = 删除 */
@@ -802,7 +804,9 @@ static void ApplyOneThreat(HWND h, int row, int act)
 
     g_threats[row].action = out;
     UpdateThreatAction(row, out);
-    LogLine(LS(L"[处理] ", L"[Action] ") + f + L" -> " + out);
+    LogLine(LS(L"[处理] ", L"[Action] ") +
+            (g_threats[row].src.empty() ? std::wstring(LS(L"扫描 ", L"Scan ")) : (g_threats[row].src + L" ")) +
+            f + L" -> " + out);
     if (g_hStatus) SetStatusPart(1, LSW(L"已完成 ", L"Done: ") + out);
     InvalidateRect(h, NULL, FALSE);
 }
@@ -899,6 +903,26 @@ static void TrayRemove(HWND h)
     nid.uID = 1;
     Shell_NotifyIconW(NIM_DELETE, &nid);
     g_trayAdded = false;
+}
+
+/* 托盘气泡：实时防护发现威胁时提示。5 秒内多条合并成一条，避免一口气弹几十个 */
+static void TrayBalloon(const std::wstring& title, const std::wstring& text, DWORD flags)
+{
+    if (!g_hMain) return;
+    if (!g_trayAdded) TrayAdd(g_hMain);
+    if (!g_trayAdded) return;
+
+    NOTIFYICONDATAW nid;
+    ZeroMemory(&nid, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_hMain;
+    nid.uID = 1;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = flags;
+    nid.uTimeout = 6000;
+    lstrcpynW(nid.szInfoTitle, title.c_str(), 63);
+    lstrcpynW(nid.szInfo, text.c_str(), 255);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
 static void ShowMainWindow(HWND h)
@@ -2300,7 +2324,7 @@ static void PaintChrome3(HDC hdc, int W, int H)
     RECT vr;
     vr.left = S(70) + szName.cx + szSpace.cx;
     vr.right = vr.left + S(70); vr.top = S(4); vr.bottom = hdrH - S(18);
-    DrawTextW(hdc, L"6.0", -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, L"6.2", -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     SelectObject(hdc, g_fSmall);
     SetTextColor(hdc, RGB(84, 122, 162));
@@ -3214,7 +3238,7 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
 
     /* 产品名 + 版本号（盾牌在底图里） */
     UIText(hdc, APP_NAME, 262, 152, 900, 252, DK(66), RGB(15, 58, 112), true, DT_LEFT);
-    UIText(hdc, L"6.0", 765, 152, 1030, 252, DK(66), RGB(146, 192, 236), true, DT_LEFT);
+    UIText(hdc, L"6.2", 765, 152, 1030, 252, DK(66), RGB(146, 192, 236), true, DT_LEFT);
 
     /* 右侧库信息 */
     {
@@ -3240,10 +3264,17 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
     /* 底部状态栏文字 */
     {
         std::wstring st;
+        std::wstring prot;
+        if (g_scan.running) prot = LS(L"正在扫描", L"Scanning");
+        else if (g_cfg.rtEnabled && RtIsActive()) prot = LS(L"安全", L"Safe");
+        else if (g_cfg.rtEnabled) prot = LS(L"实时防护启动中", L"RT starting");
+        else prot = LS(L"正常", L"Normal");
+
         if (g_lang == LANG_EN)
         {
-            st = L"Protection: ";
-            st += g_scan.running ? L"Scanning" : L"Normal";
+            st = L"Protection: " + prot;
+            if (RtHitCount() > 0)
+                st += L" (" + WInt(RtHitCount()) + L" real-time findings)";
             st += L"    ·    Database ";
             st += g_scan.sigs.empty() ? std::wstring(L"not found") : g_scan.sigs;
             st += L"    ·    ClamAV ";
@@ -3251,8 +3282,9 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
         }
         else
         {
-            st = L"防护状态：";
-            st += g_scan.running ? L"正在扫描" : L"正常";
+            st = L"防护状态：" + prot;
+            if (RtHitCount() > 0)
+                st += L"（实时防护发现 " + WInt(RtHitCount()) + L" 项）";
             st += L"    ·    病毒库 ";
             st += g_scan.sigs.empty() ? std::wstring(L"未检测到") : g_scan.sigs;
             st += L"    ·    ClamAV ";
@@ -3617,13 +3649,14 @@ static void CreateControls(HWND h)
                  LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
 
     LVCOLUMNW col;
-    const wchar_t* heads[3] = {
+    const wchar_t* heads[4] = {
         LS(L"文件", L"File"),
         LS(L"威胁名称", L"Threat name"),
+        LS(L"来源", L"Source"),
         LS(L"处理", L"Action")
     };
-    int widths[3] = { 400, 220, 120 };
-    for (i = 0; i < 3; i++)
+    int widths[4] = { 400, 240, 120, 120 };
+    for (i = 0; i < 4; i++)
     {
         ZeroMemory(&col, sizeof(col));
         col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
@@ -4281,6 +4314,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 std::wstring body = LS(L"威胁名称：", L"Threat: ") + g_threats[hit].name +
                                     LS(L"\n特征家族：", L"\nFamily: ") + ThreatFamily(g_threats[hit].name) +
                                     LS(L"\n病毒类型：", L"\nType: ") + ThreatKindCn(g_threats[hit].name) +
+                                    LS(L"\n发现来源：", L"\nSource: ") +
+                                    (g_threats[hit].src.empty() ? std::wstring(LS(L"扫描", L"Scan")) : g_threats[hit].src) +
                                     LS(L"\n\n文件路径：", L"\n\nFile: ") + g_threats[hit].file +
                                     LS(L"\n\n当前状态：", L"\n\nStatus: ") +
                                     (g_threats[hit].action.empty() ? LSW(L"待处理", L"Pending")
@@ -4344,6 +4379,79 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    case WM_APP_RT:
+    {
+        RtEvent* ev = (RtEvent*)lp;
+        if (!ev) return 0;
+        if (ev->kind == RT_EV_STARTED)
+        {
+            LogLine(LS(L"[实时] 实时防护已启动，监视目录：", L"[RT] Real-time protection started, watching: ") + ev->file +
+                    LS(L" 个", L" folder(s)"));
+            if (g_cfg.rtAction == 1)
+                LogLine(LS(L"[实时] 命中策略：自动隔离（同时记入查杀列表与日志）",
+                           L"[RT] Policy: auto-quarantine (also logged to the result list)"));
+            else if (g_cfg.rtAction == 2)
+                LogLine(LS(L"[实时] 命中策略：自动删除（同时记入查杀列表与日志）",
+                           L"[RT] Policy: auto-delete (also logged to the result list)"));
+            else
+                LogLine(LS(L"[实时] 命中策略：只提示不处理（记录进查杀列表，由用户决定处置）",
+                           L"[RT] Policy: report only (findings go to the result list for you to handle)"));
+            RefreshInfoPanel();
+            InvalidateRect(h, NULL, FALSE);
+        }
+        else if (ev->kind == RT_EV_HIT)
+        {
+            ThreatItem it;
+            it.file = ev->file;
+            it.name = ev->name;
+            it.src = LS(L"实时监控", L"Real-time");
+            it.action = L"";
+            it.row = GetThreatRowCount();
+            g_threats.push_back(it);
+            AddThreatRow(g_threats[g_threats.size() - 1]);
+            LogLine(LS(L"[实时][威胁] ", L"[RT][Threat] ") + ev->name + L"  " + ev->file);
+            /* 设置里选了"自动隔离/自动删除"才动手；默认"只提示"，等用户自己点 */
+            if (g_cfg.rtAction == 1 || g_cfg.rtAction == 2)
+                ApplyOneThreat(h, GetThreatRowCount() - 1, g_cfg.rtAction);
+
+            /* 气泡：5 秒内只弹一次，多条合并成"等 N 项" */
+            static DWORD s_lastBalloon = 0;
+            static int   s_pending = 0;
+            s_pending++;
+            DWORD now = GetTickCount();
+            if (s_lastBalloon == 0 || (DWORD)(now - s_lastBalloon) > 5000)
+            {
+                s_lastBalloon = now;
+                std::wstring body = ev->name + L"\n" + FileNameOf(ev->file);
+                if (s_pending > 1)
+                    body += LSW(L"\n（另有 ", L"\n(plus ") + WInt(s_pending - 1) +
+                            LSW(L" 项待处理）", L" more)");
+                s_pending = 0;
+                TrayBalloon(LS(L"实时防护发现威胁", L"Real-time protection alert"), body, NIIF_WARNING);
+            }
+
+            SetStatusPart(0, LSW(L"实时防护已发现 ", L"RT findings: ") + WInt(RtHitCount()) +
+                             LS(L" 项，请在清单中处理", L" - handle them in the list"));
+            RefreshInfoPanel();
+            InvalidateRect(h, NULL, FALSE);
+        }
+        else if (ev->kind == RT_EV_ERROR)
+        {
+            LogLine(LS(L"[实时][错误] ", L"[RT][Error] ") +
+                    (ev->file.empty() ? std::wstring(L"") : (ev->file + L"  ")) + ev->name);
+            TrayBalloon(LS(L"实时防护提示", L"Real-time protection"), ev->name, NIIF_ERROR);
+            RefreshInfoPanel();
+            InvalidateRect(h, NULL, FALSE);
+        }
+        delete ev;
+        return 0;
+    }
+
+    case WM_APP_RT_DONE:
+        RefreshInfoPanel();
+        InvalidateRect(h, NULL, FALSE);
+        return 0;
+
     case WM_APP_TRAY:
     {
         if (lp == WM_LBUTTONDBLCLK) ShowMainWindow(h);
@@ -4385,6 +4493,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 InflateRect(&ur, 2, 2);
                 InvalidateRect(h, &ur, FALSE);
             }
+            return 0;
+        }
+        if (wp == 10)
+        {
+            /* 调试开关：CLAMV_OPEN_SETTINGS=1 启动后自动打开设置窗口（离屏核对用） */
+            KillTimer(h, 10);
+            SendMessageW(h, WM_COMMAND, IDM_TOOL_SETTINGS, 0);
             return 0;
         }
         if (wp == 2)
@@ -4456,6 +4571,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         LogLine(LS(L"[调试] 主窗口 WM_DESTROY", L"[Debug] main window WM_DESTROY"));
         KillTimer(h, 1);
         StopJob();
+        RtStop();                /* 先收实时防护，别让扫描线程在窗口销毁后还往这里发消息 */
         TrayRemove(h);
         if (g_hAccel) { DestroyAcceleratorTable(g_hAccel); g_hAccel = NULL; }
         LogFileClose();          /* 退出前把日志缓冲落盘并关句柄 */
@@ -4719,9 +4835,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
 
         g_shownTick = GetTickCount();
         TrayAdd(g_hMain);   /* 界面已经画出来了，再挂托盘 */
+
+        /* 调试开关：CLAMV_OPEN_SETTINGS=1 启动后自动打开设置窗口（离屏核对用） */
+        if (GetEnvironmentVariableW(L"CLAMV_OPEN_SETTINGS", NULL, 0) > 0)
+            SetTimer(g_hMain, 10, 700, NULL);
     }
 
     RefreshVersionInfoAsync();
+    /* 实时防护：设置里开着就在后台把引擎拉起来（clamd 载库十几秒，不挡界面） */
+    if (g_cfg.rtEnabled) RtRestartAsync();
     /* 启动时自动升级：静默进行，不弹任何提示窗口 */
     if (g_cfg.updateOnStart && FileExistsW(g_cfg.freshclamPath))
     {

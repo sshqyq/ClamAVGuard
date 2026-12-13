@@ -155,6 +155,7 @@ static bool TryFileResultLine(const std::wstring& t)
         ThreatItem it;
         it.file = file;
         it.name = name;
+        it.src = LS(L"扫描", L"Scan");
         it.action = L"";
         it.row = GetThreatRowCount();
         g_threats.push_back(it);

@@ -114,6 +114,7 @@ enum {
     IDS_CHK_REC, IDS_CHK_HEUR, IDS_CHK_PUA, IDS_MAXSIZE, IDS_EXCL,
     IDS_ACTION, IDS_CHK_UPD, IDS_CHK_TRAY, IDS_CHK_SCHED, IDS_SCHEDTIME, IDS_SCHEDMODE,
     IDS_LANG,
+    IDS_RT_ENABLE, IDS_RT_DIRS, IDS_RT_ACTION, IDS_RT_DEVICE,
     IDS_OK, IDS_CANCEL
 };
 
@@ -121,6 +122,7 @@ struct SetUi {
     HWND dir, clamscan, freshclam, db, conf, quar, logdir;
     HWND chkRec, chkHeur, chkPua, maxsize, excl;
     HWND action, chkUpd, chkTray, chkSched, schedTime, schedMode, lang;
+    HWND rtEnable, rtDirs, rtAction, rtDevice;
 };
 static SetUi* g_su = NULL;
 
@@ -191,8 +193,29 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         SendMessageW(u->lang, CB_ADDSTRING, 0, (LPARAM)L"English");
         DlgCtl(h, L"STATIC", LS(L"（重启程序后生效）", L"(takes effect after restarting)"), SS_LEFT, 322, 600, 220, 20, -1, g_fUI);
 
-        DlgCtl(h, L"BUTTON", LS(L"保存", L"Save"), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 226, 650, 96, 30, IDS_OK, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"取消", L"Cancel"), WS_TABSTOP | BS_PUSHBUTTON, W - 120, 650, 96, 30, IDS_CANCEL, g_fUI);
+        /* ---- 实时防护 ---- */
+        DlgCtl(h, L"BUTTON", LS(L" 实时防护 ", L" Real-time protection "), BS_GROUPBOX, 10, 644, W - 20, 188, -1, g_fUI);
+        u->rtEnable = DlgCtl(h, L"BUTTON",
+            LS(L"启用实时防护（监视目录内的文件写入完成后立即扫描）",
+               L"Enable real-time protection (scan files right after they are written)"),
+            BS_AUTOCHECKBOX | WS_TABSTOP, 26, 666, 520, 22, IDS_RT_ENABLE, g_fUI);
+        DlgCtl(h, L"STATIC", LS(L"监视目录（每行一个，留空 = 桌面、下载、文档、临时目录）：",
+                               L"Watched folders (one per line, empty = Desktop, Downloads, Documents, Temp):"),
+                SS_LEFT, 26, 692, W - 52, 20, -1, g_fUI);
+        u->rtDirs = DlgCtl(h, L"EDIT", L"",
+            WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_TABSTOP,
+            26, 712, W - 52, 52, IDS_RT_DIRS, g_fUI);
+        DlgCtl(h, L"STATIC", LS(L"命中威胁时：", L"On threat found:"), SS_LEFT, 26, 774, 100, 20, -1, g_fUI);
+        u->rtAction = DlgCtl(h, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                             130, 770, 180, 200, IDS_RT_ACTION, g_fUI);
+        SendMessageW(u->rtAction, CB_ADDSTRING, 0, (LPARAM)LS(L"仅报告（不做处理）", L"Report only (do nothing)"));
+        SendMessageW(u->rtAction, CB_ADDSTRING, 0, (LPARAM)LS(L"自动隔离到隔离区", L"Quarantine the file"));
+        SendMessageW(u->rtAction, CB_ADDSTRING, 0, (LPARAM)LS(L"自动删除文件", L"Delete the file"));
+        u->rtDevice = DlgCtl(h, L"BUTTON", LS(L"插入 U 盘 / 移动硬盘时自动纳入监视", L"Watch removable drives automatically"),
+            BS_AUTOCHECKBOX | WS_TABSTOP, 330, 772, 300, 22, IDS_RT_DEVICE, g_fUI);
+
+        DlgCtl(h, L"BUTTON", LS(L"保存", L"Save"), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 226, 848, 96, 30, IDS_OK, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"取消", L"Cancel"), WS_TABSTOP | BS_PUSHBUTTON, W - 120, 848, 96, 30, IDS_CANCEL, g_fUI);
         return 0;
     }
 
@@ -236,6 +259,20 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             g_cfg.lang           = (int)SendMessageW(u->lang, CB_GETCURSEL, 0, 0);
             if (g_cfg.lang != LANG_EN) g_cfg.lang = LANG_ZH;
 
+            g_cfg.rtEnabled = SendMessageW(u->rtEnable, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_cfg.rtAction  = (int)SendMessageW(u->rtAction, CB_GETCURSEL, 0, 0);
+            if (g_cfg.rtAction < 0 || g_cfg.rtAction > 2) g_cfg.rtAction = 1;
+            g_cfg.rtAutoDevice = SendMessageW(u->rtDevice, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_cfg.rtDirs.clear();
+            {
+                std::vector<std::wstring> rl = SplitLines(GetTxt(u->rtDirs));
+                for (size_t i = 0; i < rl.size(); i++)
+                {
+                    std::wstring t = TrimW(rl[i]);
+                    if (!t.empty()) g_cfg.rtDirs.push_back(t);
+                }
+            }
+
             std::wstring tm = TrimW(GetTxt(u->schedTime));
             int hh = 3, mm = 0;
             size_t c = tm.find(L':');
@@ -270,6 +307,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 EnsureFreshclamConf(false);
             RefreshInfoPanel();
             RefreshVersionInfoAsync();
+            RtRestartAsync();   /* 实时防护开关/目录/策略变了：后台重启，不卡对话框 */
             DestroyWindow(h);
             return 0;
         }
@@ -338,7 +376,21 @@ void ShowSettingsDialog(HWND owner)
     }
     SetTxt(u.excl, ex);
 
-    CenterDialog(h, owner, 660, 716);
+    /* 实时防护 */
+    SendMessageW(u.rtEnable, BM_SETCHECK, g_cfg.rtEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(u.rtAction, CB_SETCURSEL, (WPARAM)(g_cfg.rtAction < 0 ? 1 : g_cfg.rtAction), 0);
+    SendMessageW(u.rtDevice, BM_SETCHECK, g_cfg.rtAutoDevice ? BST_CHECKED : BST_UNCHECKED, 0);
+    {
+        std::wstring rd;
+        for (size_t i = 0; i < g_cfg.rtDirs.size(); i++)
+        {
+            if (i) rd += L"\r\n";
+            rd += g_cfg.rtDirs[i];
+        }
+        SetTxt(u.rtDirs, rd);
+    }
+
+    CenterDialog(h, owner, 660, 940);
     ShowWindow(h, SW_SHOW);
     SetFocus(u.clamscan);
     RunModal(h, owner);

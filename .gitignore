@@ -139,3 +139,7 @@ desktop.ini
 
 # 64 位构建中间产物
 /build-x64/
+!/tools/grab-rt-settings.ps1
+!/tools/shot-rt-final.ps1
+!/tools/grab-main-window.ps1
+!/tools/grab-rt-doc-shot.ps1

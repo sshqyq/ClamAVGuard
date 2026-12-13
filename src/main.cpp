@@ -944,6 +944,7 @@ static void PrewarmUI(HWND h);   /* 先声明：静默启动后首次唤出要�
 static void ShowMainWindow(HWND h)
 {
     g_userShown = true;      /* 用户明确要看了：停止 /tray 的自动回收 */
+    KillTimer(h, 9);         /* 看护定时器从此不再需要，立刻停掉 */
     /* /tray 静默启动时（见 WinMain）为了让开机更快，故意没做 PrewarmUI，
        首帧快照是空的。这里现场补一张：底图 + 全部子控件（文字/表头/状态栏）
        一次合成，窗口露面第一帧就是完整画面，不会先出空底图、再让文字一个个补齐。 */
@@ -4348,6 +4349,15 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             {
                 wp2->flags &= ~SWP_SHOWWINDOW;
                 wp2->flags |= SWP_NOACTIVATE;
+                /* 留个痕：谁想把它顶出来、带什么标志，方便以后定位 */
+                static int logged = 0;
+                if (logged < 5)
+                {
+                    logged++;
+                    wchar_t buf[128];
+                    wsprintfW(buf, L"[启动] 拦截外部显示主界面请求 flags=0x%08X", (unsigned)wp2->flags);
+                    LogLine(buf);
+                }
             }
         }
         break;   /* 交给 DefWindowProc 继续处理 */
@@ -4814,17 +4824,16 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         {
             /* /tray 启动后的看护：登录早期可能被系统（会话恢复）、壳层或第三方
                “启动优化”工具把窗口顶出来，这里把它收回去。
-               以前只看护 6 秒，explorer/任务栏晚就绪时来不及；现在看护 180 秒，
-               用户一旦自己唤出（g_userShown）就立刻停手。 */
-            static int guard = 0;
-            guard++;
+               以前只看护 6 秒 / 180 秒，都只是"窗口期"；现在改成**一直看着**：
+               只要用户还没主动唤出（!g_userShown），窗口一露头就收回。
+               用户点了托盘（ShowMainWindow 会置 g_userShown 并 KillTimer(9)）之后
+               定时器即停，不会跟用户抢窗口。 */
             if (!g_trayAdded) TrayAdd(h);   /* explorer 晚就绪时补挂托盘图标 */
             if (g_startHidden && !g_userShown && IsWindowVisible(h))
             {
                 ShowWindow(h, SW_HIDE);
                 LogLine(LS(L"[启动] 已自动收回被系统弹出的主界面", L"[Startup] main window pulled back to tray"));
             }
-            if (guard >= 360) KillTimer(h, 9);
             return 0;
         }
         if (wp == 11)
@@ -5125,10 +5134,12 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     if (startHidden)
     {
         g_startHidden = true;
+        /* 先离屏把完整首帧画好（此时窗口不可见），这样用户待会儿从托盘唤出，
+           第一眼就是完整画面；也避免"空底图 + 文字后补"的半成品被截到 */
+        PrewarmUI(g_hMain);
         ShowWindow(g_hMain, SW_HIDE);
         TrayAdd(g_hMain);
-        /* 登录早期 explorer 可能还没准备好，托盘图标会添加失败；这里补一次重试窗口，
-           同时兼作“被系统顶出主界面”的看护定时器（见 WM_TIMER / wp==9） */
+        /* 托盘图标兜底重试 + **常驻**看护：用户主动唤出前，窗口一露头就收回 */
         SetTimer(g_hMain, 9, 500, NULL);
     }
     else

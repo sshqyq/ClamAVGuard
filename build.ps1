@@ -71,7 +71,7 @@ Write-Host "[3/3] 链接 ..."
     $objs "build\app.res" `
     -L"$devcpp\lib" -L"$gcclib" `
     --start-group -lmingw32 -lmingwex -lgcc -lstdc++ -lmsvcrt `
-    -lkernel32 -luser32 -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lversion -lws2_32 `
+    -lkernel32 -luser32 -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lversion -lws2_32 -liphlpapi `
     --end-group "$gcclib\crtend.o"
 if ($LASTEXITCODE -ne 0) { throw "链接失败" }
 

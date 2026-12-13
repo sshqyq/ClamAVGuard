@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 6.2  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 6.2  -  Antivirus Frontend"
-#define APP_VER     L"6.2.0"
+#define APP_TITLE   L"ClamAV Guard 6.3  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 6.3  -  Antivirus Frontend"
+#define APP_VER     L"6.3.0"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -54,6 +54,7 @@ inline std::wstring LSW(const std::wstring& zh, const std::wstring& en)
 #define WM_APP_TRAY     (WM_APP + 4)
 #define WM_APP_RT       (WM_APP + 5)   /* LPARAM = new RtEvent（实时防护事件） */
 #define WM_APP_RT_DONE  (WM_APP + 6)   /* 实时防护启动/重启线程结束 */
+#define WM_APP_MEMCHK   (WM_APP + 7)   /* WPARAM = 采样到的 CPU 利用率（百分比） */
 
 /* 实时防护 -> 主线程的事件 */
 enum {
@@ -203,6 +204,12 @@ struct Settings {
     std::vector<std::wstring> rtDirs;  /* 监视目录（空 = 默认目录）  */
     int  rtAction;               /* 命中动作 0=仅报告 1=隔离 2=删除 */
     bool rtAutoDevice;           /* 插入可移动盘自动纳入监视   */
+    bool rtScanArchive;          /* 实时防护是否展开压缩包扫描（默认关） */
+
+    /* ---- 定时内存扫描（依赖实时防护开启） ---- */
+    bool memSchedEnabled;        /* 是否按间隔自动扫描内存（默认关）   */
+    int  memSchedMin;            /* 间隔（分钟，默认 60）              */
+    int  memSchedCpuMax;         /* CPU 利用率阈值（%，默认 20，超过则跳过本次） */
 };
 
 /* ---------------- 扫描 / 威胁 ---------------- */
@@ -310,9 +317,16 @@ bool RunCapture(const std::wstring& exe, const std::wstring& args,
                 std::wstring& output, DWORD timeoutMs, DWORD* exitCode);
 bool StartJob(const std::wstring& exe, const std::wstring& args);
 void StopJob();
+void KillClamResidue();      /* 退出兜底：清掉本程序的 ClamAV 子进程残留 */
 bool JobRunning();
+/* 进程守护 Job：进程一退出（含被强杀）就把所有子进程（clamscan / freshclam / clamd）一起收掉 */
+void InitKillJob();
+HANDLE KillJobHandle();
+/* 把已创建的子进程挂进守护 Job（实时防护自己拉起的 clamd 用） */
+bool AssignToKillJob(HANDLE proc);
 
 /* ---------------- scan.cpp ---------------- */
+void ArmMemSchedTimer();     /* 按当前配置（重新）布置定时内存扫描的定时器 */
 void ScanQuick();
 void ScanMemory();
 void ScanAll();

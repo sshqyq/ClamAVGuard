@@ -96,6 +96,10 @@ static void Defaults(Settings& s)
     s.rtDirs.clear();
     s.rtAction       = 0;   /* 默认只提示不处理，由用户在查杀列表里自行选择 */
     s.rtAutoDevice   = true;
+    s.rtScanArchive  = false;  /* 默认不展开压缩包：解包扫描的 CPU / 内存开销成倍增加 */
+    s.memSchedEnabled = false; /* 定时内存扫描默认关，由用户显式打开 */
+    s.memSchedMin     = 60;
+    s.memSchedCpuMax  = 20;
 }
 
 /* 在常见位置查找 ClamAV */
@@ -197,6 +201,14 @@ void LoadSettings()
     g_cfg.rtEnabled    = ini.GetInt(L"RTEnabled", g_cfg.rtEnabled ? 1 : 0) != 0;
     g_cfg.rtAction     = ini.GetInt(L"RTAction", g_cfg.rtAction);
     g_cfg.rtAutoDevice = ini.GetInt(L"RTAutoDevice", g_cfg.rtAutoDevice ? 1 : 0) != 0;
+    g_cfg.rtScanArchive = ini.GetInt(L"RTScanArchive", g_cfg.rtScanArchive ? 1 : 0) != 0;
+    g_cfg.memSchedEnabled = ini.GetInt(L"MemSchedEnabled", g_cfg.memSchedEnabled ? 1 : 0) != 0;
+    g_cfg.memSchedMin     = ini.GetInt(L"MemSchedMin", g_cfg.memSchedMin);
+    g_cfg.memSchedCpuMax  = ini.GetInt(L"MemSchedCpuMax", g_cfg.memSchedCpuMax);
+    if (g_cfg.memSchedMin < 5) g_cfg.memSchedMin = 5;
+    if (g_cfg.memSchedMin > 1440) g_cfg.memSchedMin = 1440;
+    if (g_cfg.memSchedCpuMax < 1) g_cfg.memSchedCpuMax = 1;
+    if (g_cfg.memSchedCpuMax > 100) g_cfg.memSchedCpuMax = 100;
 
     g_cfg.rtDirs.clear();
     std::wstring rtd = ini.Get(L"RTDirs", L"");
@@ -267,6 +279,10 @@ void SaveSettings()
     ini.Set(L"RTEnabled", g_cfg.rtEnabled ? L"1" : L"0");
     ini.Set(L"RTAction", WInt(g_cfg.rtAction));
     ini.Set(L"RTAutoDevice", g_cfg.rtAutoDevice ? L"1" : L"0");
+    ini.Set(L"RTScanArchive", g_cfg.rtScanArchive ? L"1" : L"0");
+    ini.Set(L"MemSchedEnabled", g_cfg.memSchedEnabled ? L"1" : L"0");
+    ini.Set(L"MemSchedMin", WInt(g_cfg.memSchedMin));
+    ini.Set(L"MemSchedCpuMax", WInt(g_cfg.memSchedCpuMax));
     std::wstring rtd;
     for (size_t i = 0; i < g_cfg.rtDirs.size(); i++)
     {

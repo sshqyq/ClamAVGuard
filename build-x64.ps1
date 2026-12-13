@@ -57,7 +57,7 @@ if ($failed.Count -gt 0) {
 
 Write-Host "[3/3] 链接 ..."
 & $gpp -m64 -O2 -mwindows -static -o "bin\ClamAVGuard-x64.exe" @objs "build-x64\app.res" `
-    -lkernel32 -luser32 -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lversion -lws2_32
+    -lkernel32 -luser32 -lgdi32 -lcomdlg32 -lcomctl32 -lshell32 -ladvapi32 -lole32 -luuid -lversion -lws2_32 -liphlpapi
 if ($LASTEXITCODE -ne 0) { throw "链接失败" }
 
 Write-Host ""

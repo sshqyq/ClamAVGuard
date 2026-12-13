@@ -1,11 +1,100 @@
 /* proc.cpp : 子进程执行（异步带输出回传 / 同步捕获输出） */
 #include "app.h"
+#include <tlhelp32.h>
 #include <stdio.h>
 
 static CRITICAL_SECTION g_cs;
 static bool     g_csReady = false;
 static HANDLE   g_hProc = NULL;      /* 当前异步任务进程句柄 */
 static LONG     g_running = 0;
+static HANDLE   g_killJob = NULL;    /* 子进程守护 Job（KILL_ON_JOB_CLOSE） */
+
+/* 32 位的 Dev-C++ 头文件（Win2000 时代）里没有 Job Object 的声明与常量，
+   这里自带一份结构 + 从 kernel32 动态取函数，两套工具链都能编、都不依赖导入库 */
+#ifndef JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+#define JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE 0x00002000
+#endif
+#ifndef JobObjectExtendedLimitInformation
+#define JobObjectExtendedLimitInformation 9
+#endif
+
+struct CgJobBasicLimit
+{
+    LARGE_INTEGER PerProcessUserTimeLimit;
+    LARGE_INTEGER PerJobUserTimeLimit;
+    DWORD         LimitFlags;
+    SIZE_T        MinimumWorkingSetSize;
+    SIZE_T        MaximumWorkingSetSize;
+    DWORD         ActiveProcessLimit;
+    ULONG_PTR     Affinity;
+    DWORD         PriorityClass;
+    DWORD         SchedulingClass;
+};
+struct CgJobExtendedLimit
+{
+    CgJobBasicLimit BasicLimitInformation;
+    IO_COUNTERS     IoInfo;
+    SIZE_T          ProcessMemoryLimit;
+    SIZE_T          JobMemoryLimit;
+    SIZE_T          PeakProcessMemoryUsed;
+    SIZE_T          PeakJobMemoryUsed;
+};
+typedef HANDLE (WINAPI *PFN_CreateJobObjectW)(LPSECURITY_ATTRIBUTES, LPCWSTR);
+typedef BOOL   (WINAPI *PFN_SetInformationJobObject)(HANDLE, int, LPVOID, DWORD);
+typedef BOOL   (WINAPI *PFN_AssignProcessToJobObject)(HANDLE, HANDLE);
+
+static PFN_CreateJobObjectW        pfnCreateJob = NULL;
+static PFN_SetInformationJobObject pfnSetJobInfo = NULL;
+static PFN_AssignProcessToJobObject pfnAssignJob = NULL;
+static bool g_jobApiReady = false;
+
+static void LoadJobApi()
+{
+    if (g_jobApiReady) return;
+    HMODULE k = GetModuleHandleW(L"kernel32.dll");
+    if (k)
+    {
+        pfnCreateJob   = (PFN_CreateJobObjectW)GetProcAddress(k, "CreateJobObjectW");
+        pfnSetJobInfo  = (PFN_SetInformationJobObject)GetProcAddress(k, "SetInformationJobObject");
+        pfnAssignJob   = (PFN_AssignProcessToJobObject)GetProcAddress(k, "AssignProcessToJobObject");
+    }
+    g_jobApiReady = true;
+}
+
+/* 进程守护 Job：本程序无论怎么退出（正常退出、退出时崩溃、被任务管理器强杀），
+   只要进程句柄关掉，Job 里挂的所有子进程都会被系统一起收掉，
+   不会留下 clamscan / freshclam / clamd 在后台吃内存。 */
+void InitKillJob()
+{
+    if (g_killJob) return;
+    LoadJobApi();
+    if (!pfnCreateJob || !pfnSetJobInfo) return;
+    g_killJob = pfnCreateJob(NULL, NULL);
+    if (!g_killJob) return;
+    CgJobExtendedLimit li;
+    ZeroMemory(&li, sizeof(li));
+    li.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    pfnSetJobInfo(g_killJob, JobObjectExtendedLimitInformation, &li, sizeof(li));
+}
+
+HANDLE KillJobHandle()
+{
+    return g_killJob;
+}
+
+/* 把刚创建的子进程挂进守护 Job；挂失败不影响功能，只是少了兜底 */
+static void AssignKillJob(HANDLE proc)
+{
+    LoadJobApi();
+    if (g_killJob && proc && pfnAssignJob) pfnAssignJob(g_killJob, proc);
+}
+
+bool AssignToKillJob(HANDLE proc)
+{
+    LoadJobApi();
+    if (!g_killJob || !proc || !pfnAssignJob) return false;
+    return pfnAssignJob(g_killJob, proc) != 0;
+}
 
 static void EnsureCs()
 {
@@ -75,6 +164,7 @@ static bool Spawn(const std::wstring& exe, const std::wstring& args,
         return false;
     }
     CloseHandle(pi.hThread);
+    AssignKillJob(pi.hProcess);
     *outRead = rd;
     *outProc = pi.hProcess;
     return true;
@@ -197,6 +287,47 @@ void StopJob()
         TerminateProcess(g_hProc, 1);
     }
     LeaveCriticalSection(&g_cs);
+}
+
+/* ------------------------------------------------------------------
+   退出兜底：把"父进程是本程序"的 ClamAV 子进程再清一遍
+   Job 对象（KILL_ON_JOB_CLOSE）本来就会在进程退出时收掉它们，但 Job 句柄
+   释放和进程真正消失之间还有毫秒级窗口，这段时间里漏斗形的 clamd/clamscan
+   可能在任务管理器里残留；这里按父 PID 再扫一遍，确保"退出即干净"。
+   ------------------------------------------------------------------ */
+void KillClamResidue()
+{
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) return;
+
+    const DWORD self = GetCurrentProcessId();
+    std::vector<DWORD> victims;
+    PROCESSENTRY32W pe;
+    ZeroMemory(&pe, sizeof(pe));
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe))
+    {
+        do
+        {
+            if (pe.th32ProcessID == self) continue;
+            if (pe.th32ParentProcessID != self) continue;   /* 只认自己的直接子进程 */
+            std::wstring n = pe.szExeFile;
+            for (size_t i = 0; i < n.size(); i++) n[i] = (wchar_t)towlower(n[i]);
+            if (n == L"clamd.exe" || n == L"clamscan.exe" ||
+                n == L"clamdscan.exe" || n == L"freshclam.exe")
+                victims.push_back(pe.th32ProcessID);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+
+    for (size_t i = 0; i < victims.size(); i++)
+    {
+        HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, victims[i]);
+        if (!p) continue;
+        TerminateProcess(p, 1);
+        WaitForSingleObject(p, 3000);
+        CloseHandle(p);
+    }
 }
 
 /* ------------------------------------------------------------------

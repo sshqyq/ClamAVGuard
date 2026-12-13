@@ -72,6 +72,16 @@ static bool   g_trayAdded = false;
 static bool   g_exiting = false;
 /* /tray（开机自启）启动：主界面一律保持隐藏，直到用户主动唤出 */
 static bool   g_startHidden = false;
+
+/* 本次进程是不是"静默启动"（开机自启 / 系统恢复带 /tray）。
+   注意：单实例交接时也要看这个——已有一个隐藏的实例在跑，
+   Run 键再拉起来的第二个进程不能再把主界面叫出来。 */
+static bool CmdLineWantsTray()
+{
+    const wchar_t* cl = GetCommandLineW();
+    if (!cl) return false;
+    return (wcsstr(cl, L"/tray") || wcsstr(cl, L"-tray") || wcsstr(cl, L"/min")) != NULL;
+}
 static bool   g_userShown = false;
 static int    g_dpi = 96;
 static RECT   g_cardRect;
@@ -2324,7 +2334,7 @@ static void PaintChrome3(HDC hdc, int W, int H)
     RECT vr;
     vr.left = S(70) + szName.cx + szSpace.cx;
     vr.right = vr.left + S(70); vr.top = S(4); vr.bottom = hdrH - S(18);
-    DrawTextW(hdc, L"6.2", -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, L"6.3", -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     SelectObject(hdc, g_fSmall);
     SetTextColor(hdc, RGB(84, 122, 162));
@@ -3038,11 +3048,18 @@ static const wchar_t* kMenuTextEn[6] = { L"File", L"Scan", L"Update", L"Quaranti
 static const wchar_t* MT(int i) { return (g_lang == LANG_EN) ? kMenuTextEn[i] : kMenuText[i]; }
 static int g_menuHitL[6] = { 0,0,0,0,0,0 };
 static int g_menuHitR[6] = { 0,0,0,0,0,0 };
+static int g_menuHot = -1;   /* 悬停中的菜单项下标，-1 = 没有 */
 
-/* 右侧插画里那枚圆形徽章（底图原本画的绿对勾）：直接当成「开机自动启动」开关。
-   开启 = 绿对勾，关闭 = 红叉，点一下切换；鼠标悬停时左侧浮出一个小提示。
-   位置固定取底图设计坐标，两枚徽章贴图都按同一矩形绘制，不会露出底图原来的样子。 */
+/* 右侧插画里那枚圆形徽章（底图原本画的绿对勾）：合并成「开机自动启动 + 实时防护」的
+   双开关。两个都开 = 绿对勾；只要有一个没开 = 红叉（细节看悬停提示）。
+   点一下两个一起翻：没全开就全开，全开就全关。悬停时左侧浮出三行提示。 */
 static bool g_badgeHover = false;
+
+/* 两个联动开关是否都在开启状态（徽章外观按它取） */
+static bool BadgeAllOn()
+{
+    return g_cfg.autoStart && g_cfg.rtEnabled;
+}
 
 static void CalcBadgeRect(RECT* rc)
 {
@@ -3093,11 +3110,11 @@ static void DrawAutoBadge(HDC hdc)
 
     RECT r;
     CalcBadgeRect(&r);
-    /* 已开启时什么都不画：底图自带的绿对勾和绿叶就是最好的那一版；
-       关闭时才盖上贴图——先把书上的绿叶换成红色版本（同位置、同尺寸，
+    /* 已开启（两个都开）时什么都不画：底图自带的绿对勾和绿叶就是最好的那一版；
+       只要有一个没开就盖上贴图——先把书上的绿叶换成红色版本（同位置、同尺寸，
        除叶子颜色外像素与底图逐位相同，所以边缘无缝），
        再盖红叉（贴图自带柔和落影，把绿对勾外圈溢出的绿色投影一并压掉） */
-    if (!g_cfg.autoStart)
+    if (!BadgeAllOn())
     {
         RECT lr;
         lr.left   = DK(1360);
@@ -3127,29 +3144,58 @@ static void DrawAutoBadge(HDC hdc)
         er.top    = cy - nh / 2;
         er.right  = er.left + nw;
         er.bottom = er.top + nh;
-        SkinDrawStretch(hdc, g_cfg.autoStart ? SKIN_LIFT_BADGE_ON : SKIN_LIFT_BADGE_OFF, er);
+        SkinDrawStretch(hdc, BadgeAllOn() ? SKIN_LIFT_BADGE_ON : SKIN_LIFT_BADGE_OFF, er);
     }
 
-    std::wstring tip = g_cfg.autoStart
-        ? LS(L"开机自动启动：已开启（点击关闭）", L"Start with Windows: ON (click to turn off)")
-        : LS(L"开机自动启动：已关闭（点击开启）", L"Start with Windows: OFF (click to turn on)");
+    /* 悬停提示：徽章同时管两个开关，所以分三行——状态两行 + 点击后果一行 */
+    const wchar_t* l1 = g_cfg.autoStart
+        ? LS(L"开机自启：已开启", L"Start with Windows: ON")
+        : LS(L"开机自启：已关闭", L"Start with Windows: OFF");
+    const wchar_t* l2 = g_cfg.rtEnabled
+        ? LS(L"实时防护：已开启", L"Real-time protection: ON")
+        : LS(L"实时防护：已关闭", L"Real-time protection: OFF");
+    const wchar_t* l3 = BadgeAllOn()
+        ? LS(L"点击：两个都关闭", L"Click: turn both OFF")
+        : LS(L"点击：两个都开启", L"Click: turn both ON");
+    const wchar_t* lines[3] = { l1, l2, l3 };
 
     /* 气泡只占右侧插画区：右边贴住徽章，左边不越过查杀清单的右边界，
        否则会被列表子控件盖住（子控件永远画在父窗口之上） */
     SetBkMode(hdc, TRANSPARENT);
-    HGDIOBJ of = SelectObject(hdc, FontPx(DK(19), false));
 
-    SIZE ts;
-    ts.cx = 0; ts.cy = 0;
-    GetTextExtentPoint32W(hdc, tip.c_str(), lstrlenW(tip.c_str()), &ts);
-
-    int th = DK(44);
-    int tw = ts.cx + DK(24);
     int limitL = DK(1252);      /* 查杀清单右边界之外 */
     RECT dr;
     CalcBadgeDiscRect(&dr);     /* 垂直居中仍按圆盘本体 */
     int limitR = er.left - DK(14);   /* 右端让开放大后的徽章左边缘 */
-    if (tw > limitR - limitL) tw = limitR - limitL;
+    int avail = limitR - limitL;
+
+    /* 三行文字按可用宽度挑字号：19 → 17 → 15，挑第一个装得下的，
+       保证英文长句不被裁掉（中文两版也不会缩成蚂蚁字） */
+    static const int cand[] = { 19, 17, 15 };
+    int fs = cand[2];
+    int maxw = 0;
+    HGDIOBJ of = NULL;
+    for (int ci = 0; ci < 3; ci++)
+    {
+        if (of) SelectObject(hdc, of);
+        of = SelectObject(hdc, FontPx(DK(cand[ci]), false));
+        maxw = 0;
+        for (int i = 0; i < 3; i++)
+        {
+            SIZE ts;
+            ts.cx = 0; ts.cy = 0;
+            GetTextExtentPoint32W(hdc, lines[i], lstrlenW(lines[i]), &ts);
+            if ((int)ts.cx > maxw) maxw = (int)ts.cx;
+        }
+        fs = cand[ci];
+        if (maxw + DK(26) <= avail) break;
+    }
+    (void)fs;
+
+    int lineH = DK(26);
+    int th = lineH * 3 + DK(18);
+    int tw = maxw + DK(26);
+    if (tw > avail) tw = avail;
     if (tw < DK(80)) tw = DK(80);
 
     RECT br;
@@ -3168,19 +3214,33 @@ static void DrawAutoBadge(HDC hdc)
     DeleteObject(bg);
     DeleteObject(pn);
 
-    SetTextColor(hdc, RGB(26, 66, 120));
-    RECT tr = br;
-    tr.left += DK(6);
-    tr.right -= DK(6);
-    DrawTextW(hdc, tip.c_str(), -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    for (int i = 0; i < 3; i++)
+    {
+        RECT tr = br;
+        tr.left += DK(6);
+        tr.right -= DK(6);
+        tr.top = br.top + DK(9) + lineH * i;
+        tr.bottom = tr.top + lineH;
+        SetTextColor(hdc, i < 2 ? RGB(26, 66, 120) : RGB(96, 128, 168));
+        DrawTextW(hdc, lines[i], -1, &tr, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+    }
     SelectObject(hdc, of);
 }
 
-/* 自绘菜单条文字，同时记录点击热区（像素坐标） */
+/* 悬停项的重绘区域（含下方阴影需要的余量） */
+static void MenuDirtyRect(int i, RECT* out)
+{
+    out->left   = g_menuHitL[i] - DK(10);
+    out->right  = g_menuHitR[i] + DK(10);
+    out->top    = DKY(88) - DK(8);
+    out->bottom = DKY(146) + DK(12);
+}
+
+/* 自绘菜单条文字，同时记录点击热区（像素坐标）。
+   鼠标悬停的那一项在文字下方压一层浅色投影，作为"当前指向哪一项"的区分。 */
 static void DrawMenuText(HDC hdc)
 {
     HGDIOBJ of = SelectObject(hdc, FontPx(DK(26), false));
-    SetTextColor(hdc, RGB(30, 76, 134));
     int y1 = DKY(88);
     int y2 = DKY(142);
     int x = DK(70);
@@ -3196,9 +3256,25 @@ static void DrawMenuText(HDC hdc)
         r.top = y1;
         r.right = x + sz.cx + DK(12);
         r.bottom = y2;
-        DrawTextW(hdc, mt, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         g_menuHitL[i] = r.left;
         g_menuHitR[i] = r.right;
+
+        if (i == g_menuHot)
+        {
+            /* 两遍浅色字下移叠加 = 字下方一层柔和投影（越往下越浅） */
+            RECT rs = r;
+            int dy;
+            for (dy = DK(2); dy <= DK(4); dy += DK(1))
+            {
+                rs = r;
+                OffsetRect(&rs, 0, dy);
+                SetTextColor(hdc, dy <= DK(2) ? RGB(150, 178, 214) : RGB(196, 213, 234));
+                DrawTextW(hdc, mt, -1, &rs, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            }
+        }
+
+        SetTextColor(hdc, RGB(30, 76, 134));
+        DrawTextW(hdc, mt, -1, &r, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         x += sz.cx + DK(46);
     }
     SelectObject(hdc, of);
@@ -3238,7 +3314,7 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
 
     /* 产品名 + 版本号（盾牌在底图里） */
     UIText(hdc, APP_NAME, 262, 152, 900, 252, DK(66), RGB(15, 58, 112), true, DT_LEFT);
-    UIText(hdc, L"6.2", 765, 152, 1030, 252, DK(66), RGB(146, 192, 236), true, DT_LEFT);
+    UIText(hdc, L"6.3", 765, 152, 1030, 252, DK(66), RGB(146, 192, 236), true, DT_LEFT);
 
     /* 右侧库信息 */
     {
@@ -3273,8 +3349,6 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
         if (g_lang == LANG_EN)
         {
             st = L"Protection: " + prot;
-            if (RtHitCount() > 0)
-                st += L" (" + WInt(RtHitCount()) + L" real-time findings)";
             st += L"    ·    Database ";
             st += g_scan.sigs.empty() ? std::wstring(L"not found") : g_scan.sigs;
             st += L"    ·    ClamAV ";
@@ -3283,8 +3357,6 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
         else
         {
             st = L"防护状态：" + prot;
-            if (RtHitCount() > 0)
-                st += L"（实时防护发现 " + WInt(RtHitCount()) + L" 项）";
             st += L"    ·    病毒库 ";
             st += g_scan.sigs.empty() ? std::wstring(L"未检测到") : g_scan.sigs;
             st += L"    ·    ClamAV ";
@@ -3936,6 +4008,84 @@ static void OnCommand(HWND h, int id, int code)
 }
 
 /* ==================================================================
+   定时内存巡检（依赖实时防护开启）
+   ------------------------------------------------------------------
+   自程序启动起，每 N 分钟（默认 60）做一次内存检查。检查前先采样整机
+   CPU 利用率，超过阈值（默认 20%）就跳过本轮 —— 用户正在忙的时候不要
+   再压一份扫描上去。采样放在后台线程里做，主界面不会被 400ms 的采样卡住。
+   ================================================================== */
+static LONG g_memCpuBusy = 0;   /* 1 = 已有采样线程在跑，防重入 */
+
+/* 取两次 GetSystemTimes 的差值算整机 CPU 占用（kernel 时间含 idle，要减掉） */
+static int SampleCpuPercent()
+{
+    FILETIME fi1, fk1, fu1, fi2, fk2, fu2;
+    if (!GetSystemTimes(&fi1, &fk1, &fu1)) return -1;
+    Sleep(400);
+    if (!GetSystemTimes(&fi2, &fk2, &fu2)) return -1;
+
+    ULONGLONG i1 = ((ULONGLONG)fi1.dwHighDateTime << 32) | fi1.dwLowDateTime;
+    ULONGLONG k1 = ((ULONGLONG)fk1.dwHighDateTime << 32) | fk1.dwLowDateTime;
+    ULONGLONG u1 = ((ULONGLONG)fu1.dwHighDateTime << 32) | fu1.dwLowDateTime;
+    ULONGLONG i2 = ((ULONGLONG)fi2.dwHighDateTime << 32) | fi2.dwLowDateTime;
+    ULONGLONG k2 = ((ULONGLONG)fk2.dwHighDateTime << 32) | fk2.dwLowDateTime;
+    ULONGLONG u2 = ((ULONGLONG)fu2.dwHighDateTime << 32) | fu2.dwLowDateTime;
+
+    ULONGLONG idle  = i2 - i1;
+    ULONGLONG total = (k2 - k1) + (u2 - u1);   /* kernel + user，kernel 里已含 idle */
+    if (total == 0) return -1;
+    int busy = (int)((total - idle) * 100 / total);
+    if (busy < 0) busy = 0;
+    if (busy > 100) busy = 100;
+    return busy;
+}
+
+static DWORD WINAPI MemChkThread(LPVOID)
+{
+    int cpu = SampleCpuPercent();
+    if (g_hMain)
+        PostMessageW(g_hMain, WM_APP_MEMCHK, (WPARAM)(cpu < 0 ? 0 : cpu),
+                     (LPARAM)(cpu < 0 ? -1 : 0));
+    InterlockedExchange(&g_memCpuBusy, 0);
+    return 0;
+}
+
+/* 按当前配置重新布置定时器（启动、保存设置后都调一次） */
+void ArmMemSchedTimer()
+{
+    if (!g_hMain) return;
+    KillTimer(g_hMain, 12);
+    if (g_cfg.memSchedEnabled && !g_exiting)
+    {
+        UINT ms = (UINT)g_cfg.memSchedMin * 60u * 1000u;
+        SetTimer(g_hMain, 12, ms, NULL);
+    }
+}
+
+/* 到点了：先看前置条件，再起采样线程（阈值判断在主线程收到 CPU 值后做） */
+static void MemSchedTick(HWND h)
+{
+    (void)h;
+    if (!g_cfg.memSchedEnabled) { KillTimer(g_hMain, 12); return; }
+    if (!g_cfg.rtEnabled)
+    {
+        LogLine(LS(L"[内存巡检] 实时防护未开启，本轮跳过", L"[Memory check] real-time protection is off, skipped"));
+        return;
+    }
+    if (JobRunning())
+    {
+        LogLine(LS(L"[内存巡检] 已有任务在运行，本轮跳过", L"[Memory check] another task is running, skipped"));
+        return;
+    }
+    if (InterlockedCompareExchange(&g_memCpuBusy, 1, 0) != 0) return;   /* 上一轮还在采样 */
+
+    DWORD tid = 0;
+    HANDLE th = CreateThread(NULL, 0, MemChkThread, NULL, 0, &tid);
+    if (th) CloseHandle(th);
+    else InterlockedExchange(&g_memCpuBusy, 0);
+}
+
+/* ==================================================================
    窗口过程
    ================================================================== */
 static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -4036,17 +4186,24 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 if (mx >= g_menuHitL[i] && mx <= g_menuHitR[i])
                 { PopupMenuAt(h, i, mx, my); return 0; }
         }
-        /* 右下角徽章 = 开机自动启动开关 */
+        /* 右下角徽章 = 开机自动启动 + 实时防护 双开关（没全开就全开，全开就全关） */
         if (HitBadge(mx, my))
         {
-            g_cfg.autoStart = !g_cfg.autoStart;
-            ApplyAutoStart(g_cfg.autoStart);
+            bool turnOn = !BadgeAllOn();
+            g_cfg.autoStart = turnOn;
+            ApplyAutoStart(turnOn);
+            g_cfg.rtEnabled = turnOn;
             SaveSettings();
-            LogLine(g_cfg.autoStart ? LS(L"[设置] 已开启开机自动启动", L"[Settings] autostart enabled")
-                                    : LS(L"[设置] 已关闭开机自动启动", L"[Settings] autostart disabled"));
+            RtRestartAsync();      /* 后台重启实时防护，不卡界面 */
+            ArmMemSchedTimer();    /* 实时防护开关变了，内存巡检定时器跟着重排 */
+            LogLine(turnOn ? LS(L"[设置] 徽章点击：开机自启与实时防护已开启",
+                                L"[Settings] badge: autostart and real-time protection ON")
+                           : LS(L"[设置] 徽章点击：开机自启与实时防护已关闭",
+                                L"[Settings] badge: autostart and real-time protection OFF"));
             RECT u;
             BadgeDirtyRect(&u);
             InvalidateRect(h, &u, FALSE);
+            RefreshInfoPanel();
             return 0;
         }
         break;
@@ -4075,19 +4232,73 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                     TrackMouseEvent(&tme);
                 }
             }
+
+            /* 菜单条悬停：命中哪一项就在该项文字下方压一层投影 */
+            int mi = -1;
+            {
+                int i;
+                if (my >= DKY(88) && my < DKY(146))
+                    for (i = 0; i < 6; i++)
+                        if (mx >= g_menuHitL[i] && mx <= g_menuHitR[i]) { mi = i; break; }
+            }
+            if (mi != g_menuHot)
+            {
+                int oldHot = g_menuHot;
+                g_menuHot = mi;
+                if (oldHot >= 0)
+                {
+                    RECT u;
+                    MenuDirtyRect(oldHot, &u);
+                    InvalidateRect(h, &u, FALSE);
+                }
+                if (mi >= 0)
+                {
+                    RECT u;
+                    MenuDirtyRect(mi, &u);
+                    InvalidateRect(h, &u, FALSE);
+                    TRACKMOUSEEVENT tme;
+                    tme.cbSize = sizeof(tme);
+                    tme.dwFlags = TME_LEAVE;
+                    tme.hwndTrack = h;
+                    tme.dwHoverTime = 0;
+                    TrackMouseEvent(&tme);
+                }
+            }
         }
         break;
     }
 
     case WM_MOUSELEAVE:
     {
+        bool dirty = false;
+        RECT u;
+        u.left = u.top = u.right = u.bottom = 0;
         if (g_badgeHover)
         {
             g_badgeHover = false;
-            RECT u;
-            BadgeDirtyRect(&u);
-            InvalidateRect(h, &u, FALSE);
+            RECT b;
+            BadgeDirtyRect(&b);
+            u = b;
+            dirty = true;
         }
+        if (g_menuHot >= 0)
+        {
+            RECT m;
+            MenuDirtyRect(g_menuHot, &m);
+            if (dirty)
+            {
+                RECT tmp;
+                UnionRect(&tmp, &u, &m);
+                u = tmp;
+            }
+            else
+            {
+                u = m;
+                dirty = true;
+            }
+            g_menuHot = -1;
+        }
+        if (dirty) InvalidateRect(h, &u, FALSE);
         return 0;
     }
 
@@ -4379,6 +4590,27 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    case WM_APP_MEMCHK:
+    {
+        if ((LONG)lp == -1)
+        {
+            LogLine(LS(L"[内存巡检] 无法采样 CPU 利用率，本轮跳过", L"[Memory check] cannot sample CPU usage, skipped"));
+            return 0;
+        }
+        int cpu = (int)wp;
+        if (cpu > g_cfg.memSchedCpuMax)
+        {
+            LogLine(LSW(L"[内存巡检] CPU ", L"[Memory check] CPU ") + WInt(cpu) +
+                    LSW(L"% 超过阈值 ", L"% above threshold ") + WInt(g_cfg.memSchedCpuMax) +
+                    LSW(L"%，本轮跳过", L"%, skipped this round"));
+            return 0;
+        }
+        LogLine(LSW(L"[内存巡检] CPU ", L"[Memory check] CPU ") + WInt(cpu) +
+                LSW(L"% 正常，开始扫描内存", L"%, within limit, scanning memory"));
+        ScanMemory();
+        return 0;
+    }
+
     case WM_APP_RT:
     {
         RtEvent* ev = (RtEvent*)lp;
@@ -4430,8 +4662,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 TrayBalloon(LS(L"实时防护发现威胁", L"Real-time protection alert"), body, NIIF_WARNING);
             }
 
-            SetStatusPart(0, LSW(L"实时防护已发现 ", L"RT findings: ") + WInt(RtHitCount()) +
-                             LS(L" 项，请在清单中处理", L" - handle them in the list"));
+            /* 状态栏只报防护状态，不报数量（数量在查杀结果里一眼可见） */
+            SetStatusPart(0, LS(L"防护状态：安全 · 威胁已记入查杀清单",
+                                L"Protection: safe - threat added to the result list"));
             RefreshInfoPanel();
             InvalidateRect(h, NULL, FALSE);
         }
@@ -4515,6 +4748,25 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 BadgeDirtyRect(&u);
                 InvalidateRect(h, &u, FALSE);
             }
+            /* 调试开关：CLAMV_FORCE_MENU_HOVER=0..5 强制某个菜单项进入悬停态（离屏核对用） */
+            static int s_forceMenu = -2;
+            if (s_forceMenu == -2)
+            {
+                wchar_t buf[16];
+                s_forceMenu = -1;
+                if (GetEnvironmentVariableW(L"CLAMV_FORCE_MENU_HOVER", buf, 16) > 0)
+                {
+                    int idx = _wtoi(buf);
+                    if (idx >= 0 && idx <= 5) s_forceMenu = idx;
+                }
+            }
+            if (s_forceMenu >= 0 && g_menuHot != s_forceMenu)
+            {
+                g_menuHot = s_forceMenu;
+                RECT u;
+                MenuDirtyRect(g_menuHot, &u);
+                InvalidateRect(h, &u, FALSE);
+            }
             UpdateHoverByCursor();
             return 0;
         }
@@ -4534,7 +4786,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (wp == 9)
         {
             /* /tray 启动后的看护：登录早期可能被系统（会话恢复）、壳层或第三方
-               “启动优化”工具把窗口顶出来，这里在 6 秒内把它收回去；
+               “启动优化”工具把窗口顶出来，这里把它收回去。
+               以前只看护 6 秒，explorer/任务栏晚就绪时来不及；现在看护 180 秒，
                用户一旦自己唤出（g_userShown）就立刻停手。 */
             static int guard = 0;
             guard++;
@@ -4544,7 +4797,24 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 ShowWindow(h, SW_HIDE);
                 LogLine(LS(L"[启动] 已自动收回被系统弹出的主界面", L"[Startup] main window pulled back to tray"));
             }
-            if (guard >= 12) KillTimer(h, 9);
+            if (guard >= 360) KillTimer(h, 9);
+            return 0;
+        }
+        if (wp == 11)
+        {
+            /* 启动后的实时防护延时到点（10 秒）：这时界面早已画完，再把 clamd 拉起来 */
+            KillTimer(h, 11);
+            if (g_cfg.rtEnabled && !g_exiting && !RtIsActive())
+            {
+                LogLine(LS(L"[实时] 启动延时结束，开始拉起实时防护", L"[RT] startup delay elapsed, starting real-time protection"));
+                RtRestartAsync();
+            }
+            return 0;
+        }
+        if (wp == 12)
+        {
+            /* 定时内存巡检到点 */
+            MemSchedTick(h);
             return 0;
         }
         return 0;
@@ -4569,9 +4839,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_DESTROY:
         LogLine(LS(L"[调试] 主窗口 WM_DESTROY", L"[Debug] main window WM_DESTROY"));
+        g_exiting = true;        /* 关掉延时定时器后，任何在途请求都不再拉起实时防护 */
         KillTimer(h, 1);
-        StopJob();
+        KillTimer(h, 9);
+        KillTimer(h, 11);
+        KillTimer(h, 12);
+        StopJob();               /* 结束在跑的 clamscan / freshclam */
         RtStop();                /* 先收实时防护，别让扫描线程在窗口销毁后还往这里发消息 */
+        KillClamResidue();       /* 兜底：Job 释放到进程退出之间清掉任何残留的 clam* 子进程 */
         TrayRemove(h);
         if (g_hAccel) { DestroyAcceleratorTable(g_hAccel); g_hAccel = NULL; }
         LogFileClose();          /* 退出前把日志缓冲落盘并关句柄 */
@@ -4635,7 +4910,9 @@ static BOOL CALLBACK FindWinProc(HWND h, LPARAM lp)
     wchar_t cls[128];
     cls[0] = 0;
     GetClassNameW(h, cls, 128);
-    if (wcsncmp(cls, L"ClamAVGuardMain", 16) != 0) return TRUE;
+    /* 类名是 "ClamAVGuardMain_" + 实例标识；以前只比 16 个字符且不带下划线，
+       等于要求第 16 个字符是 '\0'，永远比不中，导致"再启动一次就把已有窗口叫出来"失效 */
+    if (wcsncmp(cls, L"ClamAVGuardMain_", 16) != 0) return TRUE;
     c->hwnd = h;
     return FALSE;
 }
@@ -4684,16 +4961,21 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     (void)hPrev; (void)cmdLine;
     g_hInst = hInst;
 
-    /* 启动前先查内存里有没有自己的进程：有就直接退出（顺便把它的窗口叫出来） */
+    /* 启动前先查内存里有没有自己的进程：有就直接退出。
+       只有"用户手动启动"（不带 /tray）才顺手把已有窗口叫出来；
+       /tray 启动说明是开机自启/系统恢复，安静退出，不能把托盘里的主界面顶出来。 */
     {
         DWORD otherPid = 0;
         if (FindSameProcess(&otherPid))
         {
-            FindWinCtx c;
-            c.pid = otherPid;
-            c.hwnd = NULL;
-            EnumWindows(FindWinProc, (LPARAM)&c);
-            if (c.hwnd) PostMessageW(c.hwnd, WM_COMMAND, (WPARAM)IDM_TRAY_SHOW, 0);
+            if (!CmdLineWantsTray())
+            {
+                FindWinCtx c;
+                c.pid = otherPid;
+                c.hwnd = NULL;
+                EnumWindows(FindWinProc, (LPARAM)&c);
+                if (c.hwnd) PostMessageW(c.hwnd, WM_COMMAND, (WPARAM)IDM_TRAY_SHOW, 0);
+            }
             return 0;
         }
     }
@@ -4704,8 +4986,11 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
         HANDLE hMutex = CreateMutexW(NULL, TRUE, mtx.c_str());
         if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS)
         {
-            HWND hOld = FindWindowW(MainClass().c_str(), NULL);
-            if (hOld) PostMessageW(hOld, WM_COMMAND, (WPARAM)IDM_TRAY_SHOW, 0);
+            if (!CmdLineWantsTray())
+            {
+                HWND hOld = FindWindowW(MainClass().c_str(), NULL);
+                if (hOld) PostMessageW(hOld, WM_COMMAND, (WPARAM)IDM_TRAY_SHOW, 0);
+            }
             CloseHandle(hMutex);
             return 0;
         }
@@ -4720,6 +5005,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     }
 
     CoInitialize(NULL);
+    InitKillJob();          /* 子进程守护：本进程一退出，clamscan/freshclam/clamd 一起收掉 */
     LoadSettings();
     /* 先用上次探测的引擎/库信息填上顶栏，避免启动时显示 “-” */
     if (!g_cfg.cacheEngine.empty()) g_scan.engine = g_cfg.cacheEngine;
@@ -4808,12 +5094,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     if (g_uiBmp) ApplyMainRoundRgn(g_hMain);
 
     /* 开机自启（带 /tray）：只在托盘显示，不弹主界面 */
-    bool startHidden = false;
-    {
-        const wchar_t* cl = GetCommandLineW();
-        if (wcsstr(cl, L"/tray") || wcsstr(cl, L"-tray") || wcsstr(cl, L"/min"))
-            startHidden = true;
-    }
+    bool startHidden = CmdLineWantsTray();
     if (startHidden)
     {
         g_startHidden = true;
@@ -4842,8 +5123,18 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     }
 
     RefreshVersionInfoAsync();
-    /* 实时防护：设置里开着就在后台把引擎拉起来（clamd 载库十几秒，不挡界面） */
-    if (g_cfg.rtEnabled) RtRestartAsync();
+    /* 实时防护：设置里开着也**延后 10 秒**再拉起来。clamd 载库要十几秒、满一个核、
+       近 1 GB 内存，启动瞬间就和主界面、病毒库探测抢资源；先让界面亮出来，再开防护。
+       这段时间状态栏显示「实时防护启动中」，用户能看出差异。 */
+    if (g_cfg.rtEnabled) SetTimer(g_hMain, 11, 10000, NULL);
+    /* 定时内存巡检：按配置布置定时器（自启动时刻起算） */
+    ArmMemSchedTimer();
+    /* 调试开关：CLAMV_MEMCHK_NOW=1 把巡检提前到 5 秒，用于核对整条链路 */
+    if (GetEnvironmentVariableW(L"CLAMV_MEMCHK_NOW", NULL, 0) > 0)
+    {
+        KillTimer(g_hMain, 12);
+        SetTimer(g_hMain, 12, 5000, NULL);
+    }
     /* 启动时自动升级：静默进行，不弹任何提示窗口 */
     if (g_cfg.updateOnStart && FileExistsW(g_cfg.freshclamPath))
     {

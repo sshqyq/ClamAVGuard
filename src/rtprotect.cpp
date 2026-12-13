@@ -7,6 +7,7 @@
       托盘气泡提示、运行日志记录；处置动作交给用户，默认只提示不处理。
    本文件只做"发现"，所有 UI 与处置都在主线程。 */
 #include <winsock2.h>
+#include <iphlpapi.h>
 #include "app.h"
 #include <deque>
 #include <map>
@@ -15,6 +16,8 @@
 #define RT_QUEUE_MAX     256
 #define RT_BUF_SIZE      (64 * 1024)
 #define RT_PROBE_TIMEOUT 30000
+#define RT_DEBOUNCE_MS   1000	/* 同一路径 1 秒内的多次事件合并成一次扫描 */
+#define RT_MIN_FREE_MB   1500	/* 起 clamd 前的最低可用物理内存（单实例实测约 960MB） */
 
 /* ---------------- 内部状态 ---------------- */
 struct RtDir {
@@ -37,13 +40,23 @@ static HANDLE g_rtWorkEv  = NULL;
 static HANDLE g_rtWatchTh = NULL;
 static HANDLE g_rtScanTh  = NULL;
 
+/* 启动/重启的单飞控制：同一时刻只允许一个后台启动线程，重复请求合并成"再来一遍"。
+   以前每点一次徽章就新开一个线程跑 RtStop+RtStart，连点会把多个 clamd 一起拉起来。 */
+static HANDLE g_rtBootTh   = NULL;
+static DWORD  g_rtBootTid  = 0;
+static LONG   g_rtBootBusy = 0;	/* 1 = 已有启动线程在跑 */
+static LONG   g_rtBootAgain = 0;	/* 1 = 跑完当前这轮后再来一次 */
+
 static CRITICAL_SECTION g_rtCs;
 static bool   g_rtCsReady = false;
 static std::deque<std::wstring> g_rtQ;
+static std::map<std::wstring, DWORD> g_rtLastTick;	/* 去抖：path -> 上次入队 tick */
+static int    g_rtDropped = 0;			/* 队列满被丢弃的次数 */
 static RtDir  g_rtDirs[RT_WATCH_MAX];
 static int    g_rtDirCount = 0;
 
 static HANDLE g_rtClamd = NULL;           /* 自己起的 clamd 进程（复用的为 NULL） */
+static LONG   g_rtClamdForeign = 0;       /* 1 = 3310 上的 clamd 不是本进程拉起来的（遗留的） */
 static std::wstring g_rtClamdConf;        /* clamd 配置 */
 static bool   g_rtWsa = false;
 static int    g_rtPort = 3310;
@@ -134,8 +147,8 @@ void RtDefaultDirs(std::vector<std::wstring>& v)
         RtAddDir(v, JoinPath(home, L"Downloads"));
         RtAddDir(v, JoinPath(home, L"Documents"));
     }
-    std::wstring tmp = GetEnvW(L"TEMP");
-    RtAddDir(v, tmp);
+    /* %TEMP% 不再默认递归监视：系统进程往临时目录高频写文件，会把扫描队列打满、
+       让 clamd 长时间占着 CPU/磁盘。需要的话由用户在设置里手工添加。 */
 }
 
 void RtWatchedDirs(std::vector<std::wstring>& v)
@@ -301,6 +314,10 @@ static void RtWriteConf()
     c += "TCPSocket 3310\r\n";
     c += "DatabaseDirectory " + NarrowW(g_cfg.dbDir) + "\r\n";
     c += "MaxThreads 4\r\n";
+    /* 压缩包不展开：实时防护只看"这个文件本身"，展开会成倍放大 CPU 与内存占用 */
+    /* 压缩包：默认不展开（ScanArchive no）。开启后 clamd 会把 zip/rar/7z 解包再扫，
+       CPU 与内存开销成倍增加，由用户在「设置 → 实时防护」里自行决定 */
+    c += g_cfg.rtScanArchive ? "ScanArchive yes\r\n" : "ScanArchive no\r\n";
     c += "StreamMaxLength 100M\r\n";
     c += "MaxScanSize 100M\r\n";
     c += "MaxFileSize 100M\r\n";
@@ -313,7 +330,9 @@ static bool RtClamdEnsure(std::wstring& err)
 
     if (RtPing(1500))
     {
-        /* 已经有可用的 clamd（可能是上次没退干净的，或用户自己起的）：直接复用 */
+        /* 已经有 clamd 在 3310 上应答（多半是上次异常退出遗留的）：复用它继续干活，
+           但记下"这不是本进程拉起来的"，关掉实时防护时一样要清掉，否则会一直吃 1 GB 内存 */
+        g_rtClamdForeign = 1;
         InterlockedExchange(&g_rtEngineOk, 1);
         return true;
     }
@@ -323,6 +342,51 @@ static bool RtClamdEnsure(std::wstring& err)
     {
         err = L"找不到 clamd.exe（实时防护需要它常驻扫描）";
         return false;
+    }
+
+    /* 内存闸门：一个 clamd 载库后实测约 960MB 工作集，可用物理内存不够就不拉，
+       免得把整机拖进换页/无响应。
+       32 位的 Dev-C++ 头文件没有 MEMORYSTATUSEX / GlobalMemoryStatusEx，
+       这里自带结构 + 动态取函数（和上面 GetExtendedTcpTable 一样的处理）。 */
+    {
+        struct CgMemoryStatusEx
+        {
+            DWORD dwLength;
+            DWORD dwMemoryLoad;
+            unsigned __int64 ullTotalPhys;
+            unsigned __int64 ullAvailPhys;
+            unsigned __int64 ullTotalPageFile;
+            unsigned __int64 ullAvailPageFile;
+            unsigned __int64 ullTotalVirtual;
+            unsigned __int64 ullAvailVirtual;
+            unsigned __int64 ullAvailExtendedVirtual;
+        };
+        typedef BOOL (WINAPI *PFN_GlobalMemoryStatusEx)(CgMemoryStatusEx*);
+        static PFN_GlobalMemoryStatusEx pfnMem = NULL;
+        static bool triedMem = false;
+        if (!triedMem)
+        {
+            triedMem = true;
+            HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+            if (!k32) k32 = LoadLibraryW(L"kernel32.dll");
+            if (k32) pfnMem = (PFN_GlobalMemoryStatusEx)GetProcAddress(k32, "GlobalMemoryStatusEx");
+        }
+        if (pfnMem)
+        {
+            CgMemoryStatusEx ms;
+            ZeroMemory(&ms, sizeof(ms));
+            ms.dwLength = sizeof(ms);
+            if (pfnMem(&ms))
+            {
+                unsigned __int64 availMB = ms.ullAvailPhys / (1024ULL * 1024ULL);
+                if (availMB < (unsigned __int64)RT_MIN_FREE_MB)
+                {
+                    err = L"可用内存不足（当前 " + WInt((int)availMB) + L" MB，至少需要 " +
+                          WInt(RT_MIN_FREE_MB) + L" MB），本次未启动实时防护";
+                    return false;
+                }
+            }
+        }
     }
 
     std::wstring cmd = QuoteArgW(clamd) + L" -c " + QuoteArgW(g_rtClamdConf);
@@ -343,6 +407,8 @@ static bool RtClamdEnsure(std::wstring& err)
     }
     CloseHandle(pi.hThread);
     g_rtClamd = pi.hProcess;
+    InterlockedExchange(&g_rtClamdForeign, 0);   /* 这次是我们自己拉的，句柄在手 */
+    AssignToKillJob(g_rtClamd);   /* 本程序一退出（含被强杀）就被系统收掉 */
 
     /* clamd 首次载入 3.6M 条特征要 10~15 秒，这里最多等 30 秒 */
     DWORD start = GetTickCount();
@@ -358,6 +424,17 @@ static bool RtClamdEnsure(std::wstring& err)
         DWORD code = 0;
         if (g_rtClamd && GetExitCodeProcess(g_rtClamd, &code) && code != STILL_ACTIVE)
         {
+            CloseHandle(g_rtClamd);
+            g_rtClamd = NULL;
+            /* 典型情况：3310 端口上有上一个进程遗留的 clamd 先把端口占了，
+               我们拉起来的这个抢不到端口就退出了。那就复用它，并标成"非本进程拉起"，
+               关实时防护时按端口反查把它一起收掉，不留 1 GB 内存占着。 */
+            if (RtPing(1000))
+            {
+                InterlockedExchange(&g_rtClamdForeign, 1);
+                InterlockedExchange(&g_rtEngineOk, 1);
+                return true;
+            }
             err = L"clamd 启动后立即退出（" + WInt((int)code) + L"），请检查病毒库目录";
             return false;
         }
@@ -369,15 +446,87 @@ static bool RtClamdEnsure(std::wstring& err)
     }
 }
 
+/* 3310 端口上的 clamd 是哪个进程：查 TCP 监听表拿到 PID 后强杀。
+   用途只有一个：把"不是本进程拉起来、但是上一次遗留的" clamd 清掉，
+   否则关掉实时防护后它会一直驻留（每个约 1 GB 内存）。
+   32 位的 Dev-C++ 头文件没有 GetExtendedTcpTable 及 OWNER_PID 结构，
+   这里自带结构 + 动态取函数，两套工具链都能用。 */
+#ifndef TCP_TABLE_OWNER_PID_LISTENER
+#define TCP_TABLE_OWNER_PID_LISTENER 3
+#endif
+
+struct CgTcpRowOwnerPid
+{
+    DWORD dwState;
+    DWORD dwLocalAddr;
+    DWORD dwLocalPort;
+    DWORD dwRemoteAddr;
+    DWORD dwRemotePort;
+    DWORD dwOwningPid;
+};
+struct CgTcpTableOwnerPid
+{
+    DWORD dwNumEntries;
+    CgTcpRowOwnerPid table[1];
+};
+typedef DWORD (WINAPI *PFN_GetExtendedTcpTable)(PVOID, PDWORD, BOOL, ULONG, ULONG, ULONG);
+
+static bool RtKillClamdOnPort(int port)
+{
+    static PFN_GetExtendedTcpTable pfn = NULL;
+    static bool tried = false;
+    if (!tried)
+    {
+        tried = true;
+        HMODULE ip = LoadLibraryW(L"iphlpapi.dll");
+        if (ip) pfn = (PFN_GetExtendedTcpTable)GetProcAddress(ip, "GetExtendedTcpTable");
+    }
+    if (!pfn) return false;
+
+    DWORD sz = 0;
+    pfn(NULL, &sz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
+    if (sz == 0) return false;
+    std::vector<BYTE> buf(sz + 1024);
+    if (pfn(&buf[0], &sz, FALSE, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0) != 0) return false;
+
+    bool killed = false;
+    CgTcpTableOwnerPid* tb = (CgTcpTableOwnerPid*)&buf[0];
+    for (DWORD i = 0; i < tb->dwNumEntries; i++)
+    {
+        CgTcpRowOwnerPid* r = &tb->table[i];
+        if ((int)ntohs((u_short)(r->dwLocalPort & 0xFFFF)) != port) continue;
+        DWORD pid = r->dwOwningPid;
+        if (!pid || pid == GetCurrentProcessId()) continue;
+        HANDLE p = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, pid);
+        if (!p) continue;
+        if (TerminateProcess(p, 0)) { WaitForSingleObject(p, 3000); killed = true; }
+        CloseHandle(p);
+    }
+    return killed;
+}
+
 static void RtClamdStop()
 {
-    if (g_rtClamd)
+    /* 先把全局句柄摘下来再关，避免另一条线程在同一句柄上再 Terminate/Close 一次 */
+    HANDLE c = g_rtClamd;
+    g_rtClamd = NULL;
+    if (c)
     {
-        TerminateProcess(g_rtClamd, 0);
-        WaitForSingleObject(g_rtClamd, 3000);
-        CloseHandle(g_rtClamd);
-        g_rtClamd = NULL;
+        TerminateProcess(c, 0);
+        WaitForSingleObject(c, 3000);
+        CloseHandle(c);
     }
+    /* 复用的遗留 clamd 没有进程句柄，按端口反查 PID 再收掉 */
+    if (InterlockedCompareExchange(&g_rtClamdForeign, 1, 1))
+    {
+        if (RtKillClamdOnPort(g_rtPort))
+            RtDbg(L"killed leftover clamd on port " + WInt(g_rtPort));
+        InterlockedExchange(&g_rtClamdForeign, 0);
+    }
+    /* 兜底：不管走哪条路径，只要 3310 上还有 clamd 在应答（句柄丢了、
+       自己起的那个抢端口失败、或别的会话遗留），一律按端口反查收掉 */
+    if (RtPing(400) && RtKillClamdOnPort(g_rtPort))
+        RtDbg(L"killed stray clamd on port " + WInt(g_rtPort));
     InterlockedExchange(&g_rtEngineOk, 0);
 }
 
@@ -454,10 +603,40 @@ static void RtProcessFile(const std::wstring& path)
 /* ---------------- 队列 ---------------- */
 static void RtEnqueue(const std::wstring& path)
 {
-    RtDbg(L"enqueue " + path);
+    DWORD now = GetTickCount();
+    bool  dropLog = false;
     EnterCriticalSection(&g_rtCs);
-    if (g_rtQ.size() < RT_QUEUE_MAX) g_rtQ.push_back(path);
+    /* 去抖：同一路径 1 秒内的多次 ADDED/MODIFIED 只排一次（浏览器、编译器等会
+       对同一文件连续触发很多次写事件） */
+    std::map<std::wstring, DWORD>::iterator it = g_rtLastTick.find(path);
+    if (it != g_rtLastTick.end() && (DWORD)(now - it->second) < RT_DEBOUNCE_MS)
+    {
+        LeaveCriticalSection(&g_rtCs);
+        return;
+    }
+    if (g_rtLastTick.size() > 8192) g_rtLastTick.clear();
+    g_rtLastTick[path] = now;
+
+    if (g_rtQ.size() < RT_QUEUE_MAX)
+    {
+        g_rtQ.push_back(path);
+    }
+    else
+    {
+        /* 队列满：直接丢弃并计数，宁可漏扫也不让内存和 CPU 无限堆积 */
+        g_rtDropped++;
+        if (g_rtDropped % 100 == 1) dropLog = true;
+    }
     LeaveCriticalSection(&g_rtCs);
+    if (dropLog)
+    {
+        RtDbg(L"queue full, dropped " + WInt(g_rtDropped));
+        LogLine(LSW(L"[实时][注意] 待扫描文件过多，已跳过 ",
+                    L"[RT][note] too many pending files, skipped ")
+                + WInt(g_rtDropped)
+                + LSW(L" 个（系统繁忙时的保护动作，可稍后手工扫描）",
+                      L" file(s) while the system was busy"));
+    }
     SetEvent(g_rtWorkEv);
 }
 
@@ -563,6 +742,8 @@ bool RtStart()
     EnterCriticalSection(&g_rtCs);
     g_rtQ.clear();
     g_rtSeen.clear();
+    g_rtLastTick.clear();
+    g_rtDropped = 0;
     LeaveCriticalSection(&g_rtCs);
 
     std::vector<std::wstring> dirs;
@@ -583,7 +764,17 @@ bool RtStart()
     }
     if (!RtClamdEnsure(err))
     {
-        RtPost(RT_EV_ERROR, L"", err);
+        /* 启动途中用户已经关掉实时防护（徽章 / 设置里点了关闭）：这不是错误，
+           不往运行日志里写红字，免得看起来像防护出故障 */
+        if (!InterlockedCompareExchange(&g_rtStop, 0, 0))
+            RtPost(RT_EV_ERROR, L"", err);
+        return false;
+    }
+
+    /* 载库期间用户又关了：立刻收掉刚拉起来的 clamd，不再建线程 */
+    if (InterlockedCompareExchange(&g_rtStop, 0, 0))
+    {
+        RtClamdStop();
         return false;
     }
 
@@ -638,6 +829,16 @@ bool RtStart()
 void RtStop()
 {
     InterlockedExchange(&g_rtStop, 1);   /* 先叫停：启动中的 clamd 等待循环会立即退出 */
+
+    /* 有后台启动线程在跑（正在载库或正在建线程）：等它自己收尾再动手，
+       否则两边同时 CloseHandle / ReadDirectoryChangesW 会用已关闭的句柄。
+       自己就是那个线程（RtRestart 里调进来）时不能等自己。 */
+    {
+        HANDLE bt = g_rtBootTh;
+        if (bt && g_rtBootTid != GetCurrentThreadId())
+            WaitForSingleObject(bt, 15000);
+    }
+
     if (!RtIsActive() && g_rtDirCount == 0 && !g_rtClamd)
     {
         InterlockedExchange(&g_rtStop, 0);
@@ -648,20 +849,37 @@ void RtStop()
     if (g_rtStopEv) SetEvent(g_rtStopEv);
     if (g_rtWorkEv) SetEvent(g_rtWorkEv);
 
-    if (g_rtWatchTh) { WaitForSingleObject(g_rtWatchTh, 3000); CloseHandle(g_rtWatchTh); g_rtWatchTh = NULL; }
-    if (g_rtScanTh)  { WaitForSingleObject(g_rtScanTh, 5000);  CloseHandle(g_rtScanTh);  g_rtScanTh = NULL; }
+    /* 句柄先摘下来再关：关完立刻把全局置空，杜绝二次 Close */
+    {
+        HANDLE th = g_rtWatchTh;
+        g_rtWatchTh = NULL;
+        if (th) { WaitForSingleObject(th, 3000); CloseHandle(th); }
+    }
+    {
+        HANDLE th = g_rtScanTh;
+        g_rtScanTh = NULL;
+        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+    }
 
     for (int i = 0; i < g_rtDirCount; i++)
     {
-        CancelIo(g_rtDirs[i].h);
-        CloseHandle(g_rtDirs[i].ev);
-        CloseHandle(g_rtDirs[i].h);
+        if (g_rtDirs[i].h) CancelIo(g_rtDirs[i].h);
+        if (g_rtDirs[i].ev) { CloseHandle(g_rtDirs[i].ev); g_rtDirs[i].ev = NULL; }
+        if (g_rtDirs[i].h)  { CloseHandle(g_rtDirs[i].h);  g_rtDirs[i].h = NULL; }
         g_rtDirs[i].buf.clear();
     }
     g_rtDirCount = 0;
 
-    if (g_rtStopEv) { CloseHandle(g_rtStopEv); g_rtStopEv = NULL; }
-    if (g_rtWorkEv) { CloseHandle(g_rtWorkEv); g_rtWorkEv = NULL; }
+    {
+        HANDLE ev = g_rtStopEv;
+        g_rtStopEv = NULL;
+        if (ev) CloseHandle(ev);
+    }
+    {
+        HANDLE ev = g_rtWorkEv;
+        g_rtWorkEv = NULL;
+        if (ev) CloseHandle(ev);
+    }
 
     RtClamdStop();
     if (g_rtWsa) { WSACleanup(); g_rtWsa = false; }
@@ -675,17 +893,46 @@ void RtRestart()
     if (g_cfg.rtEnabled) RtStart();
 }
 
-/* clamd 载库要十几秒，启动/重启都放到后台线程，别把界面卡住 */
+/* clamd 载库要十几秒，启动/重启都放到后台线程，别把界面卡住。
+   单飞：同一时刻只有一个启动线程；期间再来的请求合并成"跑完这轮再来一遍"，
+   绝不叠加（以前每点一次就多一个线程，会把多个 clamd 一起拉起来）。 */
 static DWORD WINAPI RtBootThread(LPVOID)
 {
-    RtRestart();
+    for (;;)
+    {
+        InterlockedExchange(&g_rtBootAgain, 0);
+        RtRestart();
+        if (!InterlockedCompareExchange(&g_rtBootAgain, 0, 0)) break;
+    }
+    InterlockedExchange(&g_rtBootBusy, 0);
     if (g_hMain) PostMessageW(g_hMain, WM_APP_RT_DONE, 0, 0);
+
+    /* 线程自己关掉自己的句柄（句柄由创建者存进 g_rtBootTh） */
+    {
+        HANDLE self = g_rtBootTh;
+        g_rtBootTh = NULL;
+        g_rtBootTid = 0;
+        if (self) CloseHandle(self);
+    }
     return 0;
 }
 
 void RtRestartAsync()
 {
+    if (InterlockedCompareExchange(&g_rtBootBusy, 1, 0) != 0)
+    {
+        InterlockedExchange(&g_rtBootAgain, 1);   /* 已有线程在跑：登记一次"再来一遍" */
+        return;
+    }
+    /* 先挂起创建，把句柄/线程号存进全局再放行，避免线程抢在赋值之前就跑完 */
     DWORD tid = 0;
-    HANDLE th = CreateThread(NULL, 0, RtBootThread, NULL, 0, &tid);
-    if (th) CloseHandle(th);
+    HANDLE th = CreateThread(NULL, 0, RtBootThread, NULL, CREATE_SUSPENDED, &tid);
+    if (!th)
+    {
+        InterlockedExchange(&g_rtBootBusy, 0);
+        return;
+    }
+    g_rtBootTh  = th;
+    g_rtBootTid = tid;
+    ResumeThread(th);
 }

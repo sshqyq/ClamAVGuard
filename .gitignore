@@ -143,3 +143,8 @@ desktop.ini
 !/tools/shot-rt-final.ps1
 !/tools/grab-main-window.ps1
 !/tools/grab-rt-doc-shot.ps1
+!/tools/tray-silent-test.ps1
+!/tools/proc-residue-test.ps1
+!/tools/rt-stress-test.ps1
+!/tools/grab-settings-tabs.ps1
+!/tools/screen-settings.ps1

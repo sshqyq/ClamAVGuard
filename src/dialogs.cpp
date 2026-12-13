@@ -52,6 +52,26 @@ static void CenterDialog(HWND hDlg, HWND owner, int w, int h)
     SetWindowPos(hDlg, NULL, x, y, S(w), S(h), SWP_NOZORDER);
 }
 
+/* 按"客户区尺寸"居中：w/h 是控件坐标系里的可用区域，自动补上标题栏与边框，
+   避免底部控件被非客户区吃掉（选项设置窗口就是这样被裁掉保存/取消的） */
+static void CenterDialogClient(HWND hDlg, HWND owner, int w, int h)
+{
+    RECT r;
+    r.left = 0; r.top = 0; r.right = S(w); r.bottom = S(h);
+    AdjustWindowRectEx(&r, (DWORD)GetWindowLongW(hDlg, GWL_STYLE), FALSE,
+                       (DWORD)GetWindowLongW(hDlg, GWL_EXSTYLE));
+    int ww = r.right - r.left;
+    int wh = r.bottom - r.top;
+    RECT ro;
+    if (owner) GetWindowRect(owner, &ro);
+    else { ro.left = 0; ro.top = 0; ro.right = GetSystemMetrics(SM_CXSCREEN); ro.bottom = GetSystemMetrics(SM_CYSCREEN); }
+    int x = ro.left + ((ro.right - ro.left) - ww) / 2;
+    int y = ro.top + ((ro.bottom - ro.top) - wh) / 2;
+    if (x < 0) x = 0;
+    if (y < 0) y = 0;
+    SetWindowPos(hDlg, NULL, x, y, ww, wh, SWP_NOZORDER);
+}
+
 static void RunModal(HWND hDlg, HWND owner)
 {
     EnableWindow(owner, FALSE);
@@ -114,7 +134,9 @@ enum {
     IDS_CHK_REC, IDS_CHK_HEUR, IDS_CHK_PUA, IDS_MAXSIZE, IDS_EXCL,
     IDS_ACTION, IDS_CHK_UPD, IDS_CHK_TRAY, IDS_CHK_SCHED, IDS_SCHEDTIME, IDS_SCHEDMODE,
     IDS_LANG,
-    IDS_RT_ENABLE, IDS_RT_DIRS, IDS_RT_ACTION, IDS_RT_DEVICE,
+    IDS_RT_ENABLE, IDS_RT_DIRS, IDS_RT_ACTION, IDS_RT_DEVICE, IDS_RT_ARCHIVE,
+    IDS_MEM_SCHED, IDS_MEM_MIN, IDS_MEM_CPU,
+    IDS_TAB,
     IDS_OK, IDS_CANCEL
 };
 
@@ -122,17 +144,64 @@ struct SetUi {
     HWND dir, clamscan, freshclam, db, conf, quar, logdir;
     HWND chkRec, chkHeur, chkPua, maxsize, excl;
     HWND action, chkUpd, chkTray, chkSched, schedTime, schedMode, lang;
-    HWND rtEnable, rtDirs, rtAction, rtDevice;
+    HWND memSched, memMin, memCpu, memL1, memL2, memL3, memL4;
+    HWND rtEnable, rtDirs, rtAction, rtDevice, rtArchive;
+    HWND tab;
 };
 static SetUi* g_su = NULL;
 
-static void SettingsRow(HWND h, const wchar_t* label, int y, int idEdit, int idBrowse, HWND* outEdit)
+/* ---- 选项设置分成 4 个页签：0=程序与目录 1=扫描设置 2=自动化 3=实时防护 ---- */
+#define SET_PAGES 4
+static std::vector<HWND> g_pgCtl[SET_PAGES];
+static int  g_pgCur = 0;
+
+/* 带页签归属的控件创建：创建后登记、非当前页立即隐藏 */
+static HWND PCtl(int page, HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style,
+                 int x, int y, int w, int h, int id, HFONT font)
 {
-    DlgCtl(h, L"STATIC", label, SS_LEFT, 18, y + 4, 118, 20, -1, g_fUI);
-    *outEdit = DlgCtl(h, L"EDIT", L"",
+    HWND c = DlgCtl(parent, cls, text, style, x, y, w, h, id, font);
+    if (page >= 0 && page < SET_PAGES)
+    {
+        g_pgCtl[page].push_back(c);
+        if (page != g_pgCur) ShowWindow(c, SW_HIDE);
+    }
+    return c;
+}
+
+static void SettingsShowPage(int page)
+{
+    if (page < 0 || page >= SET_PAGES) return;
+    g_pgCur = page;
+    for (int p = 0; p < SET_PAGES; p++)
+    {
+        BOOL show = (p == page);
+        for (size_t i = 0; i < g_pgCtl[p].size(); i++)
+            ShowWindow(g_pgCtl[p][i], show ? SW_SHOW : SW_HIDE);
+    }
+}
+
+static void SettingsRow(int page, HWND h, const wchar_t* label, int y, int idEdit, int idBrowse, HWND* outEdit)
+{
+    PCtl(page, h, L"STATIC", label, SS_LEFT, 18, y + 4, 118, 20, -1, g_fUI);
+    *outEdit = PCtl(page, h, L"EDIT", L"",
         WS_BORDER | ES_AUTOHSCROLL | WS_TABSTOP, 142, y, 404, 24, idEdit, g_fUI);
     if (idBrowse > 0)
-        DlgCtl(h, L"BUTTON", LS(L"浏览…", L"Browse..."), WS_TABSTOP | BS_PUSHBUTTON, 556, y - 2, 74, 28, idBrowse, g_fUI);
+        PCtl(page, h, L"BUTTON", LS(L"浏览…", L"Browse..."), WS_TABSTOP | BS_PUSHBUTTON, 556, y - 2, 74, 28, idBrowse, g_fUI);
+}
+
+/* 定时内存巡检依赖实时防护：实时防护未启用时，整块设置置灰不可编辑 */
+static void MemSchedEnableSync(bool rtOn)
+{
+    SetUi* u = g_su;
+    if (!u) return;
+    BOOL en = rtOn ? TRUE : FALSE;
+    EnableWindow(u->memSched, en);
+    EnableWindow(u->memMin, en);
+    EnableWindow(u->memCpu, en);
+    EnableWindow(u->memL1, en);
+    EnableWindow(u->memL2, en);
+    EnableWindow(u->memL3, en);
+    EnableWindow(u->memL4, en);
 }
 
 static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -143,80 +212,157 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     {
         SetUi* u = g_su;
         int W = 660;
-        DlgCtl(h, L"BUTTON", LS(L" ClamAV 程序与目录 ", L" ClamAV program and folders "), BS_GROUPBOX, 10, 6, W - 20, 244, -1, g_fUI);
-        SettingsRow(h, LS(L"ClamAV 目录", L"ClamAV folder"), 24, IDS_DIR, IDS_BR_DIR, &u->dir);
-        SettingsRow(h, L"clamscan.exe", 56, IDS_CLAMSCAN, IDS_BR_CLAMSCAN, &u->clamscan);
-        SettingsRow(h, L"freshclam.exe", 88, IDS_FRESHCLAM, IDS_BR_FRESHCLAM, &u->freshclam);
-        SettingsRow(h, LS(L"病毒库目录", L"Virus DB folder"), 120, IDS_DB, IDS_BR_DB, &u->db);
-        SettingsRow(h, L"freshclam.conf", 152, IDS_CONF, IDS_BR_CONF, &u->conf);
-        SettingsRow(h, LS(L"隔离区目录", L"Quarantine folder"), 184, IDS_QUAR, IDS_BR_QUAR, &u->quar);
-        SettingsRow(h, LS(L"日志目录", L"Log folder"), 216, IDS_LOGDIR, IDS_BR_LOGDIR, &u->logdir);
+        for (int p = 0; p < SET_PAGES; p++) g_pgCtl[p].clear();
+        g_pgCur = 0;
 
-        DlgCtl(h, L"BUTTON", LS(L" 扫描选项 ", L" Scan options "), BS_GROUPBOX, 10, 258, W - 20, 216, -1, g_fUI);
-        u->chkRec  = DlgCtl(h, L"BUTTON", LS(L"递归扫描子目录（-r）", L"Scan subfolders recursively  (-r)"), BS_AUTOCHECKBOX | WS_TABSTOP, 26, 280, 240, 22, IDS_CHK_REC, g_fUI);
-        u->chkHeur = DlgCtl(h, L"BUTTON", LS(L"启用启发式检测（--heuristic-alerts）", L"Enable heuristic alerts  (--heuristic-alerts)"), BS_AUTOCHECKBOX | WS_TABSTOP, 26, 306, 330, 22, IDS_CHK_HEUR, g_fUI);
-        u->chkPua  = DlgCtl(h, L"BUTTON", LS(L"检测 PUA/广告软件（--detect-pua）", L"Detect PUA / adware  (--detect-pua)"), BS_AUTOCHECKBOX | WS_TABSTOP, 26, 332, 330, 22, IDS_CHK_PUA, g_fUI);
+        /* 页签：把"程序与目录 / 扫描设置 / 自动化 / 实时防护"分成四页 */
+        u->tab = DlgCtl(h, WC_TABCONTROLW, L"", WS_TABSTOP | TCS_FOCUSNEVER, 10, 6, W - 20, 292, IDS_TAB, g_fUI);
+        {
+            const wchar_t* names[SET_PAGES] = {
+                LS(L"程序与目录", L"Program && folders"),
+                LS(L"扫描设置", L"Scan settings"),
+                LS(L"自动化", L"Automation"),
+                LS(L"实时防护", L"Real-time protection")
+            };
+            for (int p = 0; p < SET_PAGES; p++)
+            {
+                TCITEMW it;
+                ZeroMemory(&it, sizeof(it));
+                it.mask = TCIF_TEXT;
+                it.pszText = (LPWSTR)names[p];
+                SendMessageW(u->tab, TCM_INSERTITEMW, (WPARAM)p, (LPARAM)&it);
+            }
+        }
 
-        DlgCtl(h, L"STATIC", LS(L"最大单文件 (MB)：", L"Max file size (MB):"), SS_LEFT, 380, 282, 120, 20, -1, g_fUI);
-        u->maxsize = DlgCtl(h, L"EDIT", L"", WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, 500, 278, 60, 24, IDS_MAXSIZE, g_fUI);
-        DlgCtl(h, L"STATIC", LS(L"0 表示不限制", L"0 = no limit"), SS_LEFT, 566, 282, 90, 20, -1, g_fUI);
+        /* ---------- 页 0：ClamAV 程序与目录 ---------- */
+        {
+            int P = 0;
+            PCtl(P, h, L"BUTTON", LS(L" ClamAV 程序与目录 ", L" ClamAV program and folders "), BS_GROUPBOX, 10, 42, W - 20, 244, -1, g_fUI);
+            SettingsRow(P, h, LS(L"ClamAV 目录", L"ClamAV folder"), 60, IDS_DIR, IDS_BR_DIR, &u->dir);
+            SettingsRow(P, h, L"clamscan.exe", 92, IDS_CLAMSCAN, IDS_BR_CLAMSCAN, &u->clamscan);
+            SettingsRow(P, h, L"freshclam.exe", 124, IDS_FRESHCLAM, IDS_BR_FRESHCLAM, &u->freshclam);
+            SettingsRow(P, h, LS(L"病毒库目录", L"Virus DB folder"), 156, IDS_DB, IDS_BR_DB, &u->db);
+            SettingsRow(P, h, L"freshclam.conf", 188, IDS_CONF, IDS_BR_CONF, &u->conf);
+            SettingsRow(P, h, LS(L"隔离区目录", L"Quarantine folder"), 220, IDS_QUAR, IDS_BR_QUAR, &u->quar);
+            SettingsRow(P, h, LS(L"日志目录", L"Log folder"), 252, IDS_LOGDIR, IDS_BR_LOGDIR, &u->logdir);
+        }
 
-        DlgCtl(h, L"STATIC", LS(L"排除目录（每行一个）：", L"Excluded folders (one per line):"), SS_LEFT, 26, 362, 300, 20, -1, g_fUI);
-        u->excl = DlgCtl(h, L"EDIT", L"",
-            WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_TABSTOP,
-            26, 384, W - 52, 78, IDS_EXCL, g_fUI);
+        /* ---------- 页 1：扫描设置 ---------- */
+        {
+            int P = 1;
+            PCtl(P, h, L"BUTTON", LS(L" 扫描选项 ", L" Scan options "), BS_GROUPBOX, 10, 42, W - 20, 244, -1, g_fUI);
+            u->chkRec  = PCtl(P, h, L"BUTTON", LS(L"递归扫描子目录（-r）", L"Scan subfolders recursively  (-r)"), BS_AUTOCHECKBOX | WS_TABSTOP, 26, 66, 300, 22, IDS_CHK_REC, g_fUI);
+            u->chkHeur = PCtl(P, h, L"BUTTON", LS(L"启用启发式检测（--heuristic-alerts）", L"Enable heuristic alerts  (--heuristic-alerts)"), BS_AUTOCHECKBOX | WS_TABSTOP, 26, 92, 340, 22, IDS_CHK_HEUR, g_fUI);
+            u->chkPua  = PCtl(P, h, L"BUTTON", LS(L"检测 PUA/广告软件（--detect-pua）", L"Detect PUA / adware  (--detect-pua)"), BS_AUTOCHECKBOX | WS_TABSTOP, 26, 118, 340, 22, IDS_CHK_PUA, g_fUI);
 
-        DlgCtl(h, L"BUTTON", LS(L" 威胁处理与自动化 ", L" Threat handling and automation "), BS_GROUPBOX, 10, 482, W - 20, 152, -1, g_fUI);
-        DlgCtl(h, L"STATIC", LS(L"发现威胁时：", L"When a threat is found:"), SS_LEFT, 26, 510, 100, 20, -1, g_fUI);
-        u->action = DlgCtl(h, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                           130, 506, 180, 200, IDS_ACTION, g_fUI);
-        SendMessageW(u->action, CB_ADDSTRING, 0, (LPARAM)LS(L"仅报告（不做处理）", L"Report only (do nothing)"));
-        SendMessageW(u->action, CB_ADDSTRING, 0, (LPARAM)LS(L"自动隔离到隔离区", L"Quarantine the file"));
-        SendMessageW(u->action, CB_ADDSTRING, 0, (LPARAM)LS(L"自动删除文件", L"Delete the file"));
+            PCtl(P, h, L"STATIC", LS(L"最大单文件 (MB)：", L"Max file size (MB):"), SS_LEFT, 380, 68, 120, 20, -1, g_fUI);
+            u->maxsize = PCtl(P, h, L"EDIT", L"", WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, 500, 64, 60, 24, IDS_MAXSIZE, g_fUI);
+            PCtl(P, h, L"STATIC", LS(L"0 表示不限制", L"0 = no limit"), SS_LEFT, 566, 68, 90, 20, -1, g_fUI);
 
-        u->chkUpd  = DlgCtl(h, L"BUTTON", LS(L"程序启动时自动检查病毒库更新", L"Check for database updates at startup"), BS_AUTOCHECKBOX | WS_TABSTOP, 26, 540, 320, 22, IDS_CHK_UPD, g_fUI);
-        u->chkTray = DlgCtl(h, L"BUTTON", LS(L"关闭主窗口时最小化到系统托盘", L"Minimize to tray when window is closed"), BS_AUTOCHECKBOX | WS_TABSTOP, 26, 566, 320, 22, IDS_CHK_TRAY, g_fUI);
+            PCtl(P, h, L"STATIC", LS(L"排除目录（每行一个）：", L"Excluded folders (one per line):"), SS_LEFT, 26, 148, 340, 20, -1, g_fUI);
+            u->excl = PCtl(P, h, L"EDIT", L"",
+                WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_TABSTOP,
+                26, 170, W - 52, 78, IDS_EXCL, g_fUI);
+        }
 
-        u->chkSched = DlgCtl(h, L"BUTTON", LS(L"定时扫描", L"Scheduled scan"), BS_AUTOCHECKBOX | WS_TABSTOP, 380, 540, 110, 22, IDS_CHK_SCHED, g_fUI);
-        DlgCtl(h, L"STATIC", LS(L"时间", L"Time"), SS_LEFT, 380, 570, 34, 20, -1, g_fUI);
-        u->schedTime = DlgCtl(h, L"EDIT", L"03:00", WS_BORDER | ES_AUTOHSCROLL, 418, 566, 60, 24, IDS_SCHEDTIME, g_fUI);
-        u->schedMode = DlgCtl(h, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                             486, 566, 130, 120, IDS_SCHEDMODE, g_fUI);
-        SendMessageW(u->schedMode, CB_ADDSTRING, 0, (LPARAM)LS(L"快速扫描", L"Quick scan"));
-        SendMessageW(u->schedMode, CB_ADDSTRING, 0, (LPARAM)LS(L"全盘扫描", L"Full scan"));
+        /* ---------- 页 2：威胁处理与自动化 ---------- */
+        {
+            int P = 2;
+            PCtl(P, h, L"BUTTON", LS(L" 威胁处理与自动化 ", L" Threat handling and automation "), BS_GROUPBOX, 10, 42, W - 20, 244, -1, g_fUI);
+            PCtl(P, h, L"STATIC", LS(L"发现威胁时：", L"When a threat is found:"), SS_LEFT, 26, 70, 100, 20, -1, g_fUI);
+            u->action = PCtl(P, h, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                             130, 66, 180, 200, IDS_ACTION, g_fUI);
+            SendMessageW(u->action, CB_ADDSTRING, 0, (LPARAM)LS(L"仅报告（不做处理）", L"Report only (do nothing)"));
+            SendMessageW(u->action, CB_ADDSTRING, 0, (LPARAM)LS(L"自动隔离到隔离区", L"Quarantine the file"));
+            SendMessageW(u->action, CB_ADDSTRING, 0, (LPARAM)LS(L"自动删除文件", L"Delete the file"));
 
-        /* 界面语言（切换后重启程序生效） */
-        DlgCtl(h, L"STATIC", LS(L"界面语言：", L"Language:"), SS_LEFT, 26, 600, 100, 20, -1, g_fUI);
-        u->lang = DlgCtl(h, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                         130, 596, 180, 200, IDS_LANG, g_fUI);
-        SendMessageW(u->lang, CB_ADDSTRING, 0, (LPARAM)L"简体中文");
-        SendMessageW(u->lang, CB_ADDSTRING, 0, (LPARAM)L"English");
-        DlgCtl(h, L"STATIC", LS(L"（重启程序后生效）", L"(takes effect after restarting)"), SS_LEFT, 322, 600, 220, 20, -1, g_fUI);
+            u->chkUpd  = PCtl(P, h, L"BUTTON", LS(L"程序启动时自动检查病毒库更新", L"Check for database updates at startup"), BS_AUTOCHECKBOX | WS_TABSTOP, 26, 102, 330, 22, IDS_CHK_UPD, g_fUI);
+            u->chkTray = PCtl(P, h, L"BUTTON", LS(L"关闭主窗口时最小化到系统托盘", L"Minimize to tray when window is closed"), BS_AUTOCHECKBOX | WS_TABSTOP, 26, 128, 330, 22, IDS_CHK_TRAY, g_fUI);
 
-        /* ---- 实时防护 ---- */
-        DlgCtl(h, L"BUTTON", LS(L" 实时防护 ", L" Real-time protection "), BS_GROUPBOX, 10, 644, W - 20, 188, -1, g_fUI);
-        u->rtEnable = DlgCtl(h, L"BUTTON",
-            LS(L"启用实时防护（监视目录内的文件写入完成后立即扫描）",
-               L"Enable real-time protection (scan files right after they are written)"),
-            BS_AUTOCHECKBOX | WS_TABSTOP, 26, 666, 520, 22, IDS_RT_ENABLE, g_fUI);
-        DlgCtl(h, L"STATIC", LS(L"监视目录（每行一个，留空 = 桌面、下载、文档、临时目录）：",
-                               L"Watched folders (one per line, empty = Desktop, Downloads, Documents, Temp):"),
-                SS_LEFT, 26, 692, W - 52, 20, -1, g_fUI);
-        u->rtDirs = DlgCtl(h, L"EDIT", L"",
-            WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_TABSTOP,
-            26, 712, W - 52, 52, IDS_RT_DIRS, g_fUI);
-        DlgCtl(h, L"STATIC", LS(L"命中威胁时：", L"On threat found:"), SS_LEFT, 26, 774, 100, 20, -1, g_fUI);
-        u->rtAction = DlgCtl(h, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
-                             130, 770, 180, 200, IDS_RT_ACTION, g_fUI);
-        SendMessageW(u->rtAction, CB_ADDSTRING, 0, (LPARAM)LS(L"仅报告（不做处理）", L"Report only (do nothing)"));
-        SendMessageW(u->rtAction, CB_ADDSTRING, 0, (LPARAM)LS(L"自动隔离到隔离区", L"Quarantine the file"));
-        SendMessageW(u->rtAction, CB_ADDSTRING, 0, (LPARAM)LS(L"自动删除文件", L"Delete the file"));
-        u->rtDevice = DlgCtl(h, L"BUTTON", LS(L"插入 U 盘 / 移动硬盘时自动纳入监视", L"Watch removable drives automatically"),
-            BS_AUTOCHECKBOX | WS_TABSTOP, 330, 772, 300, 22, IDS_RT_DEVICE, g_fUI);
+            u->chkSched = PCtl(P, h, L"BUTTON", LS(L"定时扫描", L"Scheduled scan"), BS_AUTOCHECKBOX | WS_TABSTOP, 380, 102, 110, 22, IDS_CHK_SCHED, g_fUI);
+            PCtl(P, h, L"STATIC", LS(L"时间", L"Time"), SS_LEFT, 380, 132, 34, 20, -1, g_fUI);
+            u->schedTime = PCtl(P, h, L"EDIT", L"03:00", WS_BORDER | ES_AUTOHSCROLL, 418, 128, 60, 24, IDS_SCHEDTIME, g_fUI);
+            u->schedMode = PCtl(P, h, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                                486, 128, 130, 120, IDS_SCHEDMODE, g_fUI);
+            SendMessageW(u->schedMode, CB_ADDSTRING, 0, (LPARAM)LS(L"快速扫描", L"Quick scan"));
+            SendMessageW(u->schedMode, CB_ADDSTRING, 0, (LPARAM)LS(L"全盘扫描", L"Full scan"));
 
-        DlgCtl(h, L"BUTTON", LS(L"保存", L"Save"), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 226, 848, 96, 30, IDS_OK, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"取消", L"Cancel"), WS_TABSTOP | BS_PUSHBUTTON, W - 120, 848, 96, 30, IDS_CANCEL, g_fUI);
+            PCtl(P, h, L"STATIC", LS(L"界面语言：", L"Language:"), SS_LEFT, 26, 162, 100, 20, -1, g_fUI);
+            u->lang = PCtl(P, h, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                           130, 158, 180, 200, IDS_LANG, g_fUI);
+            SendMessageW(u->lang, CB_ADDSTRING, 0, (LPARAM)L"简体中文");
+            SendMessageW(u->lang, CB_ADDSTRING, 0, (LPARAM)L"English");
+            PCtl(P, h, L"STATIC", LS(L"（重启程序后生效）", L"(takes effect after restarting)"), SS_LEFT, 322, 162, 220, 20, -1, g_fUI);
+
+            /* ---- 定时内存巡检（依赖实时防护） ---- */
+            u->memSched = PCtl(P, h, L"BUTTON", LS(L"定时扫描内存（需先开启实时防护）", L"Scheduled memory scan (needs RT on)"),
+                BS_AUTOCHECKBOX | WS_TABSTOP, 26, 194, 320, 22, IDS_MEM_SCHED, g_fUI);
+            u->memL1 = PCtl(P, h, L"STATIC", LS(L"每", L"every"), SS_LEFT, 356, 196, 24, 20, -1, g_fUI);
+            u->memMin = PCtl(P, h, L"EDIT", L"", WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, 382, 192, 46, 24, IDS_MEM_MIN, g_fUI);
+            u->memL2 = PCtl(P, h, L"STATIC", LS(L"分钟", L"min"), SS_LEFT, 434, 196, 60, 20, -1, g_fUI);
+            u->memL3 = PCtl(P, h, L"STATIC", LS(L"CPU ≥", L"CPU ≥"), SS_LEFT, 26, 226, 50, 20, -1, g_fUI);
+            u->memCpu = PCtl(P, h, L"EDIT", L"", WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, 78, 222, 46, 24, IDS_MEM_CPU, g_fUI);
+            u->memL4 = PCtl(P, h, L"STATIC", LS(L"% 时跳过本次内存扫描", L"% -> skip this round"), SS_LEFT, 130, 226, 300, 20, -1, g_fUI);
+        }
+
+        /* ---------- 页 3：实时防护 ---------- */
+        {
+            int P = 3;
+            PCtl(P, h, L"BUTTON", LS(L" 实时防护 ", L" Real-time protection "), BS_GROUPBOX, 10, 42, W - 20, 244, -1, g_fUI);
+            u->rtEnable = PCtl(P, h, L"BUTTON",
+                LS(L"启用实时防护（监视目录内的文件写入完成后立即扫描）",
+                   L"Enable real-time protection (scan files right after they are written)"),
+                BS_AUTOCHECKBOX | WS_TABSTOP, 26, 66, 560, 22, IDS_RT_ENABLE, g_fUI);
+            PCtl(P, h, L"STATIC", LS(L"监视目录（每行一个，留空 = 桌面、下载、文档）：",
+                                   L"Watched folders (one per line, empty = Desktop, Downloads, Documents):"),
+                    SS_LEFT, 26, 94, W - 52, 20, -1, g_fUI);
+            u->rtDirs = PCtl(P, h, L"EDIT", L"",
+                WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_TABSTOP,
+                26, 114, W - 52, 52, IDS_RT_DIRS, g_fUI);
+            PCtl(P, h, L"STATIC", LS(L"命中威胁时：", L"On threat found:"), SS_LEFT, 26, 180, 100, 20, -1, g_fUI);
+            u->rtAction = PCtl(P, h, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                               130, 176, 180, 200, IDS_RT_ACTION, g_fUI);
+            SendMessageW(u->rtAction, CB_ADDSTRING, 0, (LPARAM)LS(L"仅报告（不做处理）", L"Report only (do nothing)"));
+            SendMessageW(u->rtAction, CB_ADDSTRING, 0, (LPARAM)LS(L"自动隔离到隔离区", L"Quarantine the file"));
+            SendMessageW(u->rtAction, CB_ADDSTRING, 0, (LPARAM)LS(L"自动删除文件", L"Delete the file"));
+            u->rtDevice = PCtl(P, h, L"BUTTON", LS(L"插入 U 盘 / 移动硬盘时自动纳入监视", L"Watch removable drives automatically"),
+                BS_AUTOCHECKBOX | WS_TABSTOP, 330, 178, 320, 22, IDS_RT_DEVICE, g_fUI);
+            u->rtArchive = PCtl(P, h, L"BUTTON",
+                LS(L"同时扫描压缩包内的文件（ZIP / RAR / 7Z 等；默认关闭，开启后 CPU 与内存占用明显增加）",
+                   L"Also scan inside archives (ZIP/RAR/7Z; off by default, uses noticeably more CPU and memory)"),
+                BS_AUTOCHECKBOX | WS_TABSTOP, 26, 206, W - 52, 22, IDS_RT_ARCHIVE, g_fUI);
+        }
+
+        DlgCtl(h, L"BUTTON", LS(L"保存", L"Save"), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 226, 310, 96, 30, IDS_OK, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"取消", L"Cancel"), WS_TABSTOP | BS_PUSHBUTTON, W - 120, 310, 96, 30, IDS_CANCEL, g_fUI);
+        SettingsShowPage(0);
+        /* 调试/截图辅助：环境变量 CLAMV_SETTINGS_PAGE=0..3 可直接打开指定页签 */
+        {
+            wchar_t pgb[16];
+            DWORD n = GetEnvironmentVariableW(L"CLAMV_SETTINGS_PAGE", pgb, 16);
+            if (n > 0 && n < 16)
+            {
+                int pg = (int)wcstol(pgb, NULL, 10);
+                if (pg >= 0 && pg < SET_PAGES)
+                {
+                    SendMessageW(u->tab, TCM_SETCURSEL, (WPARAM)pg, 0);
+                    SettingsShowPage(pg);
+                }
+            }
+        }
         return 0;
+    }
+
+    case WM_NOTIFY:
+    {
+        LPNMHDR nh = (LPNMHDR)lp;
+        if (nh && nh->idFrom == IDS_TAB && nh->code == TCN_SELCHANGE)
+        {
+            int sel = (int)SendMessageW(g_su ? g_su->tab : NULL, TCM_GETCURSEL, 0, 0);
+            if (sel >= 0) SettingsShowPage(sel);
+            return 0;
+        }
+        break;
     }
 
     case WM_COMMAND:
@@ -232,6 +378,13 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (id == IDS_BR_CONF) { std::wstring f = PickFile(h, LS(L"选择 freshclam.conf", L"Select freshclam.conf"), LS(L"配置文件\0*.conf\0所有文件\0*.*\0", L"Config files\0*.conf\0All files\0*.*\0"), GetTxt(u->conf)); if (!f.empty()) SetTxt(u->conf, f); return 0; }
         if (id == IDS_BR_QUAR) { std::wstring d = PickFolder(h, LS(L"选择隔离区目录", L"Select quarantine folder")); if (!d.empty()) SetTxt(u->quar, d); return 0; }
         if (id == IDS_BR_LOGDIR) { std::wstring d = PickFolder(h, LS(L"选择日志目录", L"Select log folder")); if (!d.empty()) SetTxt(u->logdir, d); return 0; }
+
+        if (id == IDS_RT_ENABLE)
+        {
+            if (HIWORD(wp) == BN_CLICKED)
+                MemSchedEnableSync(SendMessageW(u->rtEnable, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            return 0;
+        }
 
         if (id == IDS_CANCEL) { DestroyWindow(h); return 0; }
 
@@ -263,6 +416,15 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             g_cfg.rtAction  = (int)SendMessageW(u->rtAction, CB_GETCURSEL, 0, 0);
             if (g_cfg.rtAction < 0 || g_cfg.rtAction > 2) g_cfg.rtAction = 1;
             g_cfg.rtAutoDevice = SendMessageW(u->rtDevice, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_cfg.rtScanArchive = SendMessageW(u->rtArchive, BM_GETCHECK, 0, 0) == BST_CHECKED;
+
+            g_cfg.memSchedEnabled = SendMessageW(u->memSched, BM_GETCHECK, 0, 0) == BST_CHECKED;
+            g_cfg.memSchedMin = _wtoi(GetTxt(u->memMin).c_str());
+            if (g_cfg.memSchedMin < 5) g_cfg.memSchedMin = 5;
+            if (g_cfg.memSchedMin > 1440) g_cfg.memSchedMin = 1440;
+            g_cfg.memSchedCpuMax = _wtoi(GetTxt(u->memCpu).c_str());
+            if (g_cfg.memSchedCpuMax < 1) g_cfg.memSchedCpuMax = 1;
+            if (g_cfg.memSchedCpuMax > 100) g_cfg.memSchedCpuMax = 100;
             g_cfg.rtDirs.clear();
             {
                 std::vector<std::wstring> rl = SplitLines(GetTxt(u->rtDirs));
@@ -308,6 +470,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             RefreshInfoPanel();
             RefreshVersionInfoAsync();
             RtRestartAsync();   /* 实时防护开关/目录/策略变了：后台重启，不卡对话框 */
+            ArmMemSchedTimer(); /* 定时内存巡检的开关/间隔可能也变了：重排定时器 */
             DestroyWindow(h);
             return 0;
         }
@@ -345,7 +508,7 @@ void ShowSettingsDialog(HWND owner)
     g_su = &u;
 
     HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardSettings", LS(L"选项设置", L"Options"),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(660), S(716), owner, NULL, g_hInst, NULL);
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(660), S(352), owner, NULL, g_hInst, NULL);
     if (!h) { g_su = NULL; return; }
 
     /* 填入当前值 */
@@ -380,6 +543,12 @@ void ShowSettingsDialog(HWND owner)
     SendMessageW(u.rtEnable, BM_SETCHECK, g_cfg.rtEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(u.rtAction, CB_SETCURSEL, (WPARAM)(g_cfg.rtAction < 0 ? 1 : g_cfg.rtAction), 0);
     SendMessageW(u.rtDevice, BM_SETCHECK, g_cfg.rtAutoDevice ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(u.rtArchive, BM_SETCHECK, g_cfg.rtScanArchive ? BST_CHECKED : BST_UNCHECKED, 0);
+
+    SendMessageW(u.memSched, BM_SETCHECK, g_cfg.memSchedEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SetTxt(u.memMin, WInt(g_cfg.memSchedMin));
+    SetTxt(u.memCpu, WInt(g_cfg.memSchedCpuMax));
+    MemSchedEnableSync(g_cfg.rtEnabled);
     {
         std::wstring rd;
         for (size_t i = 0; i < g_cfg.rtDirs.size(); i++)
@@ -390,11 +559,18 @@ void ShowSettingsDialog(HWND owner)
         SetTxt(u.rtDirs, rd);
     }
 
-    CenterDialog(h, owner, 660, 940);
+    CenterDialogClient(h, owner, 660, 352);
     ShowWindow(h, SW_SHOW);
     SetFocus(u.clamscan);
     RunModal(h, owner);
     g_su = NULL;
+    /* 设置里可能改了「启用实时防护」：主窗的徽章、状态栏都是按 g_cfg 画的，
+       对话框一关就整窗重绘，避免徽章还停在旧颜色（绿勾/红叉） */
+    if (owner && IsWindow(owner))
+    {
+        RefreshInfoPanel();
+        InvalidateRect(owner, NULL, FALSE);
+    }
 }
 
 /* ==================================================================

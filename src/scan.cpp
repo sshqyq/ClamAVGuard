@@ -212,8 +212,8 @@ static bool CheckClamscan()
     if (FileExistsW(g_cfg.clamscanPath)) return true;
     std::wstring msg = LS(L"未找到 clamscan.exe：\n\n", L"clamscan.exe was not found:\n\n") + g_cfg.clamscanPath +
                        LS(L"\n\n是否现在设置 ClamAV 路径？", L"\n\nSet the ClamAV path now?");
-    if (ShowConfirm(g_hMain, LS(L"未找到 clamscan", L"clamscan not found"), msg, LS(L"去设置…", L"Open settings..."), LS(L"取消", L"Cancel")))
-        ShowSettingsDialog(g_hMain);
+    if (ShowConfirm(g_hUi, LS(L"未找到 clamscan", L"clamscan not found"), msg, LS(L"去设置…", L"Open settings..."), LS(L"取消", L"Cancel")))
+        ShowSettingsDialog(g_hUi);
     return FileExistsW(g_cfg.clamscanPath);
 }
 
@@ -223,7 +223,7 @@ static void StartScan(int mode, const std::wstring& desc, const std::vector<std:
 {
     if (!chain && JobRunning())
     {
-        ShowNotice(g_hMain, LS(L"任务进行中", L"Task in progress"), LS(L"当前有任务正在运行，请先停止任务。", L"Another task is running. Stop it first."), false);
+        ShowNotice(g_hUi, LS(L"任务进行中", L"Task in progress"), LS(L"当前有任务正在运行，请先停止任务。", L"Another task is running. Stop it first."), false);
         return;
     }
     if (!chain && NoticeActive()) return;
@@ -236,7 +236,7 @@ static void StartScan(int mode, const std::wstring& desc, const std::vector<std:
             !FileExistsW(JoinPath(g_cfg.dbDir, L"main.cvd")) &&
             !FileExistsW(JoinPath(g_cfg.dbDir, L"main.cld")))
         {
-            if (ShowConfirm(g_hMain, LS(L"缺少病毒库", L"Virus database missing"),
+            if (ShowConfirm(g_hUi, LS(L"缺少病毒库", L"Virus database missing"),
                             LS(L"病毒库目录中还没有病毒库文件，扫描将失败。\n是否先升级病毒库？", L"No virus database files were found. The scan would fail.\nUpdate the database first?"),
                             LS(L"先升级病毒库", L"Update first"), LS(L"仍然继续", L"Continue anyway")))
             {
@@ -499,7 +499,7 @@ void ScanMemory()
 {
     if (JobRunning())
     {
-        ShowNotice(g_hMain, LS(L"任务进行中", L"Task in progress"), LS(L"当前有任务正在运行，请先停止任务。", L"Another task is running. Stop it first."), false);
+        ShowNotice(g_hUi, LS(L"任务进行中", L"Task in progress"), LS(L"当前有任务正在运行，请先停止任务。", L"Another task is running. Stop it first."), false);
         return;
     }
     if (!CheckClamscan()) return;
@@ -508,12 +508,12 @@ void ScanMemory()
     int procCount = 0, imgCount = 0, targetCount = 0, skipSys = 0, skipBig = 0;
     if (!BuildMemImageList(listFile, procCount, imgCount, targetCount, skipSys, skipBig, err))
     {
-        ShowNotice(g_hMain, LS(L"内存查杀", L"Memory scan"), err, true);
+        ShowNotice(g_hUi, LS(L"内存查杀", L"Memory scan"), err, true);
         return;
     }
     if (targetCount == 0)
     {
-        ShowNotice(g_hMain, LS(L"内存查杀", L"Memory scan"), LS(L"过滤后没有需要扫描的进程映像。", L"No process images left to scan after filtering."), false);
+        ShowNotice(g_hUi, LS(L"内存查杀", L"Memory scan"), LS(L"过滤后没有需要扫描的进程映像。", L"No process images left to scan after filtering."), false);
         return;
     }
 
@@ -528,7 +528,7 @@ void ScanAll()
 {
     if (JobRunning())
     {
-        ShowNotice(g_hMain, LS(L"任务进行中", L"Task in progress"), LS(L"当前有任务正在运行，请先停止任务。", L"Another task is running. Stop it first."), false);
+        ShowNotice(g_hUi, LS(L"任务进行中", L"Task in progress"), LS(L"当前有任务正在运行，请先停止任务。", L"Another task is running. Stop it first."), false);
         return;
     }
     if (!CheckClamscan()) return;
@@ -548,7 +548,7 @@ void ScanAll()
                        + LS(L"2) 全盘扫描：", L"2) Scan all drives: ") + driveText + L"\n\n"
                        + LS(L"整个过程可能持续较长时间（取决于磁盘容量和文件数量），", L"This can take a long time depending on disk size and file count. ")
                        + LS(L"期间可以点「停止」中止。\n确定开始吗？", L"You can click Stop at any time.\nStart now?");
-    if (!ShowConfirm(g_hMain, LS(L"全面查杀", L"Full scan"), tip, LS(L"开始查杀", L"Start"), LS(L"取消", L"Cancel"))) return;
+    if (!ShowConfirm(g_hUi, LS(L"全面查杀", L"Full scan"), tip, LS(L"开始查杀", L"Start"), LS(L"取消", L"Cancel"))) return;
 
     /* 先拿进程映像清单；取不到就退化成纯全盘，不影响第 2 步 */
     std::wstring listFile, err;
@@ -588,7 +588,7 @@ void ScanFull()
         desc += t[i];
     }
     desc += L")";
-    if (!ShowConfirm(g_hMain, LS(L"全盘扫描", L"Full scan"),
+    if (!ShowConfirm(g_hUi, LS(L"全盘扫描", L"Full scan"),
                      LS(L"全盘扫描可能持续较长时间（视磁盘容量和文件数量而定），确定开始吗？", L"A full scan can take a long time depending on disk size and file count. Start now?"),
                      LS(L"开始扫描", L"Start scan"), LS(L"取消", L"Cancel"))) return;
     StartScan(2, desc, t);
@@ -599,7 +599,7 @@ void ScanFolder(const std::wstring& dir)
     if (dir.empty()) return;
     if (!DirExistsW(dir))
     {
-        ShowNotice(g_hMain, LS(L"扫描目录", L"Scan folder"), LS(L"目录不存在。", L"The folder does not exist."), true);
+        ShowNotice(g_hUi, LS(L"扫描目录", L"Scan folder"), LS(L"目录不存在。", L"The folder does not exist."), true);
         return;
     }
     std::vector<std::wstring> t;
@@ -626,7 +626,7 @@ void UpdateDatabase()
     if (JobRunning())
     {
         if (!g_silentJob)
-            ShowNotice(g_hMain, LS(L"任务进行中", L"Task in progress"), LS(L"当前有任务正在运行，请先停止任务。", L"Another task is running. Stop it first."), false);
+            ShowNotice(g_hUi, LS(L"任务进行中", L"Task in progress"), LS(L"当前有任务正在运行，请先停止任务。", L"Another task is running. Stop it first."), false);
         else
             g_silentJob = false;
         return;
@@ -641,8 +641,8 @@ void UpdateDatabase()
         }
         std::wstring msg = LS(L"未找到 freshclam.exe：\n\n", L"freshclam.exe was not found:\n\n") + g_cfg.freshclamPath +
                            LS(L"\n\n是否现在设置 ClamAV 路径？", L"\n\nSet the ClamAV path now?");
-        if (ShowConfirm(g_hMain, LS(L"未找到 freshclam", L"freshclam not found"), msg, LS(L"去设置…", L"Open settings..."), LS(L"取消", L"Cancel")))
-            ShowSettingsDialog(g_hMain);
+        if (ShowConfirm(g_hUi, LS(L"未找到 freshclam", L"freshclam not found"), msg, LS(L"去设置…", L"Open settings..."), LS(L"取消", L"Cancel")))
+            ShowSettingsDialog(g_hUi);
         return;
     }
     if (!FileExistsW(g_cfg.freshclamConf)) EnsureFreshclamConf(false);
@@ -673,7 +673,7 @@ void UpdateDatabase()
                            g_cfg.freshclamPath +
                            LS(L"\n\n请检查文件是否存在、是否有执行权限，或到「工具 - 选项」里重新指定 ClamAV 路径。", L"\n\nCheck that the file exists and is executable, or set the ClamAV path again in Tools - Options.");
         if (!g_silentJob)
-            ShowNotice(g_hMain, LS(L"病毒库升级未启动", L"Database update not started"), msg, true);
+            ShowNotice(g_hUi, LS(L"病毒库升级未启动", L"Database update not started"), msg, true);
         else
             LogLine(LS(L"[静默升级] 无法启动 freshclam.exe，已跳过。", L"[Silent update] Cannot start freshclam.exe; skipped."));
         g_silentJob = false;
@@ -937,11 +937,11 @@ void OnJobFinished(DWORD exitCode)
         }
         else if (!warn)
         {
-            ShowNotice(g_hMain, LS(L"查杀完成", L"Scan finished"), msg, false);
+            ShowNotice(g_hUi, LS(L"查杀完成", L"Scan finished"), msg, false);
         }
         else
         {
-            ShowNotice(g_hMain, LS(L"查杀完成 · 出现问题", L"Scan finished with problems"), msg, true);
+            ShowNotice(g_hUi, LS(L"查杀完成 · 出现问题", L"Scan finished with problems"), msg, true);
         }
         RefreshVersionInfoAsync();
     }
@@ -988,7 +988,7 @@ void OnJobFinished(DWORD exitCode)
         }
         /* 失败一律弹框：启动时的静默升级失败也要让人知道，
            否则用户会觉得"点了没反应" */
-        ShowNotice(g_hMain, updFailed ? LS(L"病毒库升级未完成", L"Database update incomplete")
+        ShowNotice(g_hUi, updFailed ? LS(L"病毒库升级未完成", L"Database update incomplete")
                                       : LS(L"病毒库已是最新", L"Database is up to date"),
                    msg, updFailed);
         if (g_silentJob)
@@ -997,7 +997,7 @@ void OnJobFinished(DWORD exitCode)
         /* 关掉提示框之后再确认一次空闲状态，避免界面残留"升级中" */
         g_scan.running = false;
         SetBusy(false);
-        InvalidateRect(g_hMain, NULL, FALSE);
+        InvalidateRect(g_hUi, NULL, FALSE);
         RefreshDbFileInfo();
         RefreshVersionInfoAsync();
     }
@@ -1051,7 +1051,7 @@ static DWORD WINAPI VersionProbeThread(LPVOID)
         }
         vi->ok = !vi->engine.empty();
     }
-    if (g_hMain) PostMessageW(g_hMain, WM_APP_VERINFO, 0, (LPARAM)vi);
+    if (g_hUi) PostMessageW(g_hUi, WM_APP_VERINFO, 0, (LPARAM)vi);
     else delete vi;
     return 0;
 }

@@ -3,6 +3,30 @@
 本文件记录本项目的所有重要变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [6.5.0] - 2026-12-13
+
+### 破坏性变更：启动模式反转——**默认不建任何窗口，只有 `/main` 才显示主界面**
+
+6.3 的"静默"是**按时间窗**实现的：建好主窗再藏起来，靠 `WM_WINDOWPOSCHANGING` 摘 `SWP_SHOWWINDOW` 挡住外部显示请求、再靠 180 秒看护定时器（后来改成常驻）兜底。两次现场复现都指向同一个结构性弱点：只要走到"不经过 `SetWindowPos`"的路径（Windows「重启后恢复应用」、壳层还原、`SC_RESTORE`、第三方启动优化工具），或者藏起来的窗口被直接点亮而没走完整 `WM_PAINT`，用户就会看到一扇"在、但没字"的窗口。**只要窗口对象存在，就总有办法把它显示出来。**
+
+6.5 把这件事从"事后拦截"改成"根本不发生"：
+
+- **默认静默（fail-safe）**：不带参数启动只创建一个 **0 尺寸、屏幕外、永不 `ShowWindow`** 的**宿主窗**（类名 `ClamAVGuardHost_<实例标识>`），托盘图标、定时器、后台消息全部挂在它上面。此刻进程里**不存在主界面窗口对象**，`ShowWindow` / `SetWindowPos` / 会话恢复 / 启动优化工具**都无从下手**。
+- **只有显式 `/main`（或 `/show`）才建主界面**：`EnsureMainWindow()` 在真正需要时才 `CreateWindowEx`，`WM_CREATE` 一次把菜单、全部子控件、皮肤、加速键建好，紧接 `PrewarmUI` 预热首帧、`ShowWindow(SW_SHOW)`、`RepaintAll` 整窗真重绘。第一次露面就是完整画面。
+- **参数解析改为白名单 + 分词**：`CommandLineToArgvW` 逐 token 比（`/`、`-` 等价，大小写不敏感）。认不出的参数一律**落到静默**，不再"认不出就正常启动"。
+- **单实例交接改为广播**：再启动时若带 `/main`，向所有顶层窗广播注册消息 `ClamAVGuardShowMain`，运行中的实例按需建窗；不带参数就安静退出，绝不替用户顶出界面。
+- 6.3 的三道硬拦、`SilentPullBack`、看护定时器 9、`WM_APP_QUIET_HIDE` 全部删除——**没有窗口，就不需要拦截**。
+- 开机自启项不再需要 `/tray`：`HKCU\...\Run` 写纯路径；`RegisterApplicationRestart("")` 同理。旧的自启项（带 `/tray`）继续有效，`/tray` 现在等同于静默。
+
+### 变更：静默期功能不降级
+- 定时器 1（主循环/调度）、11（实时防护延时 10 秒拉起）、12（定时内存巡检）迁到**宿主窗**；主界面专属的 2（悬停）、3（动画）、10（调试）、13（唤出后 900ms 自愈）只在建窗后存在。
+- 后台消息（`WM_APP_BATCH/DONE/VERINFO/MEMCHK/RT/RT_DONE`）统一投给 `g_hUi`（有主界时就投主界，没有就投宿主）；宿主窗把 `WM_TIMER` / `WM_COMMAND` / `WM_APP_TRAY` 等原样转发给主窗口过程，行为与旧版一致。
+- 静默期攒下的运行日志进 800 行环形缓冲（`s_logRing`），实时命中威胁进 `g_threats`；主界面一建好就 `FlushLogRing` + `RebuildThreatList` 一次性补齐，**来源列仍标明"实时监控"**。
+- 托盘气泡（`TrayBalloon`）改为以宿主窗为 owner，静默期照常提示。
+
+### 变更：界面版本字样改为 6.5
+- 标题区大号版本号、窗口标题、`APP_VER`、exe 版本资源（`FILEVERSION/PRODUCTVERSION 6,5,0,0`）统一为 6.5。
+
 ## [6.3.0] - 2026-12-13
 
 ### 修复：/tray 静默启动仍可能被顶出主界面 + 唤出时文字缺失

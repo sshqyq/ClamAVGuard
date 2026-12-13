@@ -315,7 +315,8 @@ void ApplyAutoStart(bool on)
         GetModuleFileNameW(NULL, exe, MAX_PATH * 2 - 1);
         std::wstring v = L"\"";
         v += exe;
-        v += L"\" /tray";   /* 开机自启时静默运行，只在托盘 */
+        /* 6.5 起：不带参数即静默（只在托盘驻留），所以自启项不需要再加 /tray */
+        v += L"\"";
         RegSetValueExW(k, kRunVal, 0, REG_SZ, (const BYTE*)v.c_str(),
                        (DWORD)((v.size() + 1) * sizeof(wchar_t)));
     }

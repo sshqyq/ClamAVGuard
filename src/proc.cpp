@@ -209,21 +209,21 @@ static DWORD WINAPI ReaderThread(LPVOID param)
         acc.append(buf, got);
         std::wstring batch;
         FlushLines(acc, batch);
-        if (!batch.empty() && g_hMain)
+        if (!batch.empty() && g_hUi)
         {
             /* PostMessage 可能因为消息队列满而失败，那样这块堆内存就没人收——
                失败时自己删掉，避免长时间大输出把内存堆着涨 */
             std::wstring* msg = new std::wstring(batch);
-            if (!PostMessageW(g_hMain, WM_APP_BATCH, 0, (LPARAM)msg)) delete msg;
+            if (!PostMessageW(g_hUi, WM_APP_BATCH, 0, (LPARAM)msg)) delete msg;
         }
     }
     if (!acc.empty())
     {
         std::wstring rest = AutoWiden(acc);
-        if (g_hMain)
+        if (g_hUi)
         {
             std::wstring* msg = new std::wstring(rest + L"\n");
-            if (!PostMessageW(g_hMain, WM_APP_BATCH, 0, (LPARAM)msg)) delete msg;
+            if (!PostMessageW(g_hUi, WM_APP_BATCH, 0, (LPARAM)msg)) delete msg;
         }
     }
 
@@ -241,7 +241,7 @@ static DWORD WINAPI ReaderThread(LPVOID param)
     InterlockedExchange(&g_running, 0);
     LeaveCriticalSection(&g_cs);
 
-    if (g_hMain) PostMessageW(g_hMain, WM_APP_DONE, (WPARAM)code, 0);
+    if (g_hUi) PostMessageW(g_hUi, WM_APP_DONE, (WPARAM)code, 0);
     delete c;
     return 0;
 }

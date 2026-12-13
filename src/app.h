@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 6.3  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 6.3  -  Antivirus Frontend"
-#define APP_VER     L"6.3.0"
+#define APP_TITLE   L"ClamAV Guard 6.5  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 6.5  -  Antivirus Frontend"
+#define APP_VER     L"6.5.0"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -250,7 +250,10 @@ extern Settings g_cfg;
 extern bool g_silentJob;   /* 后台静默任务：不弹任何提示窗口 */
 extern ScanStats g_scan;
 extern std::vector<ThreatItem> g_threats;
-extern HWND g_hMain;
+extern HWND g_hMain;               /* 主界面：静默启动时为 NULL */
+extern HWND g_hHost;               /* 宿主窗：静默启动时唯一存在的窗口 */
+extern HWND g_hUi;                 /* = g_hMain ? g_hMain : g_hHost，后台消息投这里 */
+bool EnsureMainWindow();           /* 按需创建主界面 */
 extern HWND g_hList;
 extern HWND g_hLog;
 extern HWND g_hStatus;

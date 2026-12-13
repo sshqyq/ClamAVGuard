@@ -120,12 +120,12 @@ static bool RtSkipPath(const std::wstring& path)
 
 static void RtPost(int kind, const std::wstring& a, const std::wstring& b)
 {
-    if (!g_hMain) return;
+    if (!g_hUi) return;
     RtEvent* ev = new RtEvent;
     ev->kind = kind;
     ev->file = a;
     ev->name = b;
-    if (!PostMessageW(g_hMain, WM_APP_RT, 0, (LPARAM)ev)) delete ev;
+    if (!PostMessageW(g_hUi, WM_APP_RT, 0, (LPARAM)ev)) delete ev;
 }
 
 /* ---------------- 监视目录 ---------------- */
@@ -905,7 +905,7 @@ static DWORD WINAPI RtBootThread(LPVOID)
         if (!InterlockedCompareExchange(&g_rtBootAgain, 0, 0)) break;
     }
     InterlockedExchange(&g_rtBootBusy, 0);
-    if (g_hMain) PostMessageW(g_hMain, WM_APP_RT_DONE, 0, 0);
+    if (g_hUi) PostMessageW(g_hUi, WM_APP_RT_DONE, 0, 0);
 
     /* 线程自己关掉自己的句柄（句柄由创建者存进 g_rtBootTh） */
     {

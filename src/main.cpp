@@ -8,6 +8,19 @@
 
 /* ---------------- 全局 ---------------- */
 HWND g_hMain = NULL;
+/* 6.5：静默启动时**不创建**主界面，只建一个永不显示的"宿主窗"：
+   托盘图标、定时器、后台线程回投的所有消息都挂在它身上。
+   主界面只在用户明确要看（/main 参数、托盘点开、二次启动叫出）时才 CreateWindowEx。
+   这样"开机自启弹主界面"不是靠拦截，而是根本无窗可弹。 */
+HWND g_hHost = NULL;
+/* 当前可用的 UI 宿主：主界面已创建时是 g_hMain，否则是 g_hHost。
+   scan/proc/rtprotect 里的 PostMessage 目标一律改用它。 */
+HWND g_hUi   = NULL;
+
+static void ShutdownApp();          /* 退出清理（可重入保护，见定义处） */
+bool EnsureMainWindow();            /* 按需创建主界面：已存在就返回 true */
+static UINT g_wmShowMain = 0;       /* 二次启动时"请把主界面叫出来"的广播消息 */
+static std::wstring g_clsMain, g_clsHost;
 HWND g_hList = NULL;
 HWND g_hLog  = NULL;
 HWND g_hStatus = NULL;
@@ -70,23 +83,35 @@ static HBRUSH g_cardBrush = NULL;
 static HPEN   g_borderPen = NULL;
 static bool   g_trayAdded = false;
 static bool   g_exiting = false;
-/* /tray（开机自启）启动：主界面一律保持隐藏，直到用户主动唤出 */
-static bool   g_startHidden = false;
 
-/* 本次进程是不是"静默启动"（开机自启 / 系统恢复带 /tray）。
-   注意：单实例交接时也要看这个——已有一个隐藏的实例在跑，
-   Run 键再拉起来的第二个进程不能再把主界面叫出来。 */
-static bool CmdLineWantsTray()
+/* 命令行按 token、忽略大小写地找参数（/x 与 -x 等价）。
+   以前用 wcsstr 做子串匹配、而且区分大小写：exe 路径里带 "tray" 会误判，
+   手打成 /TRAY 又认不出来 —— 认不出来的参数就落到了"显示主界面"那一侧。 */
+static bool CmdLineHasArg(const wchar_t* name)
 {
-    const wchar_t* cl = GetCommandLineW();
-    if (!cl) return false;
-    /* 除了我们自己写的 /tray，也认几个常见写法：任务计划、第三方"启动管理"工具
-       或用户手打时，经常会把 /tray 写成 /min、/silent、/background 之类 */
-    return (wcsstr(cl, L"/tray") || wcsstr(cl, L"-tray") || wcsstr(cl, L"/min")
-         || wcsstr(cl, L"-min")   || wcsstr(cl, L"/silent") || wcsstr(cl, L"-silent")
-         || wcsstr(cl, L"/background") || wcsstr(cl, L"/autostart")) != NULL;
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    if (!argv) return false;
+    bool hit = false;
+    int i;
+    for (i = 1; i < argc; i++)
+    {
+        const wchar_t* a = argv[i];
+        if (!a || (a[0] != L'/' && a[0] != L'-')) continue;
+        if (_wcsicmp(a + 1, name) == 0) { hit = true; break; }
+    }
+    LocalFree(argv);
+    return hit;
 }
-static bool   g_userShown = false;
+
+/* 6.5 启动语义（fail-safe）：**默认静默**——不创建、不绘制任何窗口，只在托盘驻留；
+   只有显式 /main（或 /show）才在启动时把主界面亮出来。
+   认不出来的参数、打错的参数、被壳层改写的参数，统统落到"静默"这一侧。 */
+static bool CmdLineWantsMain()
+{
+    return CmdLineHasArg(L"main") || CmdLineHasArg(L"show");
+}
+static bool   g_userShown = false;   /* 6.5 起仅用于"二次启动叫出"的日志判断 */
 static int    g_dpi = 96;
 static RECT   g_cardRect;
 static std::wstring g_logFile;
@@ -321,6 +346,8 @@ static void CreateFonts()
 /* ==================================================================
    日志
    ================================================================== */
+static std::vector<std::wstring> s_logRing;   /* 无界面期间的内存日志（最多 800 行） */
+
 static void LogTrim()
 {
     int len = GetWindowTextLengthW(g_hLog);
@@ -338,6 +365,28 @@ void LogClear()
 {
     if (g_hLog) SendMessageW(g_hLog, WM_SETTEXT, 0, (LPARAM)L"");
     g_logChars = 0;
+    s_logRing.clear();
+}
+
+/* 6.5：静默启动阶段没有日志控件，日志先写文件、同时留一份在内存环形缓冲里，
+   用户第一次打开主界面时再灌进日志框 —— 这样"没窗口时也不丢日志"，
+   打开界面还能看到开机以来的记录。 */
+static void FlushLogRing(HWND h)
+{
+    if (!h || !IsWindow(h)) return;
+    if (s_logRing.empty()) return;
+    SendMessageW(h, WM_SETTEXT, 0, (LPARAM)L"");
+    std::wstring all;
+    size_t i;
+    for (i = 0; i < s_logRing.size(); i++)
+    {
+        all += s_logRing[i];
+        all += L"\r\n";
+    }
+    SendMessageW(h, WM_SETTEXT, 0, (LPARAM)all.c_str());
+    g_logChars = (int)all.size();
+    SendMessageW(h, EM_SETSEL, (WPARAM)g_logChars, (LPARAM)g_logChars);
+    SendMessageW(h, EM_SCROLLCARET, 0, 0);
 }
 
 /* 日志文件按天创建：<日志目录>\2026-12-10.log，跨天自动换文件。
@@ -423,8 +472,16 @@ static void LogRotateByDay()
 
 void LogLine(const std::wstring& s)
 {
-    if (!g_hLog) return;
     LogRotateByDay();
+
+    /* 无界面期间（静默启动、用户还没打开主界面）先攒进环形缓冲 */
+    if (!g_hLog)
+    {
+        if (s_logRing.size() >= 800) s_logRing.erase(s_logRing.begin());
+        s_logRing.push_back(s);
+        if (!g_logFile.empty()) LogFileAppend(g_logFile, s + L"\r\n", false);
+        return;
+    }
 
     std::wstring t = s + L"\r\n";
     /* 字符数自己维护，不再每行 WM_GETTEXTLENGTH 把整串数一遍 */
@@ -797,6 +854,22 @@ void UpdateThreatAction(int row, const std::wstring& action)
     ListView_SetItemText(g_hList, row, 3, (LPWSTR)action.c_str());
 }
 
+/* 6.5：静默启动期间实时监控已经抓到的威胁只进了 g_threats，没有列表可写；
+   主界面一建好就把它们按原顺序补进查杀列表（来源列仍然是"实时监控"）。 */
+static void RebuildThreatList()
+{
+    if (!g_hList) return;
+    SendMessageW(g_hList, LVM_DELETEALLITEMS, 0, 0);
+    size_t i;
+    for (i = 0; i < g_threats.size(); i++)
+    {
+        g_threats[i].row = (int)i;
+        AddThreatRow(g_threats[i]);
+        if (!g_threats[i].action.empty())
+            ListView_SetItemText(g_hList, (int)i, 3, (LPWSTR)g_threats[i].action.c_str());
+    }
+}
+
 /* 处理单条威胁：1 = 隔离，2 = 删除 */
 static void ApplyOneThreat(HWND h, int row, int act)
 {
@@ -922,14 +995,15 @@ static void TrayRemove(HWND h)
 /* 托盘气泡：实时防护发现威胁时提示。5 秒内多条合并成一条，避免一口气弹几十个 */
 static void TrayBalloon(const std::wstring& title, const std::wstring& text, DWORD flags)
 {
-    if (!g_hMain) return;
-    if (!g_trayAdded) TrayAdd(g_hMain);
+    HWND hOwner = g_hHost ? g_hHost : g_hMain;   /* 托盘图标挂在宿主窗上（6.5） */
+    if (!hOwner) return;
+    if (!g_trayAdded) TrayAdd(hOwner);
     if (!g_trayAdded) return;
 
     NOTIFYICONDATAW nid;
     ZeroMemory(&nid, sizeof(nid));
     nid.cbSize = sizeof(nid);
-    nid.hWnd = g_hMain;
+    nid.hWnd = hOwner;
     nid.uID = 1;
     nid.uFlags = NIF_INFO;
     nid.dwInfoFlags = flags;
@@ -943,16 +1017,29 @@ static HDC     g_preDC = NULL;
 static HBITMAP g_preBmp = NULL;
 static int     g_preW = 0, g_preH = 0;
 
-static void PrewarmUI(HWND h);   /* 先声明：静默启动后首次唤出要现场补一张完整首帧 */
-static void RepaintAll(HWND h);  /* 先声明：唤出/收回后统一做"整窗真重绘" */
+static void PrewarmUI(HWND h);   /* 先声明：唤出前先把完整首帧画出 */
+static void RepaintAll(HWND h);  /* 先声明：唤出后统一做"整窗真重绘" */
+static void FlushLogRing(HWND h);/* 先声明：把静默期攒下的日志灌进日志框 */
+static void RebuildThreatList(); /* 先声明：把静默期攒下的威胁条目补进列表 */
 
-static void ShowMainWindow(HWND h)
+/* ------------------------------------------------------------------
+   6.5：主界面按需创建
+
+   静默启动时根本没有主窗口，只有宿主窗（见 WinMain）。用户要看的这一刻才
+   CreateWindowEx：窗口的 WM_CREATE 会把菜单、全部子控件、皮肤、加速键一次建好，
+   建完立刻预热首帧，所以第一次露面就是完整画面。
+
+   "开机自启弹主界面 / 弹出半成品空窗口"这一类问题，到这里是**结构上不存在**：
+   没有窗口对象，就没有任何 API（ShowWindow / SetWindowPos / SC_RESTORE /
+   会话恢复 / 第三方启动优化）能把它显示出来，也不需要任何拦截或看护定时器。
+   ------------------------------------------------------------------ */
+static void ShowMainWindow()
 {
-    g_userShown = true;      /* 用户明确要看了：停止 /tray 的自动回收 */
-    KillTimer(h, 9);         /* 看护定时器从此不再需要，立刻停掉 */
-    /* /tray 静默启动时（见 WinMain）为了让开机更快，故意没做 PrewarmUI，
-       首帧快照是空的。这里现场补一张：底图 + 全部子控件（文字/表头/状态栏）
-       一次合成，窗口露面第一帧就是完整画面，不会先出空底图、再让文字一个个补齐。 */
+    if (!EnsureMainWindow()) return;
+    g_userShown = true;
+    HWND h = g_hMain;
+
+    /* 首帧预热：底图 + 全部子控件（文字/表头/状态栏）一次合成 */
     if (g_uiBmp && !g_preDC) PrewarmUI(h);
     ShowWindow(h, SW_SHOW);
     ShowWindow(h, SW_RESTORE);
@@ -961,31 +1048,14 @@ static void ShowMainWindow(HWND h)
     HoverForceRescan();      /* 窗口刚显示：控件矩形重新问一遍 */
     /* 唤出就是"真重绘"的时刻：父窗与全部子控件一起作废重画，快照不完整也会被纠正 */
     RepaintAll(h);
-    /* 一次性自愈：900ms 后再整窗校一次。首帧万一还有没画到的部分（快照过期、
-       尺寸刚变、子控件晚一拍就位），这里补齐，彻底杜绝"有窗无字"。 */
+    /* 一次性自愈：900ms 后再整窗校一次，补偿首帧快照可能的缺项 */
     SetTimer(h, 13, 900, NULL);
-    LogLine(LS(L"[启动] 用户唤出主界面（已强制整窗重绘）", L"[Startup] main window shown to user (full repaint forced)"));
-    /* 静默启动后首次露面：若还没有库信息，补探一次并整窗重绘 */
+    LogLine(LS(L"[启动] 显示主界面（按需创建 + 整窗重绘）", L"[Startup] main window created on demand and fully repainted"));
+    /* 若还没有库信息，补探一次 */
     if (g_scan.engine.empty()) RefreshVersionInfoAsync();
 }
 
-/* ------------------------------------------------------------------
-   隐藏模式（/tray 开机自启）的硬约束 + 画面自愈
-
-   以前的写法是"窗口期"思路：WM_WINDOWPOSCHANGING 里摘 SWP_SHOWWINDOW，
-   再靠一个会过期的看护定时器兜底。一旦看护过期，或者碰上根本不走
-   SetWindowPos 的路径（会话恢复、壳层还原、SC_RESTORE/SC_MAXIMIZE、
-   第三方"启动优化"工具），窗口就会停在桌面上；而且它是从隐藏态被直接
-   亮出来的，没走过一次完整 WM_PAINT，于是就成了"有背景图、一个字都没有"
-   的半成品，并且再也不会自己长回来。
-
-   现在改成不设时间窗的三道硬拦 + 一处自愈：
-     1) WM_WINDOWPOSCHANGING 摘 SWP_SHOWWINDOW（挡 ShowWindow/SetWindowPos）
-     2) WM_SHOWWINDOW 一旦看见被显示，立刻排队收回（挡所有非常规路径）
-     3) WM_SYSCOMMAND 拦 SC_RESTORE / SC_MAXIMIZE
-     4) 定时器 9 常驻：500ms 一次，兼补挂 explorer 晚就绪的托盘图标
-   收回后整窗与全部子控件一并作废，下次唤出必定是完整的一帧。
-   ------------------------------------------------------------------ */
+/* ------------------------------------------------------------------ */
 static BOOL CALLBACK InvalidateChildProc(HWND c, LPARAM lp)
 {
     (void)lp;
@@ -1003,20 +1073,6 @@ static void RepaintAll(HWND h)
     EnumChildWindows(h, InvalidateChildProc, 0);
     RedrawWindow(h, NULL, NULL,
         RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-}
-
-static void SilentPullBack(HWND h, const wchar_t* why)
-{
-    if (!h || !IsWindow(h)) return;
-    if (!g_startHidden || g_userShown) return;
-    if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
-    RepaintAll(h);      /* 收回去的同时准备好下一帧完整画面 */
-    static int logged = 0;
-    if (logged < 20)
-    {
-        logged++;
-        LogLine(std::wstring(LS(L"[启动] 隐藏模式下收回主界面：", L"[Startup] main window pulled back: ")) + why);
-    }
 }
 
 /* ==================================================================
@@ -2405,7 +2461,7 @@ static void PaintChrome3(HDC hdc, int W, int H)
     RECT vr;
     vr.left = S(70) + szName.cx + szSpace.cx;
     vr.right = vr.left + S(70); vr.top = S(4); vr.bottom = hdrH - S(18);
-    DrawTextW(hdc, L"6.3", -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, L"6.5", -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     SelectObject(hdc, g_fSmall);
     SetTextColor(hdc, RGB(84, 122, 162));
@@ -3385,7 +3441,7 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
 
     /* 产品名 + 版本号（盾牌在底图里） */
     UIText(hdc, APP_NAME, 262, 152, 900, 252, DK(66), RGB(15, 58, 112), true, DT_LEFT);
-    UIText(hdc, L"6.3", 765, 152, 1030, 252, DK(66), RGB(146, 192, 236), true, DT_LEFT);
+    UIText(hdc, L"6.5", 765, 152, 1030, 252, DK(66), RGB(146, 192, 236), true, DT_LEFT);
 
     /* 右侧库信息 */
     {
@@ -3896,7 +3952,7 @@ static void BrowseFolderAndScan(HWND h)
 static void OpenInExplorer(const std::wstring& path)
 {
     if (path.empty()) return;
-    ShellExecuteW(g_hMain, L"open", path.c_str(), NULL, NULL, SW_SHOWNORMAL);
+    ShellExecuteW(g_hUi, L"open", path.c_str(), NULL, NULL, SW_SHOWNORMAL);
 }
 
 static void ClearQuarantineWithConfirm(HWND h)
@@ -4063,10 +4119,14 @@ static void OnCommand(HWND h, int id, int code)
 
     case IDM_HELP_ABOUT:   ShowAboutDialog(h); break;
 
-    case IDM_TRAY_SHOW:    ShowMainWindow(h); break;
+    case IDM_TRAY_SHOW:    ShowMainWindow(); break;
     case IDM_TRAY_SCAN:    ScanQuick(); break;
     case IDM_TRAY_UPDATE:  UpdateDatabase(); break;
-    case IDM_TRAY_EXIT:    g_exiting = true; DestroyWindow(h); break;
+    case IDM_TRAY_EXIT:
+        ShutdownApp();
+        if (g_hMain) DestroyWindow(g_hMain);
+        else g_exiting = true, PostQuitMessage(0);
+        break;
 
     case IDM_EXIT:
         SendMessageW(h, WM_CLOSE, 0, 0);
@@ -4111,8 +4171,8 @@ static int SampleCpuPercent()
 static DWORD WINAPI MemChkThread(LPVOID)
 {
     int cpu = SampleCpuPercent();
-    if (g_hMain)
-        PostMessageW(g_hMain, WM_APP_MEMCHK, (WPARAM)(cpu < 0 ? 0 : cpu),
+    if (g_hUi)
+        PostMessageW(g_hUi, WM_APP_MEMCHK, (WPARAM)(cpu < 0 ? 0 : cpu),
                      (LPARAM)(cpu < 0 ? -1 : 0));
     InterlockedExchange(&g_memCpuBusy, 0);
     return 0;
@@ -4121,12 +4181,12 @@ static DWORD WINAPI MemChkThread(LPVOID)
 /* 按当前配置重新布置定时器（启动、保存设置后都调一次） */
 void ArmMemSchedTimer()
 {
-    if (!g_hMain) return;
-    KillTimer(g_hMain, 12);
+    if (!g_hHost) return;
+    KillTimer(g_hHost, 12);
     if (g_cfg.memSchedEnabled && !g_exiting)
     {
         UINT ms = (UINT)g_cfg.memSchedMin * 60u * 1000u;
-        SetTimer(g_hMain, 12, ms, NULL);
+        SetTimer(g_hHost, 12, ms, NULL);
     }
 }
 
@@ -4134,7 +4194,7 @@ void ArmMemSchedTimer()
 static void MemSchedTick(HWND h)
 {
     (void)h;
-    if (!g_cfg.memSchedEnabled) { KillTimer(g_hMain, 12); return; }
+    if (!g_cfg.memSchedEnabled) { KillTimer(g_hHost, 12); return; }
     if (!g_cfg.rtEnabled)
     {
         LogLine(LS(L"[内存巡检] 实时防护未开启，本轮跳过", L"[Memory check] real-time protection is off, skipped"));
@@ -4151,6 +4211,29 @@ static void MemSchedTick(HWND h)
     HANDLE th = CreateThread(NULL, 0, MemChkThread, NULL, 0, &tid);
     if (th) CloseHandle(th);
     else InterlockedExchange(&g_memCpuBusy, 0);
+}
+
+/* ==================================================================
+   退出清理：幂等，主界面可能压根没建过，也可能已经销毁
+   ================================================================== */
+static void ShutdownApp()
+{
+    LogLine(LS(L"[调试] 开始退出清理", L"[Debug] shutdown starts"));
+    g_exiting = true;
+    KillTimer(g_hHost, 1);    KillTimer(g_hHost, 11);
+    KillTimer(g_hHost, 12);
+    if (g_hMain)
+    {
+        KillTimer(g_hMain, 1);
+        KillTimer(g_hMain, 2);
+        KillTimer(g_hMain, 13);
+    }
+    StopJob();               /* 结束在跑的 clamscan / freshclam */
+    RtStop();                /* 先收实时防护，别让扫描线程在窗口销毁后还往这里发消息 */
+    KillClamResidue();       /* 兜底：Job 释放到进程退出之间清掉任何残留的 clam* 子进程 */
+    TrayRemove(g_hHost ? g_hHost : g_hMain);
+    if (g_hAccel) { DestroyAcceleratorTable(g_hAccel); g_hAccel = NULL; }
+    LogFileClose();          /* 退出前把日志缓冲落盘并关句柄 */
 }
 
 /* ==================================================================
@@ -4182,20 +4265,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         g_borderPen = CreatePen(PS_SOLID, 1, RGB(216, 220, 226));
 
         /* 托盘图标延后到窗口显示之后再挂：Shell_NotifyIcon 要等 explorer 响应，
-           放在 CreateWindow 里会拖慢第一帧出现的时间 */
-        SetTimer(h, 1, 1000, NULL);
+           放在 CreateWindow 里会拖慢第一帧出现的时间。
+           注意：1（主循环）、11（实时防护延时）、12（内存巡检）挂在宿主窗上，
+           这里只挂纯界面的定时器，避免主界面关掉后这些轮子也停了。 */
         SetTimer(h, 2, 80, NULL);   /* 扫描目标按钮悬停检测 */
         RefreshInfoPanel();
-        LogClear();
-        LogLine(std::wstring(L"##### ") + LS(APP_NAME, APP_TITLE_EN) + L" " + APP_VER + LS(L" 已启动", L" started"));
-        /* 记下"这一份"是谁、什么模式起的：排查"到底哪个实例在主界面上"时全靠这两行 */
-        {
-            wchar_t self[MAX_PATH * 2];
-            self[0] = 0;
-            GetModuleFileNameW(NULL, self, MAX_PATH * 2 - 1);
-            LogLine(std::wstring(L"[启动] 程序=") + self
-                + (CmdLineWantsTray() ? L" ；模式=静默(/tray，不显示主界面）" : L" ；模式=正常（显示主界面）"));
-        }
 
         ACCEL acc[6];
         acc[0].fVirt = FVIRTKEY;              acc[0].key = VK_F5; acc[0].cmd = IDM_SCAN_QUICK;
@@ -4400,74 +4474,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         mm->ptMinTrackSize.x = S(900);
         mm->ptMinTrackSize.y = S(620);
         return 0;
-    }
-
-    case WM_SHOWWINDOW:
-    {
-        /* 隐藏模式下，任何"把它显示出来"的请求都当外部唤醒处理：
-           会话恢复、壳层还原、SC_RESTORE、第三方启动管理工具，甚至我们自己
-           某条漏网的 ShowWindow，全都在这里被排队收回。
-           用 PostMessage 而不是当场 ShowWindow(SW_HIDE)：避免在同一次
-           ShowWindow 里嵌套调用 ShowWindow，也保证系统先把消息链走完。 */
-        if (wp && g_startHidden && !g_userShown)
-        {
-            static int asked = 0;
-            if (asked < 20)
-            {
-                asked++;
-                LogLine(LS(L"[启动] 有来源请求显示主界面，已排队收回", L"[Startup] show request detected, pull-back queued"));
-            }
-            PostMessageW(h, WM_APP_QUIET_HIDE, 0, 0);
-        }
-        break;
-    }
-
-    case WM_APP_QUIET_HIDE:
-        SilentPullBack(h, LS(L"检测到显示请求（WM_SHOWWINDOW）", L"show request (WM_SHOWWINDOW)"));
-        return 0;
-
-    case WM_SYSCOMMAND:
-    {
-        /* 还原/最大化是"把窗口弄到眼前"的另一条路，不走 ShowWindow 的可见性判断；
-           隐藏模式下直接吞掉，改成收回托盘。 */
-        if (g_startHidden && !g_userShown)
-        {
-            UINT sc = (UINT)(wp & 0xFFF0);
-            if (sc == SC_RESTORE || sc == SC_MAXIMIZE || sc == SC_TASKLIST)
-            {
-                SilentPullBack(h, LS(L"系统还原/最大化命令", L"SC_RESTORE/SC_MAXIMIZE"));
-                return 0;
-            }
-        }
-        break;
-    }
-
-    case WM_WINDOWPOSCHANGING:
-    {
-        /* 静默启动（/tray）期间，任何来源想把这扇窗显示出来都拦掉：
-           Windows 的"会话恢复 / 重启后恢复应用"、壳层、启动优化工具，
-           甚至我们自己某条路径漏写的 ShowWindow，都会走 SWP_SHOWWINDOW。
-           这里直接摘掉该标志，主界面就不会被弹出来。
-           用户从托盘唤出时 ShowMainWindow 已先把 g_userShown 置真，不受影响。 */
-        if (g_startHidden && !g_userShown)
-        {
-            WINDOWPOS* wp2 = (WINDOWPOS*)lp;
-            if (wp2 && (wp2->flags & SWP_SHOWWINDOW))
-            {
-                wp2->flags &= ~SWP_SHOWWINDOW;
-                wp2->flags |= SWP_NOACTIVATE;
-                /* 留个痕：谁想把它顶出来、带什么标志，方便以后定位 */
-                static int logged = 0;
-                if (logged < 5)
-                {
-                    logged++;
-                    wchar_t buf[128];
-                    wsprintfW(buf, L"[启动] 拦截外部显示主界面请求 flags=0x%08X", (unsigned)wp2->flags);
-                    LogLine(buf);
-                }
-            }
-        }
-        break;   /* 交给 DefWindowProc 继续处理 */
     }
 
     case WM_ERASEBKGND:
@@ -4782,13 +4788,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             it.name = ev->name;
             it.src = LS(L"实时监控", L"Real-time");
             it.action = L"";
-            it.row = GetThreatRowCount();
+            /* 行号以数据模型为准：无界面期间列表还不存在，GetThreatRowCount() 恒为 0 */
+            it.row = (int)g_threats.size();
             g_threats.push_back(it);
             AddThreatRow(g_threats[g_threats.size() - 1]);
             LogLine(LS(L"[实时][威胁] ", L"[RT][Threat] ") + ev->name + L"  " + ev->file);
             /* 设置里选了"自动隔离/自动删除"才动手；默认"只提示"，等用户自己点 */
             if (g_cfg.rtAction == 1 || g_cfg.rtAction == 2)
-                ApplyOneThreat(h, GetThreatRowCount() - 1, g_cfg.rtAction);
+                ApplyOneThreat(h, (int)g_threats.size() - 1, g_cfg.rtAction);
 
             /* 气泡：5 秒内只弹一次，多条合并成"等 N 项" */
             static DWORD s_lastBalloon = 0;
@@ -4831,7 +4838,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_APP_TRAY:
     {
-        if (lp == WM_LBUTTONDBLCLK) ShowMainWindow(h);
+        if (lp == WM_LBUTTONDBLCLK) ShowMainWindow();
         else if (lp == WM_RBUTTONUP)
         {
             POINT pt;
@@ -4927,19 +4934,6 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             }
             CheckScheduled();
         }
-        if (wp == 9)
-        {
-            /* /tray 启动后的看护：登录早期可能被系统（会话恢复）、壳层或第三方
-               “启动优化”工具把窗口顶出来，这里把它收回去。
-               以前只看护 6 秒 / 180 秒，都只是"窗口期"；现在改成**一直看着**：
-               只要用户还没主动唤出（!g_userShown），窗口一露头就收回。
-               用户点了托盘（ShowMainWindow 会置 g_userShown 并 KillTimer(9)）之后
-               定时器即停，不会跟用户抢窗口。 */
-            if (!g_trayAdded) TrayAdd(h);   /* explorer 晚就绪时补挂托盘图标 */
-            if (g_startHidden && !g_userShown && IsWindowVisible(h))
-                SilentPullBack(h, LS(L"常驻看护定时器兜底", L"resident watchdog"));
-            return 0;
-        }
         if (wp == 13)
         {
             /* 唤出后的一次性自愈：900ms 再整窗校一次，补偿首帧快照可能的缺项 */
@@ -4949,8 +4943,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (wp == 11)
         {
-            /* 启动后的实时防护延时到点（10 秒）：这时界面早已画完，再把 clamd 拉起来 */
-            KillTimer(h, 11);
+            /* 启动后的实时防护延时到点（10 秒）：这时界面早已就绪，再把 clamd 拉起来 */
+            KillTimer(g_hHost, 11);
             if (g_cfg.rtEnabled && !g_exiting && !RtIsActive())
             {
                 LogLine(LS(L"[实时] 启动延时结束，开始拉起实时防护", L"[RT] startup delay elapsed, starting real-time protection"));
@@ -4980,23 +4974,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
             StopJob();
         }
-        g_exiting = true;
         DestroyWindow(h);
         return 0;
 
     case WM_DESTROY:
         LogLine(LS(L"[调试] 主窗口 WM_DESTROY", L"[Debug] main window WM_DESTROY"));
-        g_exiting = true;        /* 关掉延时定时器后，任何在途请求都不再拉起实时防护 */
-        KillTimer(h, 1);
-        KillTimer(h, 9);
-        KillTimer(h, 11);
-        KillTimer(h, 12);
-        StopJob();               /* 结束在跑的 clamscan / freshclam */
-        RtStop();                /* 先收实时防护，别让扫描线程在窗口销毁后还往这里发消息 */
-        KillClamResidue();       /* 兜底：Job 释放到进程退出之间清掉任何残留的 clam* 子进程 */
-        TrayRemove(h);
-        if (g_hAccel) { DestroyAcceleratorTable(g_hAccel); g_hAccel = NULL; }
-        LogFileClose();          /* 退出前把日志缓冲落盘并关句柄 */
+        g_hMain = NULL;
+        g_hUi = g_hHost;         /* 界面没了，后台消息回到宿主窗 */
+        ShutdownApp();
         PostQuitMessage(0);
         return 0;
     }
@@ -5045,25 +5030,6 @@ static std::wstring MainClass()
     return L"ClamAVGuardMain_" + InstanceTag();
 }
 
-/* 找一个同进程 PID 的顶层窗口（用于把已运行的那个叫到前面） */
-struct FindWinCtx { DWORD pid; HWND hwnd; };
-
-static BOOL CALLBACK FindWinProc(HWND h, LPARAM lp)
-{
-    FindWinCtx* c = (FindWinCtx*)lp;
-    DWORD pid = 0;
-    GetWindowThreadProcessId(h, &pid);
-    if (pid != c->pid) return TRUE;
-    wchar_t cls[128];
-    cls[0] = 0;
-    GetClassNameW(h, cls, 128);
-    /* 类名是 "ClamAVGuardMain_" + 实例标识；以前只比 16 个字符且不带下划线，
-       等于要求第 16 个字符是 '\0'，永远比不中，导致"再启动一次就把已有窗口叫出来"失效 */
-    if (wcsncmp(cls, L"ClamAVGuardMain_", 16) != 0) return TRUE;
-    c->hwnd = h;
-    return FALSE;
-}
-
 /* 内存里是否已经有一个同名进程（不含自己）；x86/x64 两份产物算同一个名字 */
 static bool FindSameProcess(DWORD* outPid)
 {
@@ -5101,43 +5067,121 @@ static bool FindSameProcess(DWORD* outPid)
 }
 
 /* ==================================================================
+   按需创建主界面（6.5）
+   ------------------------------------------------------------------
+   只在"用户真的要看"时才建：/main 启动、托盘点开、二次启动叫出、托盘菜单命令。
+   建完立即把静默期攒下的日志与实时命中补进界面，再交给 ShowMainWindow 预热首帧。
+   ================================================================== */
+bool EnsureMainWindow()
+{
+    if (g_hMain && IsWindow(g_hMain)) return true;
+
+    int winW = S(1080);
+    int winH = g_uiBmp ? S(675) : S(720);
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int px = wa.left + ((wa.right - wa.left) - winW) / 2;
+    int py = wa.top + ((wa.bottom - wa.top) - winH) / 2;
+    if (px < wa.left) px = wa.left;
+    if (py < wa.top) py = wa.top;
+
+    HWND h = CreateWindowExW(g_uiBmp ? WS_EX_APPWINDOW : 0,
+        g_clsMain.c_str(), LS(APP_TITLE, APP_TITLE_EN),
+        g_uiBmp ? (WS_POPUP | WS_CLIPCHILDREN) : (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN),
+        px, py, winW, winH, NULL, NULL, g_hInst, NULL);
+    if (!h) return false;
+
+    g_hMain = h;
+    g_hUi = h;                       /* 后台线程的消息从此投给主界面 */
+    if (g_uiBmp) ApplyMainRoundRgn(h);
+
+    /* 静默期攒下的日志与实时命中，一次性补进界面 */
+    FlushLogRing(g_hLog);
+    RebuildThreatList();
+    RefreshInfoPanel();
+    return true;
+}
+
+/* ==================================================================
+   宿主窗过程（静默启动时唯一存在的窗口）
+   ------------------------------------------------------------------
+   它 0 尺寸、在屏幕外、从不 ShowWindow，只做三件事：
+   收后台消息、跑定时器、挂托盘图标。主界面什么时候建由用户决定。
+   ================================================================== */
+static LRESULT CALLBACK HostProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_CREATE) return 0;
+
+    /* 二次启动/托盘广播：把主界面叫出来（静默启动后唯一的人工出口） */
+    if (g_wmShowMain && msg == g_wmShowMain)
+    {
+        LogLine(L"[宿主] 收到广播：请求显示主界面");
+        ShowMainWindow();
+        return 0;
+    }
+
+    switch (msg)
+    {
+    case WM_TIMER:
+    case WM_APP_TRAY:
+    case WM_APP_BATCH:
+    case WM_APP_DONE:
+    case WM_APP_VERINFO:
+    case WM_APP_MEMCHK:
+    case WM_APP_RT:
+    case WM_APP_RT_DONE:
+    case WM_COMMAND:
+        /* 主界面已经在：原样交给主界面的窗口过程，行为与此前完全一致；
+           主界面还没建：就地处理——这些处理函数对"界面不存在"都有守卫 */
+        if (g_hMain) return WndProc(g_hMain, msg, wp, lp);
+        return WndProc(h, msg, wp, lp);
+
+    case WM_CLOSE:
+        LogLine(L"[宿主] 收到 WM_CLOSE，退出");
+        ShutdownApp();
+        PostQuitMessage(0);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+/* ==================================================================
    入口
    ================================================================== */
 int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
 {
     (void)hPrev; (void)cmdLine;
     g_hInst = hInst;
+    /* 注册"请把主界面叫出来"的消息号：必须在单实例判断之前，
+       否则运行中的实例没登记这个消息号，新进程广播过来会对不上 */
+    g_wmShowMain = RegisterWindowMessageW(L"ClamAVGuardShowMain");
 
-    /* 启动前先查内存里有没有自己的进程：有就直接退出。
-       只有"用户手动启动"（不带 /tray）才顺手把已有窗口叫出来；
-       /tray 启动说明是开机自启/系统恢复，安静退出，不能把托盘里的主界面顶出来。 */
+    /* 启动前先查内存里有没有自己的进程：有就交给它，本进程直接退出。
+       顺手广播一句"请把主界面叫出来"——运行中的那个实例会按需建窗。
+       静默启动（无 /main）就不广播，安静退出，绝不替用户把界面顶出来。 */
     {
         DWORD otherPid = 0;
         if (FindSameProcess(&otherPid))
         {
-            bool wantTray = CmdLineWantsTray();
-            if (!wantTray)
+            if (CmdLineWantsMain())
             {
-                FindWinCtx c;
-                c.pid = otherPid;
-                c.hwnd = NULL;
-                EnumWindows(FindWinProc, (LPARAM)&c);
-                if (c.hwnd) PostMessageW(c.hwnd, WM_COMMAND, (WPARAM)IDM_TRAY_SHOW, 0);
+                if (!g_wmShowMain) g_wmShowMain = RegisterWindowMessageW(L"ClamAVGuardShowMain");
+                if (g_wmShowMain) PostMessageW(HWND_BROADCAST, g_wmShowMain, 0, 0);
             }
-            return 0;   /* 已有实例在跑（含 32/64 另一架构），本进程直接退出，不建窗口 */
+            return 0;   /* 已有实例在跑（含 32/64 另一架构），本进程不再建任何窗口 */
         }
     }
 
-    /* 单实例：只把“同一目录下的这个程序”已有窗口叫出来 */
+    /* 单实例：同一个程序只留一份 */
     {
         std::wstring mtx = L"ClamAVGuard_SI_" + InstanceTag();
         HANDLE hMutex = CreateMutexW(NULL, TRUE, mtx.c_str());
         if (hMutex && GetLastError() == ERROR_ALREADY_EXISTS)
         {
-            if (!CmdLineWantsTray())
+            if (CmdLineWantsMain())
             {
-                HWND hOld = FindWindowW(MainClass().c_str(), NULL);
-                if (hOld) PostMessageW(hOld, WM_COMMAND, (WPARAM)IDM_TRAY_SHOW, 0);
+                if (!g_wmShowMain) g_wmShowMain = RegisterWindowMessageW(L"ClamAVGuardShowMain");
+                if (g_wmShowMain) PostMessageW(HWND_BROADCAST, g_wmShowMain, 0, 0);
             }
             CloseHandle(hMutex);
             return 0;
@@ -5162,16 +5206,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     /* 自启动项若指向旧目录（程序被复制/移动过），自动改写为当前路径 */
     if (g_cfg.autoStart) ApplyAutoStart(true);
 
-    /* 告诉 Windows：系统"重启后恢复应用"时也用 /tray 启动。
-       不注册这一项时，登录后系统会以无参数方式把上次的主界面恢复出来，
-       看起来就像"开机自启动弹出了主界面"。 */
+    /* 告诉 Windows：系统"重启后恢复应用"时也用静默方式启动（6.5：无参数即静默） */
     {
         typedef HRESULT (WINAPI *PFN_RegRestart)(PCWSTR, DWORD);
         HMODULE hShell = LoadLibraryW(L"shell32.dll");
         if (hShell)
         {
             PFN_RegRestart pfn = (PFN_RegRestart)GetProcAddress(hShell, "RegisterApplicationRestart");
-            if (pfn) pfn(g_cfg.autoStart ? L"/tray" : L"", 0);
+            if (pfn) pfn(L"", 0);
             FreeLibrary(hShell);
         }
     }
@@ -5192,6 +5234,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     if (!g_hIconBig) g_hIconBig = MakeShieldIcon(32);
     if (!g_hIconSmall) g_hIconSmall = MakeShieldIcon(16);
 
+    /* 类名必须存在一个生命周期覆盖注册与建窗的变量里：
+       直接写 MainClass().c_str() 会让临时 wstring 在语句结束时析构，
+       wc.lpszClassName 变成悬空指针（32 位靠栈未覆盖侥幸可用，64 位必然失败）。
+       6.5 起类名放在文件级 g_clsMain / g_clsHost，因为主界面是后来按需创建的。 */
+    g_clsMain = MainClass();
+    g_clsHost = L"ClamAVGuardHost_" + InstanceTag();
+
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
@@ -5202,14 +5251,26 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     wc.hIconSm = g_hIconSmall ? g_hIconSmall : LoadIconW(NULL, IDI_APPLICATION);
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc.hbrBackground = NULL;
-    /* 类名必须存在一个生命周期覆盖注册与建窗的变量里：
-       直接写 MainClass().c_str() 会让临时 wstring 在语句结束时析构，
-       wc.lpszClassName 变成悬空指针（32 位靠栈未覆盖侥幸可用，64 位必然失败）。 */
-    std::wstring clsName = MainClass();
-    wc.lpszClassName = clsName.c_str();
+    wc.lpszClassName = g_clsMain.c_str();
     if (!RegisterClassExW(&wc))
     {
         MessageBoxW(NULL, LS(L"窗口类注册失败。", L"Failed to register the window class."), APP_NAME, MB_ICONERROR);
+        return 1;
+    }
+    /* 宿主窗类：永不显示，只负责收消息、跑定时器、挂托盘 */
+    WNDCLASSEXW hc;
+    ZeroMemory(&hc, sizeof(hc));
+    hc.cbSize = sizeof(hc);
+    hc.lpfnWndProc = HostProc;
+    hc.hInstance = hInst;
+    hc.hIcon = wc.hIcon;
+    hc.hIconSm = wc.hIconSm;
+    hc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    hc.hbrBackground = NULL;
+    hc.lpszClassName = g_clsHost.c_str();
+    if (!RegisterClassExW(&hc))
+    {
+        MessageBoxW(NULL, LS(L"宿主窗口类注册失败。", L"Failed to register the host window class."), APP_NAME, MB_ICONERROR);
         return 1;
     }
 
@@ -5217,86 +5278,45 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     SkinInit(hInst);
     g_uiBmp = SkinReady() && SkinHas(SKIN_FULL);
 
-    /* 位置在创建时就给准：popup 窗口传 CW_USEDEFAULT 会落在屏幕 (0,0)，
-       窗口会先在左上角闪一下，再被移到中间，看起来就像"先弹了个小窗"。 */
-    int winW = S(1080);
-    int winH = g_uiBmp ? S(675) : S(720);
-    int px = 0, py = 0;
+    /* 6.5：**先只建宿主窗**。主界面要不要建、什么时候建，由启动参数和用户操作决定。 */
+    g_hHost = CreateWindowExW(0, g_clsHost.c_str(), L"", WS_POPUP,
+                              -32000, -32000, 1, 1, NULL, NULL, hInst, NULL);
+    if (!g_hHost) return 1;
+    g_hUi = g_hHost;
+
+    TrayAdd(g_hHost);
+    LogLine(g_trayAdded ? LS(L"[启动] 托盘图标已挂载", L"[Startup] tray icon added")
+                        : LS(L"[启动] 托盘图标挂载失败（可稍后右键任务栏重试）", L"[Startup] failed to add tray icon"));
+    SetTimer(g_hHost, 1, 1000, NULL);          /* 主循环：计时/调度 */
+    if (g_cfg.rtEnabled) SetTimer(g_hHost, 11, 10000, NULL);   /* 实时防护延时 10 秒 */
+    ArmMemSchedTimer();                        /* 定时内存巡检 */
+    if (GetEnvironmentVariableW(L"CLAMV_MEMCHK_NOW", NULL, 0) > 0)
     {
-        RECT wa;
-        SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
-        px = wa.left + ((wa.right - wa.left) - winW) / 2;
-        py = wa.top + ((wa.bottom - wa.top) - winH) / 2;
-        if (px < wa.left) px = wa.left;
-        if (py < wa.top) py = wa.top;
+        KillTimer(g_hHost, 12);
+        SetTimer(g_hHost, 12, 5000, NULL);
     }
 
-    /* 启动模式在建窗口之前就定下来：隐藏模式要作为一个"先于窗口存在"的约束，
-       否则建窗到置标志之间理论上还有一条缝 */
-    bool startHidden = CmdLineWantsTray();
-    g_startHidden = startHidden;
-
-    g_hMain = CreateWindowExW(g_uiBmp ? WS_EX_APPWINDOW : 0,
-        clsName.c_str(), LS(APP_TITLE, APP_TITLE_EN),
-        g_uiBmp ? (WS_POPUP | WS_CLIPCHILDREN) : (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN),
-        px, py, winW, winH,
-        NULL, NULL, hInst, NULL);
-    if (!g_hMain) return 1;
-
-    /* 显示之前先把圆角区域设好：这样第一帧出现就是圆角，不会先闪一下带白角的矩形 */
-    if (g_uiBmp) ApplyMainRoundRgn(g_hMain);
-
-    /* 开机自启（带 /tray）：只在托盘显示，不弹主界面 */
-    if (startHidden)
+    /* 启动日志：记下"哪一份程序、以什么模式起来"，排查时只看这一行 */
     {
-        /* 先离屏把完整首帧画好（此时窗口不可见），这样用户待会儿从托盘唤出，
-           第一眼就是完整画面；也避免"空底图 + 文字后补"的半成品被截到 */
-        PrewarmUI(g_hMain);
-        ShowWindow(g_hMain, SW_HIDE);
-        TrayAdd(g_hMain);
-        /* 托盘图标兜底重试 + **常驻**看护（500ms）：用户主动唤出前，窗口一露头就收回；
-           不走 ShowWindow 的路径由 WM_SHOWWINDOW / WM_SYSCOMMAND 那两道拦 */
-        SetTimer(g_hMain, 9, 500, NULL);
-    }
-    else
-    {
-        /* 显示之前先把完整首帧画好（底图缩放 + 文字排版全在看不见的时候完成） */
-        PrewarmUI(g_hMain);
-
-        ShowWindow(g_hMain, nShow ? nShow : SW_SHOW);
-        UpdateWindow(g_hMain);
-        /* 父窗口首帧贴完，立刻把子控件也一次画齐，别让它们落后一拍 */
-        RepaintAll(g_hMain);
-        /* 与唤出路径同款的"一次性自愈"：900ms 后再校一次，防止首帧缺项 */
-        SetTimer(g_hMain, 13, 900, NULL);
-
-        g_shownTick = GetTickCount();
-        TrayAdd(g_hMain);   /* 界面已经画出来了，再挂托盘 */
-
-        /* 调试开关：CLAMV_OPEN_SETTINGS=1 启动后自动打开设置窗口（离屏核对用） */
-        if (GetEnvironmentVariableW(L"CLAMV_OPEN_SETTINGS", NULL, 0) > 0)
-            SetTimer(g_hMain, 10, 700, NULL);
+        wchar_t self[MAX_PATH * 2];
+        self[0] = 0;
+        GetModuleFileNameW(NULL, self, MAX_PATH * 2 - 1);
+        LogLine(std::wstring(L"##### ") + LS(APP_NAME, APP_TITLE_EN) + L" " + APP_VER + LS(L" 已启动", L" started"));
+        LogLine(std::wstring(L"[启动] 程序=") + self
+            + (CmdLineWantsMain() ? L" ；模式=显示主界面(/main)"
+                                  : L" ；模式=静默（不创建任何窗口，仅托盘驻留）"));
     }
 
     RefreshVersionInfoAsync();
-    /* 实时防护：设置里开着也**延后 10 秒**再拉起来。clamd 载库要十几秒、满一个核、
-       近 1 GB 内存，启动瞬间就和主界面、病毒库探测抢资源；先让界面亮出来，再开防护。
-       这段时间状态栏显示「实时防护启动中」，用户能看出差异。 */
-    if (g_cfg.rtEnabled) SetTimer(g_hMain, 11, 10000, NULL);
-    /* 定时内存巡检：按配置布置定时器（自启动时刻起算） */
-    ArmMemSchedTimer();
-    /* 调试开关：CLAMV_MEMCHK_NOW=1 把巡检提前到 5 秒，用于核对整条链路 */
-    if (GetEnvironmentVariableW(L"CLAMV_MEMCHK_NOW", NULL, 0) > 0)
-    {
-        KillTimer(g_hMain, 12);
-        SetTimer(g_hMain, 12, 5000, NULL);
-    }
     /* 启动时自动升级：静默进行，不弹任何提示窗口 */
     if (g_cfg.updateOnStart && FileExistsW(g_cfg.freshclamPath))
     {
         g_silentJob = true;
         UpdateDatabase();
     }
+
+    /* 只有显式 /main（或 /show）才在启动时把主界面亮出来 */
+    if (CmdLineWantsMain()) ShowMainWindow();
 
     /* 支持命令行直接扫描： ClamAVGuard.exe /scan "D:\某目录"  或  ClamAVGuard.exe "D:\某文件" */
     {
@@ -5338,13 +5358,14 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     MSG msg;
     while (GetMessageW(&msg, NULL, 0, 0) > 0)
     {
+        /* 资源管理器重启后托盘图标会丢，重新挂回宿主窗 */
         if (g_taskbarMsg && msg.message == g_taskbarMsg)
         {
             g_trayAdded = false;
-            if (g_hMain) TrayAdd(g_hMain);
+            TrayAdd(g_hHost ? g_hHost : g_hMain);
             continue;
         }
-        if (g_hAccel && TranslateAcceleratorW(g_hMain, g_hAccel, &msg)) continue;
+        if (g_hAccel && g_hMain && TranslateAcceleratorW(g_hMain, g_hAccel, &msg)) continue;
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }

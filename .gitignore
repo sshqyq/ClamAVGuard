@@ -148,3 +148,6 @@ desktop.ini
 !/tools/rt-stress-test.ps1
 !/tools/grab-settings-tabs.ps1
 !/tools/screen-settings.ps1
+
+# 6.3 封存包（体积大，保留在本地与 Release 资产中）
+archive/

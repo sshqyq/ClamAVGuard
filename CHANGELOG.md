@@ -6,8 +6,10 @@
 ## [6.3.0] - 2026-12-13
 
 ### 修复：/tray 静默启动仍可能被顶出主界面 + 唤出时文字缺失
-- WM_WINDOWPOSCHANGING 拦截：静默启动（g_startHidden）且用户未主动唤出时，任何来源（Windows 会话恢复 / 重启后恢复应用、壳层、启动优化工具、遗漏的 ShowWindow）带 SWP_SHOWWINDOW 的显示请求都会被摘掉标志，主界面不出现；用户点托盘「显示主界面」前会先置 g_userShown，不受影响。
-- 托盘唤出时补首帧：静默启动路径为省时间没做 PrewarmUI，导致唤出后可能先出空底图、文字/表头/状态栏后补（截图曾出现整窗无字）。现在 ShowMainWindow 在 ShowWindow 之前现场预热一张完整快照，并 RedrawWindow(... RDW_UPDATENOW | RDW_ALLCHILDREN) 一次性刷齐。
+- WM_WINDOWPOSCHANGING 拦截：静默启动（`g_startHidden`）且用户未主动唤出时，任何来源（Windows 会话恢复 / 重启后恢复应用、壳层、启动优化工具、遗漏的 `ShowWindow`）带 `SWP_SHOWWINDOW` 的显示请求都会被摘掉标志，主界面不出现；用户点托盘「显示主界面」前会先置 `g_userShown`，不受影响。每次拦截写日志 `[启动] 拦截外部显示主界面请求 flags=0x...`（最多 5 条）。
+- 看护定时器由「180 秒窗口期」改为**常驻**：用户唤出前每 500 ms 检查一次，窗口一露头就 `SW_HIDE`；`ShowMainWindow` 里 `KillTimer(9)` 之后彻底停手，不与用户抢窗口。
+- 首帧不再留白：静默启动分支在窗口不可见时就 `PrewarmUI` 预热完整快照（底图 + 全部子控件），`ShowMainWindow` 再兜一层「没预热就现场补」，并 `RedrawWindow(... RDW_UPDATENOW | RDW_ALLCHILDREN)` 一次刷齐。
+
 ### 新增：定时内存巡检（按需开启，带 CPU 忙闲判断）
 - 新增三个配置：`MemSchedEnabled`（默认 `0`，关）、`MemSchedMin`（默认 `60` 分钟，允许 5~1440）、`MemSchedCpuMax`（默认 `20`%，允许 1~100），入口在「设置 → 自动化」页底部：**定时扫描内存（需先开启实时防护）** + 间隔分钟数 + `CPU ≥ N% 时跳过本次内存扫描`。
 - 定时器从程序启动时刻起算，每 N 分钟触发一次；触发时先过三道闸：**实时防护没开 → 跳过**、**已有扫描任务在跑 → 跳过**、**整机 CPU 利用率超过阈值 → 跳过**。都通过才走「扫描内存」（枚举进程映像 → `clamscan` 扫描），结果照常进「查杀结果」列表。

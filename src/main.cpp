@@ -935,17 +935,28 @@ static void TrayBalloon(const std::wstring& title, const std::wstring& text, DWO
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
+static HDC     g_preDC = NULL;
+static HBITMAP g_preBmp = NULL;
+static int     g_preW = 0, g_preH = 0;
+
+static void PrewarmUI(HWND h);   /* 先声明：静默启动后首次唤出要现场补一张完整首帧 */
+
 static void ShowMainWindow(HWND h)
 {
     g_userShown = true;      /* 用户明确要看了：停止 /tray 的自动回收 */
+    /* /tray 静默启动时（见 WinMain）为了让开机更快，故意没做 PrewarmUI，
+       首帧快照是空的。这里现场补一张：底图 + 全部子控件（文字/表头/状态栏）
+       一次合成，窗口露面第一帧就是完整画面，不会先出空底图、再让文字一个个补齐。 */
+    if (g_uiBmp && !g_preDC) PrewarmUI(h);
     ShowWindow(h, SW_SHOW);
     ShowWindow(h, SW_RESTORE);
     SetForegroundWindow(h);
     g_shownTick = GetTickCount();
     HoverForceRescan();      /* 窗口刚显示：控件矩形重新问一遍 */
+    /* 首帧快照消费掉之后，再把子控件整体刷一遍（页签、表头、状态栏文字） */
+    RedrawWindow(h, NULL, NULL, RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     /* 静默启动后首次露面：若还没有库信息，补探一次并整窗重绘 */
     if (g_scan.engine.empty()) RefreshVersionInfoAsync();
-    InvalidateRect(h, NULL, FALSE);
 }
 
 /* ==================================================================
@@ -3374,9 +3385,6 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
    再复制一份"首帧快照"。这样底图缩放、字体度量、文字排版这些一次性开销都发生在
    用户看不见的时候，窗口第一次出现就是完整画面，不会再出现底图先出、文字表格后补的分段刷新。
    WinMain 在 ShowWindow 之前调用；首帧 WM_PAINT 直接用快照贴图。 */
-static HDC     g_preDC = NULL;
-static HBITMAP g_preBmp = NULL;
-static int     g_preW = 0, g_preH = 0;
 
 static void PrewarmUI(HWND h)
 {
@@ -4324,6 +4332,25 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         mm->ptMinTrackSize.x = S(900);
         mm->ptMinTrackSize.y = S(620);
         return 0;
+    }
+
+    case WM_WINDOWPOSCHANGING:
+    {
+        /* 静默启动（/tray）期间，任何来源想把这扇窗显示出来都拦掉：
+           Windows 的"会话恢复 / 重启后恢复应用"、壳层、启动优化工具，
+           甚至我们自己某条路径漏写的 ShowWindow，都会走 SWP_SHOWWINDOW。
+           这里直接摘掉该标志，主界面就不会被弹出来。
+           用户从托盘唤出时 ShowMainWindow 已先把 g_userShown 置真，不受影响。 */
+        if (g_startHidden && !g_userShown)
+        {
+            WINDOWPOS* wp2 = (WINDOWPOS*)lp;
+            if (wp2 && (wp2->flags & SWP_SHOWWINDOW))
+            {
+                wp2->flags &= ~SWP_SHOWWINDOW;
+                wp2->flags |= SWP_NOACTIVATE;
+            }
+        }
+        break;   /* 交给 DefWindowProc 继续处理 */
     }
 
     case WM_ERASEBKGND:

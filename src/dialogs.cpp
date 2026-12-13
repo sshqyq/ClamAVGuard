@@ -133,7 +133,7 @@ enum {
     IDS_BR_DIR, IDS_BR_CLAMSCAN, IDS_BR_FRESHCLAM, IDS_BR_DB, IDS_BR_CONF, IDS_BR_QUAR, IDS_BR_LOGDIR,
     IDS_CHK_REC, IDS_CHK_HEUR, IDS_CHK_PUA, IDS_MAXSIZE, IDS_EXCL,
     IDS_ACTION, IDS_CHK_UPD, IDS_CHK_TRAY, IDS_CHK_SCHED, IDS_SCHEDTIME, IDS_SCHEDMODE,
-    IDS_LANG,
+    IDS_LANG, IDS_AUTO_START,
     IDS_RT_ENABLE, IDS_RT_DIRS, IDS_RT_ACTION, IDS_RT_DEVICE, IDS_RT_ARCHIVE,
     IDS_MEM_SCHED, IDS_MEM_MIN, IDS_MEM_CPU,
     IDS_TAB,
@@ -143,7 +143,7 @@ enum {
 struct SetUi {
     HWND dir, clamscan, freshclam, db, conf, quar, logdir;
     HWND chkRec, chkHeur, chkPua, maxsize, excl;
-    HWND action, chkUpd, chkTray, chkSched, schedTime, schedMode, lang;
+    HWND action, chkUpd, chkTray, chkSched, schedTime, schedMode, lang, autoStart;
     HWND memSched, memMin, memCpu, memL1, memL2, memL3, memL4;
     HWND rtEnable, rtDirs, rtAction, rtDevice, rtArchive;
     HWND tab;
@@ -303,6 +303,11 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             u->memL3 = PCtl(P, h, L"STATIC", LS(L"CPU ≥", L"CPU ≥"), SS_LEFT, 26, 226, 50, 20, -1, g_fUI);
             u->memCpu = PCtl(P, h, L"EDIT", L"", WS_BORDER | ES_NUMBER | ES_AUTOHSCROLL, 78, 222, 46, 24, IDS_MEM_CPU, g_fUI);
             u->memL4 = PCtl(P, h, L"STATIC", LS(L"% 时跳过本次内存扫描", L"% -> skip this round"), SS_LEFT, 130, 226, 300, 20, -1, g_fUI);
+
+            /* ---- 开机自动启动（与右下角徽章同一个开关） ---- */
+            u->autoStart = PCtl(P, h, L"BUTTON",
+                LS(L"开机时自动启动（静默驻留系统托盘，不弹出主界面）", L"Start with Windows (silently to tray, no main window)"),
+                BS_AUTOCHECKBOX | WS_TABSTOP, 26, 252, W - 52, 22, IDS_AUTO_START, g_fUI);
         }
 
         /* ---------- 页 3：实时防护 ---------- */
@@ -411,6 +416,17 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (g_cfg.schedMode < 0) g_cfg.schedMode = 0;
             g_cfg.lang           = (int)SendMessageW(u->lang, CB_GETCURSEL, 0, 0);
             if (g_cfg.lang != LANG_EN) g_cfg.lang = LANG_ZH;
+
+            {
+                bool asOn = SendMessageW(u->autoStart, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                if (asOn != g_cfg.autoStart)
+                {
+                    g_cfg.autoStart = asOn;
+                    ApplyAutoStart(asOn);
+                    LogLine(asOn ? LS(L"[设置] 已开启开机自动启动", L"[Settings] autostart enabled")
+                                 : LS(L"[设置] 已关闭开机自动启动", L"[Settings] autostart disabled"));
+                }
+            }
 
             g_cfg.rtEnabled = SendMessageW(u->rtEnable, BM_GETCHECK, 0, 0) == BST_CHECKED;
             g_cfg.rtAction  = (int)SendMessageW(u->rtAction, CB_GETCURSEL, 0, 0);
@@ -548,6 +564,7 @@ void ShowSettingsDialog(HWND owner)
     SendMessageW(u.memSched, BM_SETCHECK, g_cfg.memSchedEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
     SetTxt(u.memMin, WInt(g_cfg.memSchedMin));
     SetTxt(u.memCpu, WInt(g_cfg.memSchedCpuMax));
+    SendMessageW(u.autoStart, BM_SETCHECK, g_cfg.autoStart ? BST_CHECKED : BST_UNCHECKED, 0);
     MemSchedEnableSync(g_cfg.rtEnabled);
     {
         std::wstring rd;

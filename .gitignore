@@ -15,13 +15,22 @@
 
 # ---------------------------------------------------------------
 # 运行期数据（绿色版数据目录，绝不入库）
+# 7.0 起多引擎结构：engine\（在用引擎，几百 MB）、engine-packages\（官方包）、
+# engine-backups\（切换备份）、database\（病毒库）、certs\、temp\ 一律不入库
 # ---------------------------------------------------------------
 /config/
 /logs/
 /quarantine/
+/engine/
+/engine-packages/
+/engine-backups/
+/database/
+/certs/
+/temp/
 settings.ini
 freshclam.conf
 *.log
+/*.flag
 
 # ---------------------------------------------------------------
 # 根目录下的开发过程文件：界面截图稿、临时调试脚本
@@ -55,6 +64,7 @@ freshclam.conf
 # skin：只保留编译必需的贴图，其余为改图过程稿
 # ---------------------------------------------------------------
 /skin/*
+!/skin/README.md
 !/skin/full.png
 !/skin/titlebar.png
 !/skin/panel.png

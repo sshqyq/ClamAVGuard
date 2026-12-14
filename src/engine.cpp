@@ -46,6 +46,9 @@ std::wstring CertsDirPath()       { return JoinPath(AppRootDir(), L"certs"); }
 std::wstring EngineStatePath()    { return JoinPath(ConfigDirPath(), L"engine-state.ini"); }
 std::wstring EngineUpdatePath()   { return JoinPath(ConfigDirPath(), L"engine-update.ini"); }
 std::wstring EngineHistoryPath()  { return JoinPath(ConfigDirPath(), L"engine-history.tsv"); }
+/* 7.1：切换进行中的标记文件，正常结束时删除；启动时若仍存在 = 上次被中断 */
+static std::wstring SwitchingFlagPath() { return JoinPath(ConfigDirPath(), L"engine-switching.flag"); }
+static bool g_engInterrupted = false;
 
 /* 幂等建目录：只在缺失时创建，全是 FileExists 级开销，启动可以放心调用 */
 void EnsureEngineDirs()
@@ -222,6 +225,25 @@ void LoadEngineState()
     if (g_eng.dir.empty()) g_eng.dir = EngineDirPath();
     if (g_eng.sigDate.size()) g_eng.sigDate = NormalizeDateW(g_eng.sigDate);
     /* 缓存里的版本只做显示；真正在用哪份引擎由 engine\ 目录决定 */
+
+    /* 7.1：上次切换是否被强行中断（进程被杀 / 断电），engine\ 可能停在半新半旧 */
+    g_engInterrupted = FileExistsW(SwitchingFlagPath());
+}
+
+bool EngineInterrupted() { return g_engInterrupted; }
+
+void EngineSetSwitching(bool on)
+{
+    std::wstring p = SwitchingFlagPath();
+    if (on)
+    {
+        EnsureDirW(ConfigDirPath());
+        WriteTextFileW(p, NowString(L"%Y-%m-%d %H:%M:%S") + L"\r\n");
+    }
+    else
+    {
+        DeleteFileW(p.c_str());
+    }
 }
 
 bool SaveEngineState()
@@ -712,21 +734,32 @@ struct SwitchJob
     HWND notify;
     std::wstring pkgPath;
     std::wstring pkgName;
+    int mode;               /* 0 = 从 zip 包安装，1 = 从 engine-backups 里的目录回退 */
 };
 
 static bool DoSwitch(SwitchJob* job, EngineSwitchResult* r, std::wstring& err)
 {
     std::wstring stage = EngineStagingPath();
 
-    PostProg(job->notify, 4, L"清理暂存目录…");
-    ShDelete(stage);
-    EnsureDirW(stage);
+    if (job->mode == 0)
+    {
+        PostProg(job->notify, 4, L"清理暂存目录…");
+        ShDelete(stage);
+        EnsureDirW(stage);
 
-    PostProg(job->notify, 12, L"解压引擎包…");
-    if (!ExtractZip(job->pkgPath, stage, err)) { err = L"解压失败：" + err; return false; }
+        PostProg(job->notify, 12, L"解压引擎包…");
+        if (!ExtractZip(job->pkgPath, stage, err)) { err = L"解压失败：" + err; return false; }
+    }
+    else
+    {
+        PostProg(job->notify, 10, L"读取引擎备份…");
+        if (!DirExistsW(job->pkgPath)) { err = L"备份目录不存在：" + job->pkgPath; return false; }
+    }
 
-    std::wstring root = FindEngineRoot(stage);
+    std::wstring root = (job->mode == 0) ? FindEngineRoot(stage) : job->pkgPath;
     if (root.empty()) { err = L"包内没有找到 clamscan.exe"; return false; }
+    if (job->mode == 1 && !FileExistsW(JoinPath(root, L"clamscan.exe")))
+    { err = L"备份里没有 clamscan.exe，可能已被手工删除"; return false; }
 
     PostProg(job->notify, 32, L"校验核心文件与架构…");
     std::wstring ver, sigs, sdate;
@@ -797,9 +830,12 @@ static DWORD WINAPI SwitchThread(LPVOID param)
     EngineSwitchResult* r = new EngineSwitchResult;
     r->ok = false;
     r->fromVer = g_eng.ver;
+    r->action = (job->mode == 1) ? L"回退" : L"切换";
     DWORD t0 = GetTickCount();
     std::wstring err;
+    EngineSetSwitching(true);            /* 中途被杀也能在下次启动时被发现 */
     r->ok = DoSwitch(job, r, err);
+    EngineSetSwitching(false);
     if (!r->ok) r->msg = err;
     r->cost = FormatDuration((GetTickCount() - t0) / 1000);
     PostProg(job->notify, 100, r->ok ? L"完成" : L"失败");
@@ -824,6 +860,26 @@ void EngineInstallAsync(HWND notify, const std::wstring& pkgPath, const std::wst
     job->notify = notify;
     job->pkgPath = pkgPath;
     job->pkgName = pkgName;
+    job->mode = 0;
+    DWORD tid = 0;
+    HANDLE th = CreateThread(NULL, 0, SwitchThread, job, 0, &tid);
+    if (!th)
+    {
+        delete job;
+        if (notify) PostMessageW(notify, WM_APP_ENGDONE, 0, 0);
+        return;
+    }
+    CloseHandle(th);
+}
+
+/* 7.1：从 engine-backups\<版本>_<架构>_<时间戳> 直接还原（不经过 zip 解压） */
+void EngineRollbackAsync(HWND notify, const std::wstring& backupDir, const std::wstring& label)
+{
+    SwitchJob* job = new SwitchJob;
+    job->notify = notify;
+    job->pkgPath = backupDir;
+    job->pkgName = label;
+    job->mode = 1;
     DWORD tid = 0;
     HANDLE th = CreateThread(NULL, 0, SwitchThread, job, 0, &tid);
     if (!th)
@@ -908,7 +964,69 @@ void EngineApplySwitchResult(const EngineSwitchResult& r)
     ApplyEnginePaths(g_cfg);
     PatchCertsLine();
 
-    EngineHistoryAppend(L"切换", r.fromVer, r.ver, r.pkg, r.cost, L"成功", L"engine\\ 已替换");
+    EngineHistoryAppend(r.action.empty() ? L"切换" : r.action, r.fromVer, r.ver, r.pkg, r.cost,
+                        L"成功", L"engine\\ 已替换");
+}
+
+/* 7.1：历史表 —— 每行一条记录，列：时间/动作/从版本/到版本/架构/包名/耗时/sigs/结果/说明 */
+std::vector<std::vector<std::wstring> > EngineHistoryRows()
+{
+    std::vector<std::vector<std::wstring> > rows;
+    std::wstring p = EngineHistoryPath();
+    if (!FileExistsW(p)) return rows;
+    std::vector<std::wstring> lines = SplitLines(ReadTextFileW(p));
+    for (size_t i = 0; i < lines.size(); i++)
+    {
+        std::wstring l = lines[i];
+        if (!l.empty() && l[l.size() - 1] == L'\r') l = l.substr(0, l.size() - 1);
+        if (TrimW(l).empty()) continue;
+        if (i == 0 && StartsWithW(TrimW(l), L"时间")) continue;   /* 表头 */
+        rows.push_back(SplitW(l, L'\t'));
+    }
+    return rows;
+}
+
+/* 7.1：engine-backups 下的备份目录（按目录名里的时间戳倒序，最新在前）。
+   命名规则 <版本>_<架构>_<YYYYmmdd-HHMMSS> */
+std::vector<std::wstring> EngineBackupDirs()
+{
+    std::vector<std::wstring> names;
+    std::wstring dir = EngineBackupDirPath();
+    WIN32_FIND_DATAW fd;
+    HANDLE hf = FindFirstFileW(JoinPath(dir, L"*").c_str(), &fd);
+    if (hf == INVALID_HANDLE_VALUE) return names;
+    do
+    {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            std::wstring n = fd.cFileName;
+            if (n == L"." || n == L"..") continue;
+            names.push_back(n);
+        }
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+
+    /* 按名字倒序：名字尾部就是时间戳，字典序即时间序 */
+    for (size_t i = 0; i + 1 < names.size(); i++)
+        for (size_t k = 0; k + 1 < names.size() - i; k++)
+            if (names[k] < names[k + 1]) { std::wstring t = names[k]; names[k] = names[k + 1]; names[k + 1] = t; }
+    return names;
+}
+
+std::wstring EngineBackupForVer(const std::wstring& ver, const std::wstring& arch)
+{
+    if (ver.empty() || ver == L"-") return std::wstring();
+    std::vector<std::wstring> dirs = EngineBackupDirs();
+    std::wstring pre = ver + L"_";
+    std::wstring want = arch.empty() ? LocalArch() : arch;
+    for (size_t i = 0; i < dirs.size(); i++)
+    {
+        /* 倒序，第一个命中的就是同版本同架构的最新备份 */
+        if (!StartsWithW(dirs[i], pre.c_str())) continue;
+        if (!want.empty() && dirs[i].find(L"_" + want + L"_") == std::wstring::npos) continue;
+        return JoinPath(EngineBackupDirPath(), dirs[i]);
+    }
+    return std::wstring();
 }
 
 std::wstring EngineHistoryText(int maxLines)

@@ -310,9 +310,12 @@ static void EngFillState(SetUi* u)
     SetTxt(u->engL3, l3);
 
     std::wstring warn;
+    if (EngineInterrupted())
+        warn += LS(L"！上次切换未完成（进程被中断），engine\\ 可能不完整，请重新安装或回退  ",
+                   L"! previous switch was interrupted, engine\\ may be incomplete — reinstall or roll back  ");
     if (!noCap.empty())
-        warn = LS(L"！引擎 ", L"! engine ") + g_eng.ver + LS(L" 不支持：", L" lacks: ") + noCap +
-               LS(L"（相关开关已置灰）", L" (greyed out)");
+        warn += LS(L"！引擎 ", L"! engine ") + g_eng.ver + LS(L" 不支持：", L" lacks: ") + noCap +
+                 LS(L"（相关开关已置灰）", L" (greyed out)");
     SetTxt(u->engWarn, warn);
 
     std::wstring hint = EngineUpdateCacheRead();
@@ -373,7 +376,8 @@ static LRESULT CALLBACK EngProgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-static void EngDoInstall(HWND h, const EnginePkg& pkg)
+/* mode 0 = 从 engine-packages 的 zip 装；mode 1 = 从 engine-backups 的目录回退 */
+static void EngRunSwitch(HWND h, int mode, const std::wstring& pathOrDir, const std::wstring& label)
 {
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
@@ -389,40 +393,45 @@ static void EngDoInstall(HWND h, const EnginePkg& pkg)
     g_engBar = NULL;
     g_engLbl = NULL;
     HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardEngProg",
-        LS(L"切换引擎", L"Switch engine"),
+        (mode == 1) ? LS(L"回退引擎", L"Roll back engine") : LS(L"切换引擎", L"Switch engine"),
         WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(480), S(140), h, NULL, g_hInst, NULL);
     if (!dlg) return;
     CenterDialogClient(dlg, h, 480, 140);
     ShowWindow(dlg, SW_SHOW);
 
-    EngineInstallAsync(dlg, JoinPath(EnginePkgDirPath(), pkg.file), pkg.file);
+    if (mode == 1) EngineRollbackAsync(dlg, pathOrDir, label);
+    else           EngineInstallAsync(dlg, pathOrDir, label);
     RunModal(dlg, h);
 
     if (g_engRes)
     {
         EngineSwitchResult* r = g_engRes;
         g_engRes = NULL;
+        bool rollback = (r->action == L"回退");
         if (r->ok)
         {
             EngineApplySwitchResult(*r);
             LogLine(LSW(L"[引擎] 已切换到 ", L"[ENGINE] switched to ") + r->ver + L" (" + r->arch +
                     LSW(L")，包 ", L"), package ") + r->pkg + LSW(L"，耗时 ", L", cost ") + r->cost);
-            std::wstring body = LS(L"引擎已切换到 ", L"Engine switched to ") + r->ver +
-                                L" (" + r->arch + L")\r\n" +
+            std::wstring body = (rollback ? LS(L"引擎已回退到 ", L"Engine rolled back to ")
+                                          : LS(L"引擎已切换到 ", L"Engine switched to ")) +
+                                r->ver + L" (" + r->arch + L")\r\n" +
                                 LS(L"病毒库：", L"Database: ") + r->sigs +
                                 (r->sigDate.empty() ? std::wstring() : L" · " + r->sigDate) + L"\r\n" +
                                 LS(L"耗时：", L"Cost: ") + r->cost;
-            ShowNotice(h, LS(L"引擎切换完成", L"Engine switched"), body, false);
+            ShowNotice(h, rollback ? LS(L"引擎回退完成", L"Engine rolled back")
+                                   : LS(L"引擎切换完成", L"Engine switched"), body, false);
             RtRestartAsync();
             RefreshVersionInfoAsync();
         }
         else
         {
-            EngineHistoryAppend(LS(L"切换", L"switch"), r->fromVer,
-                                std::wstring(), pkg.file, r->cost,
+            EngineHistoryAppend(r->action.empty() ? LS(L"切换", L"switch") : r->action, r->fromVer,
+                                std::wstring(), label, r->cost,
                                 LS(L"失败", L"failed"), r->msg);
             LogLine(LSW(L"[引擎] 切换失败：", L"[ENGINE] switch failed: ") + r->msg);
-            MessageBoxW(h, r->msg.c_str(), LS(L"引擎切换失败", L"Engine switch failed"), MB_ICONERROR);
+            MessageBoxW(h, r->msg.c_str(), rollback ? LS(L"引擎回退失败", L"Rollback failed")
+                                                    : LS(L"引擎切换失败", L"Engine switch failed"), MB_ICONERROR);
         }
         delete r;
     }
@@ -434,6 +443,236 @@ static void EngDoInstall(HWND h, const EnginePkg& pkg)
         EngFillState(u);
         EngApplyGate(u);
     }
+}
+
+static void EngDoInstall(HWND h, const EnginePkg& pkg)
+{
+    EngRunSwitch(h, 0, JoinPath(EnginePkgDirPath(), pkg.file), pkg.file);
+}
+
+/* ==================================================================
+   7.1 引擎切换历史：表格 + 回退
+   ================================================================== */
+#define IDH_BASE 4350
+enum { IDH_LIST = IDH_BASE, IDH_ROLLBACK, IDH_OPENBAK, IDH_REFRESH, IDH_CLOSE, IDH_INFO, IDH_HINT };
+
+static HWND g_histList = NULL;
+static HWND g_histInfo = NULL;
+
+/* 历史行取列，越界返回空串 */
+static std::wstring HistCell(const std::vector<std::wstring>& row, int i)
+{
+    return (i >= 0 && i < (int)row.size()) ? row[i] : std::wstring();
+}
+
+static std::vector<std::vector<std::wstring> > g_histRows;
+
+static void HistReload()
+{
+    if (!g_histList) return;
+    SendMessageW(g_histList, LVM_DELETEALLITEMS, 0, 0);
+    g_histRows = EngineHistoryRows();          /* 最新在最后一行 */
+    for (size_t i = 0; i < g_histRows.size(); i++)
+    {
+        const std::vector<std::wstring>& r = g_histRows[i];
+        LVITEMW it;
+        ZeroMemory(&it, sizeof(it));
+        it.mask = LVIF_TEXT;
+        it.iItem = (int)i;
+        it.iSubItem = 0;
+        it.pszText = (LPWSTR)HistCell(r, 0).c_str();
+        int row = (int)SendMessageW(g_histList, LVM_INSERTITEMW, 0, (LPARAM)&it);
+        if (row < 0) continue;
+        LvSetText(g_histList, row, 1, HistCell(r, 1));
+        LvSetText(g_histList, row, 2, HistCell(r, 2));
+        LvSetText(g_histList, row, 3, HistCell(r, 3));
+        LvSetText(g_histList, row, 4, HistCell(r, 4));
+        LvSetText(g_histList, row, 5, HistCell(r, 5));
+        LvSetText(g_histList, row, 6, HistCell(r, 6));
+        LvSetText(g_histList, row, 7, HistCell(r, 8));    /* 结果（跳过 sigs 列） */
+        LvSetText(g_histList, row, 8, HistCell(r, 9));    /* 说明 */
+    }
+    /* 默认选中最后一条（最近一次） */
+    if (!g_histRows.empty()) LvSelectRow(g_histList, (int)g_histRows.size() - 1);
+
+    if (g_histInfo)
+    {
+        std::vector<std::wstring> bd = EngineBackupDirs();
+        unsigned __int64 sz = 0;
+        for (size_t i = 0; i < bd.size(); i++)
+        {
+            std::wstring d = JoinPath(EngineBackupDirPath(), bd[i]);
+            WIN32_FIND_DATAW fd;
+            HANDLE hf = FindFirstFileW(JoinPath(d, L"*").c_str(), &fd);
+            if (hf == INVALID_HANDLE_VALUE) continue;
+            do
+            {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                sz += (unsigned __int64)fd.nFileSizeLow + ((unsigned __int64)fd.nFileSizeHigh << 32);
+            } while (FindNextFileW(hf, &fd));
+            FindClose(hf);
+        }
+        std::wstring s = LS(L"共 ", L"") + WInt((int)g_histRows.size()) + LS(L" 条记录；备份 ", L" records; backups ") +
+                         WInt((int)bd.size()) + LS(L" 份，占用 ", L", ") + HumanSize(sz);
+        SetWindowTextW(g_histInfo, s.c_str());
+    }
+}
+
+static LRESULT CALLBACK HistProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_CREATE:
+    {
+        int W = 940;
+        DlgCtl(h, L"STATIC",
+               LS(L"每次安装 / 回退都会留一行记录。选中一行后点「回退到此版本」，会把该行「从版本」对应的引擎备份还原回来（同样做校验，失败自动回滚）。",
+                  L"Pick a row and press \"Roll back to this version\" to restore the engine backup recorded as its From version."),
+               SS_LEFT, 16, 8, W - 32, 26, IDH_HINT, g_fUI);
+
+        g_histList = DlgCtl(h, L"SysListView32", L"",
+            WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            16, 38, W - 32, 290, IDH_LIST, g_fUI);
+        {
+            struct { const wchar_t* t; int w; } cols[] = {
+                { LS(L"时间", L"Time"),        136 },
+                { LS(L"动作", L"Action"),      50 },
+                { LS(L"从版本", L"From"),      66 },
+                { LS(L"到版本", L"To"),        66 },
+                { LS(L"架构", L"Arch"),        54 },
+                { LS(L"包名", L"Package"),    180 },
+                { LS(L"耗时", L"Cost"),        74 },
+                { LS(L"结果", L"Result"),      50 },
+                { LS(L"说明", L"Note"),       192 }
+            };
+            LVCOLUMNW lc;
+            for (int c = 0; c < 9; c++)
+            {
+                ZeroMemory(&lc, sizeof(lc));
+                lc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+                lc.pszText = (LPWSTR)cols[c].t;
+                lc.cx = S(cols[c].w);
+                lc.iSubItem = c;
+                SendMessageW(g_histList, LVM_INSERTCOLUMNW, (WPARAM)c, (LPARAM)&lc);
+            }
+            SendMessageW(g_histList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+        }
+
+        g_histInfo = DlgCtl(h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 16, 336, 540, 20, IDH_INFO, g_fUI);
+
+        DlgCtl(h, L"BUTTON", LS(L"回退到此版本", L"Roll back to this version"),
+               WS_TABSTOP | BS_DEFPUSHBUTTON, 16, 366, 150, 30, IDH_ROLLBACK, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"打开备份目录", L"Open backup folder"),
+               WS_TABSTOP | BS_PUSHBUTTON, 176, 366, 140, 30, IDH_OPENBAK, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"刷新", L"Refresh"),
+               WS_TABSTOP | BS_PUSHBUTTON, 326, 366, 90, 30, IDH_REFRESH, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"关闭", L"Close"),
+               WS_TABSTOP | BS_PUSHBUTTON, W - 112, 366, 96, 30, IDH_CLOSE, g_fUI);
+        return 0;
+    }
+
+    case WM_COMMAND:
+    {
+        int id = LOWORD(wp);
+        if (id == IDH_CLOSE) { DestroyWindow(h); return 0; }
+        if (id == IDH_REFRESH) { HistReload(); return 0; }
+        if (id == IDH_OPENBAK)
+        {
+            EnsureDirW(EngineBackupDirPath());
+            ShellExecuteW(h, L"open", EngineBackupDirPath().c_str(), NULL, NULL, SW_SHOWNORMAL);
+            return 0;
+        }
+        if (id == IDH_ROLLBACK)
+        {
+            int row = (int)SendMessageW(g_histList, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
+            if (row < 0 || row >= (int)g_histRows.size())
+            {
+                MessageBoxW(h, LS(L"先在表里选中一条记录。", L"Select a row first."), APP_NAME, MB_ICONINFORMATION);
+                return 0;
+            }
+            const std::vector<std::wstring>& r = g_histRows[row];
+            std::wstring fromVer = HistCell(r, 2);
+            std::wstring arch    = HistCell(r, 4);
+            if (fromVer.empty() || fromVer == L"-")
+            {
+                MessageBoxW(h, LS(L"这条是首次安装 / 初始化记录，没有可回退的目标版本。",
+                                  L"This is the first-install record; nothing to roll back to."),
+                            APP_NAME, MB_ICONINFORMATION);
+                return 0;
+            }
+            if (g_eng.ver == fromVer)
+            {
+                MessageBoxW(h, (LS(L"当前引擎已经是 ", L"Current engine is already ") + fromVer + L"。").c_str(),
+                            APP_NAME, MB_ICONINFORMATION);
+                return 0;
+            }
+            std::wstring bak = EngineBackupForVer(fromVer, arch);
+            if (bak.empty())
+            {
+                MessageBoxW(h, (LS(L"找不到 ", L"No backup found for ") + fromVer + L" (" + arch +
+                                LS(L") 的引擎备份，可能已被清理。\r\n可以改用「打开备份目录」手工确认，或从 engine-packages 里的包重新安装。",
+                                   L"). It may have been deleted. Check the backup folder, or reinstall from engine-packages.")).c_str(),
+                            APP_NAME, MB_ICONWARNING);
+                return 0;
+            }
+            std::wstring body = LS(L"将把在用引擎回退到 ", L"Roll the engine back to ") + fromVer + L" (" + arch + L")？\r\n\r\n"
+                + LS(L"· 会先停止正在进行的扫描与实时防护\r\n"
+                   L"· 备份会先做四道校验，不通过自动回滚\r\n"
+                   L"· 病毒库、排除清单、隔离区都不受影响\r\n",
+                   L"· running scan and real-time protection will be stopped\r\n"
+                   L"· the backup gets the same 4 checks, auto rollback on failure\r\n"
+                   L"· database, exclusions and quarantine are untouched\r\n")
+                + LS(L"备份来源：", L"Source: ") + bak;
+            if (!ShowConfirm(h, LS(L"回退引擎", L"Roll back engine"), body,
+                             LS(L"开始回退", L"Roll back"), LS(L"取消", L"Cancel")))
+                return 0;
+
+            if (g_scan.running) StopScan();
+            RtStop();
+            EngRunSwitch(h, 1, bak, fromVer + L" (" + arch + L")");
+            HistReload();        /* 回退完再刷一遍表 */
+            return 0;
+        }
+        return 0;
+    }
+
+    case WM_CLOSE:
+        DestroyWindow(h);
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+void ShowEngineHistoryDialog(HWND owner)
+{
+    if (FindWindowW(L"ClamAVGuardEngHist", NULL))
+    {
+        SetForegroundWindow(FindWindowW(L"ClamAVGuardEngHist", NULL));
+        return;
+    }
+    DlgDpi();
+
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = HistProc;
+    wc.hInstance = g_hInst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = L"ClamAVGuardEngHist";
+    RegisterClassExW(&wc);
+
+    g_histList = NULL;
+    g_histInfo = NULL;
+    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardEngHist",
+        LS(L"引擎切换历史", L"Engine switch history"),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(940), S(440), owner, NULL, g_hInst, NULL);
+    if (!h) return;
+
+    HistReload();
+    CenterDialogClient(h, owner, 940, 440);
+    ShowWindow(h, SW_SHOW);
+    RunModal(h, owner);
 }
 
 static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -726,9 +965,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (id == IDS_ENG_HIST)
         {
-            MessageBoxW(h, EngineHistoryText(12).c_str(),
-                        LS(L"引擎切换历史（最近 12 条）", L"Engine switch history (last 12)"),
-                        MB_ICONINFORMATION);
+            ShowEngineHistoryDialog(h);
             return 0;
         }
         if (id == IDS_ENG_CHECK)

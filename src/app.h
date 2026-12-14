@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 7.0  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 7.0  -  Antivirus Frontend"
-#define APP_VER     L"7.0"
+#define APP_TITLE   L"ClamAV Guard 7.1  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 7.1  -  Antivirus Frontend"
+#define APP_VER     L"7.1"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -333,13 +333,21 @@ struct EngineSwitchResult {
     bool ok;
     std::wstring ver, arch, sigs, sigDate, pkg, msg, cost;
     std::wstring fromVer;
+    std::wstring action;        /* 历史里的动作名：切换 / 回退 */
 };
 
 void EngineInstallAsync(HWND notify, const std::wstring& pkgPath, const std::wstring& pkgName);
+void EngineRollbackAsync(HWND notify, const std::wstring& backupDir, const std::wstring& label);
 void EngineApplySwitchResult(const EngineSwitchResult& r);   /* 只在 UI 线程调用 */
 std::wstring EngineHistoryText(int maxLines);
+/* 7.1：历史表（每行一条记录，列序与 TSV 表头一致）与备份目录枚举 */
+std::vector<std::vector<std::wstring> > EngineHistoryRows();
+std::vector<std::wstring> EngineBackupDirs();                /* 备份目录名，按时间倒序 */
+std::wstring EngineBackupForVer(const std::wstring& ver, const std::wstring& arch);  /* 该版本+架构的最新备份；无则空 */
 void EngineOfficialCheckAsync(HWND notify);
 std::wstring EngineUpdateCacheRead();                        /* 读 config\engine-update.ini 摘要 */
+bool EngineInterrupted();                                    /* 7.1：上次切换被强行中断 */
+void EngineSetSwitching(bool on);                            /* 7.1：切换标记文件 */
 bool EngineCertsFileOk();                                    /* certs\clamav.crt 是否可用 */
 std::wstring EngineCapList(bool onlyUnsupported);            /* 能力表转文字 */
 
@@ -477,6 +485,7 @@ void RtDefaultDirs(std::vector<std::wstring>& v);
 /* ---------------- dialogs.cpp ---------------- */
 void ShowSettingsDialog(HWND owner);
 void ShowFreshclamDialog(HWND owner);
+void ShowEngineHistoryDialog(HWND owner);   /* 7.1：切换历史表格 + 回退 */
 void ShowQuarantineDialog(HWND owner);
 void ShowAboutDialog(HWND owner);
 

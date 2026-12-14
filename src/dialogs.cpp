@@ -158,8 +158,9 @@ struct SetUi {
 };
 static SetUi* g_su = NULL;
 
-/* ---- 选项设置分成 6 个页签：0=程序与目录 1=扫描设置 2=自动化 3=实时防护 4=排除文件 5=引擎 ---- */
-#define SET_PAGES 6
+/* ---- 选项设置只放配置，5 个页签：0=程序与目录 1=扫描设置 2=自动化 3=实时防护 4=排除文件
+       7.2：引擎安装/切换/备份/历史已拆到独立「引擎管理器」窗口 ---- */
+#define SET_PAGES 5
 static std::vector<HWND> g_pgCtl[SET_PAGES];
 static int  g_pgCur = 0;
 
@@ -288,41 +289,8 @@ static void EngReloadList(HWND lv)
 
 static void EngFillState(SetUi* u)
 {
-    if (!u) return;
-    std::wstring v = g_eng.ver.empty() ? LS(L"未知（还没探测到）", L"unknown") : g_eng.ver;
-    std::wstring a = g_eng.arch.empty() ? LocalArch() : g_eng.arch;
-    std::wstring where = EngineInUseDir() ? L"engine\\" : LS(L"外部路径", L"external path");
-    std::wstring l1 = LS(L"当前引擎：", L"Engine: ") + v + L"  ·  " + a + L"  ·  " + where;
-    if (!g_eng.pkg.empty()) l1 += L"  ·  " + g_eng.pkg;
-    SetTxt(u->engL1, l1);
-
-    std::wstring lib = g_eng.sigs.empty() ? LS(L"未探测", L"unknown") : g_eng.sigs;
-    if (!g_eng.sigDate.empty()) lib += L"  ·  " + g_eng.sigDate;
-    if (!g_eng.known.empty())
-        lib += L"  ·  " + std::wstring(LS(L"特征 ", L"sigs ")) + FormatThousands(_wtoi(g_eng.known.c_str()));
-    SetTxt(u->engL2, LS(L"病毒库：", L"Database: ") + lib);
-
-    std::wstring noCap = EngineCapList(true);
-    std::wstring l3 = LS(L"安装时间：", L"Installed: ") +
-                      (g_eng.installedAt.empty() ? std::wstring(L"-") : g_eng.installedAt);
-    l3 += LS(L"      不适用：", L"      unavailable: ");
-    l3 += noCap.empty() ? LS(L"无", L"none") : noCap;
-    SetTxt(u->engL3, l3);
-
-    std::wstring warn;
-    if (EngineInterrupted())
-        warn += LS(L"！上次切换未完成（进程被中断），engine\\ 可能不完整，请重新安装或回退  ",
-                   L"! previous switch was interrupted, engine\\ may be incomplete — reinstall or roll back  ");
-    if (!noCap.empty())
-        warn += LS(L"！引擎 ", L"! engine ") + g_eng.ver + LS(L" 不支持：", L" lacks: ") + noCap +
-                 LS(L"（相关开关已置灰）", L" (greyed out)");
-    SetTxt(u->engWarn, warn);
-
-    std::wstring hint = EngineUpdateCacheRead();
-    if (hint.empty())
-        hint = LS(L"包来源：engine-packages\\ —— 官网下载 clamav-<版本>.win.<架构>.zip 放进去即可",
-                  L"Packages: engine-packages\\ — drop clamav-<ver>.win.<arch>.zip there");
-    SetTxt(u->engHint, hint);
+    /* 7.2：状态卡搬到引擎管理器（EngFillMgr），设置窗里不再有引擎页 */
+    (void)u;
 }
 
 /* 按在用引擎的能力置灰：低版本不支持的功能点直接不给点，
@@ -337,6 +305,149 @@ static void EngApplyGate(SetUi* u)
         if (!ok) SendMessageW(u->rtArchive, BM_SETCHECK, BST_UNCHECKED, 0);
     }
 }
+
+/* ==================================================================
+   7.2 引擎管理器：从「选项设置」里独立出来，三个子页
+        0 = 引擎包   1 = 备份   2 = 历史
+   ================================================================== */
+#define IDG_BASE 4400
+enum {
+    IDG_TAB = IDG_BASE, IDG_L1, IDG_L2, IDG_L3, IDG_CHECK, IDG_WARN, IDG_HINT, IDG_INFO, IDG_CLOSE,
+    IDG_PKG_LIST = IDG_BASE + 20, IDG_PKG_INSTALL, IDG_PKG_OPEN, IDG_PKG_RESCAN, IDG_PKG_NOTE,
+    IDG_BAK_LIST = IDG_BASE + 40, IDG_BAK_ROLLBACK, IDG_BAK_DEL, IDG_BAK_CLEAN,
+    IDG_BAK_OPEN, IDG_BAK_KEEP, IDG_BAK_NOTE,
+    IDG_HIS_LIST = IDG_BASE + 60, IDG_HIS_ROLLBACK, IDG_HIS_REFRESH, IDG_HIS_OPEN,
+    IDG_MINFO = IDG_BASE + 80
+};
+
+#define MGR_PAGES 3
+static HWND g_mgr = NULL;
+static HWND g_mgrTab = NULL;
+static HWND g_mgrL1 = NULL, g_mgrL2 = NULL, g_mgrL3 = NULL, g_mgrWarn = NULL, g_mgrHint = NULL;
+static HWND g_mgrInfo = NULL;
+static HWND g_mgrPkgList = NULL, g_mgrBakList = NULL, g_mgrHistList = NULL;
+static HWND g_mgrKeep = NULL;
+static std::vector<HWND> g_mgrPg[MGR_PAGES];
+static int  g_mgrPgCur = 0;
+static std::vector<EngineBackupInfo> g_bakInfos;
+
+static HWND MgrCtl(int page, HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style,
+                   int x, int y, int w, int h, int id, HFONT font)
+{
+    HWND c = DlgCtl(parent, cls, text, style, x, y, w, h, id, font);
+    if (page >= 0 && page < MGR_PAGES)
+    {
+        g_mgrPg[page].push_back(c);
+        if (page != g_mgrPgCur) ShowWindow(c, SW_HIDE);
+    }
+    return c;
+}
+
+static void MgrShowPage(int page)
+{
+    if (page < 0 || page >= MGR_PAGES) return;
+    g_mgrPgCur = page;
+    for (int p = 0; p < MGR_PAGES; p++)
+    {
+        BOOL show = (p == page) ? TRUE : FALSE;
+        for (size_t i = 0; i < g_mgrPg[p].size(); i++)
+            ShowWindow(g_mgrPg[p][i], show ? SW_SHOW : SW_HIDE);
+    }
+}
+
+/* 顶部状态卡：只读缓存，不启动任何进程，打开窗口是即时的 */
+static std::wstring BakStampText(const std::wstring& s)
+{
+    /* 20261214-115147 -> 2026-12-14 11:51:47 */
+    if (s.size() != 15 || s[8] != L'-') return s;
+    return s.substr(0, 4) + L"-" + s.substr(4, 2) + L"-" + s.substr(6, 2) + L" " +
+           s.substr(9, 2) + L":" + s.substr(11, 2) + L":" + s.substr(13, 2);
+}
+
+static void EngFillMgr()
+{
+    if (!g_mgr) return;
+
+    std::wstring v = g_eng.ver.empty() ? LS(L"未知（还没探测到）", L"unknown") : g_eng.ver;
+    std::wstring a = g_eng.arch.empty() ? LocalArch() : g_eng.arch;
+    std::wstring where = EngineInUseDir() ? L"engine\\" : LS(L"外部路径", L"external path");
+    std::wstring l1 = LS(L"当前引擎：", L"Engine: ") + v + L"  ·  " + a + L"  ·  " + where;
+    if (!g_eng.pkg.empty()) l1 += L"  ·  " + g_eng.pkg;
+    SetTxt(g_mgrL1, l1);
+
+    std::wstring lib = g_eng.sigs.empty() ? LS(L"未探测", L"unknown") : g_eng.sigs;
+    if (!g_eng.sigDate.empty()) lib += L"  ·  " + g_eng.sigDate;
+    if (!g_eng.known.empty())
+        lib += L"  ·  " + std::wstring(LS(L"特征 ", L"sigs ")) + FormatThousands(_wtoi(g_eng.known.c_str()));
+    SetTxt(g_mgrL2, LS(L"病毒库：", L"Database: ") + lib);
+
+    std::vector<EngineBackupInfo> bk = EngineBackupList();
+    unsigned __int64 bsz = 0;
+    for (size_t i = 0; i < bk.size(); i++) bsz += bk[i].size;
+    std::wstring l3 = (bk.empty() ? LS(L"暂无备份", L"no backup yet")
+                                  : (LS(L"备份 ", L"Backups ") + WInt((int)bk.size()) + LS(L" 份 · ", L" · ") + HumanSize(bsz)));
+    l3 += LS(L"      安装时间：", L"      Installed: ") +
+          (g_eng.installedAt.empty() ? std::wstring(L"-") : g_eng.installedAt);
+    SetTxt(g_mgrL3, l3);
+
+    std::wstring warn;
+    if (EngineInterrupted())
+        warn += LS(L"！上次切换未完成（进程被中断），engine\\ 可能不完整，请重新安装或回退  ",
+                   L"! previous switch was interrupted, engine\\ may be incomplete — reinstall or roll back  ");
+    std::wstring noCap = EngineCapList(true);
+    if (!noCap.empty())
+        warn += LS(L"！引擎 ", L"! engine ") + g_eng.ver + LS(L" 不支持：", L" lacks: ") + noCap +
+                 LS(L"（相关开关已置灰）", L" (greyed out)");
+    SetTxt(g_mgrWarn, warn);
+
+    std::wstring hint = EngineUpdateCacheRead();
+    if (hint.empty())
+        hint = LS(L"包来源：engine-packages\\ —— 官网下载 clamav-<版本>.win.<架构>.zip 放进去即可",
+                  L"Packages: engine-packages\\ — drop clamav-<ver>.win.<arch>.zip there");
+    SetTxt(g_mgrHint, hint);
+
+    if (g_mgrInfo)
+    {
+        int n = (int)g_engPkgs.size(), usable = 0;
+        for (size_t i = 0; i < g_engPkgs.size(); i++) if (g_engPkgs[i].usable) usable++;
+        SetTxt(g_mgrInfo, LS(L"引擎目录：", L"Engine folder: ") + EngineDirPath() +
+               L"     " + LS(L"包 ", L"packages ") + WInt(n) + L" / " +
+               LS(L"可用 ", L"usable ") + WInt(usable) + L" (" + LocalArch() + L")");
+    }
+}
+
+static void EngReloadBakList()
+{
+    if (!g_mgrBakList) return;
+    SendMessageW(g_mgrBakList, LVM_DELETEALLITEMS, 0, 0);
+    g_bakInfos = EngineBackupList();
+    for (size_t i = 0; i < g_bakInfos.size(); i++)
+    {
+        const EngineBackupInfo& b = g_bakInfos[i];
+        LVITEMW it;
+        ZeroMemory(&it, sizeof(it));
+        it.mask = LVIF_TEXT;
+        it.iItem = (int)i;
+        it.iSubItem = 0;
+        it.pszText = (LPWSTR)b.name.c_str();
+        int row = (int)SendMessageW(g_mgrBakList, LVM_INSERTITEMW, 0, (LPARAM)&it);
+        if (row < 0) continue;
+        LvSetText(g_mgrBakList, row, 1, b.ver);
+        LvSetText(g_mgrBakList, row, 2, b.arch);
+        LvSetText(g_mgrBakList, row, 3, BakStampText(b.stamp));
+        LvSetText(g_mgrBakList, row, 4, HumanSize(b.size));
+        std::wstring st;
+        if (b.ver == g_eng.ver && b.arch == g_eng.arch) st = LS(L"与当前引擎同版本", L"same version as current");
+        else if (b.arch != LocalArch()) st = LS(L"架构不适用", L"wrong architecture");
+        else st = LS(L"可回退", L"rollback ready");
+        LvSetText(g_mgrBakList, row, 5, st);
+    }
+    if (!g_bakInfos.empty()) LvSelectRow(g_mgrBakList, 0);
+}
+
+static void EngFillMgr();
+static void EngReloadBakList();
+static void HistReload();
 
 static LRESULT CALLBACK EngProgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
@@ -436,12 +547,18 @@ static void EngRunSwitch(HWND h, int mode, const std::wstring& pathOrDir, const 
         delete r;
     }
 
-    if (h && IsWindow(h))
+    /* 切换/回退结束后刷新引擎管理器的三张表 */
+    if (g_mgr && IsWindow(g_mgr))
     {
-        SetUi* u = g_su;
-        EngReloadList(u ? u->engList : NULL);
-        EngFillState(u);
-        EngApplyGate(u);
+        EngReloadList(g_mgrPkgList);
+        EngReloadBakList();
+        HistReload();
+        EngFillMgr();
+    }
+    /* 设置窗若开着，按新引擎能力重新置灰一遍 */
+    {
+        HWND s = FindWindowW(L"ClamAVGuardSettings", NULL);
+        if (s) PostMessageW(s, WM_APP_ENGCHK, 0, 0);
     }
 }
 
@@ -518,73 +635,406 @@ static void HistReload()
     }
 }
 
-static LRESULT CALLBACK HistProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+/* ==================================================================
+   7.2 引擎管理器窗口（替代 7.1 的「引擎」设置页 + 独立历史窗）
+   ================================================================== */
+static void MgrLayout(HWND h)
+{
+    int W = 820;
+
+    /* ---- 顶部：在用引擎状态卡 ---- */
+    MgrCtl(-1, h, L"BUTTON", LS(L" 在用引擎 ", L" Engine in use "), BS_GROUPBOX, 16, 8, W - 32, 84, -1, g_fUI);
+    g_mgrL1 = MgrCtl(-1, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 30, 26, 600, 18, IDG_L1, g_fUI);
+    g_mgrL2 = MgrCtl(-1, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 30, 46, 600, 18, IDG_L2, g_fUI);
+    g_mgrL3 = MgrCtl(-1, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 30, 66, 600, 18, IDG_L3, g_fUI);
+    MgrCtl(-1, h, L"BUTTON", LS(L"检查官方版本", L"Check official version"),
+           WS_TABSTOP | BS_PUSHBUTTON, 642, 34, 150, 28, IDG_CHECK, g_fUI);
+    g_mgrWarn = MgrCtl(-1, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 16, 94, W - 32, 18, IDG_WARN, g_fUI);
+
+    /* ---- 中部：三个子页 ---- */
+    HWND tab = MgrCtl(-1, h, WC_TABCONTROLW, L"", WS_TABSTOP | TCS_FOCUSNEVER, 16, 114, W - 32, 350, IDG_TAB, g_fUI);
+    g_mgrTab = tab;
+    {
+        const wchar_t* names[MGR_PAGES] = {
+            LS(L"引擎包", L"Packages"),
+            LS(L"备份", L"Backups"),
+            LS(L"历史", L"History")
+        };
+        for (int p = 0; p < MGR_PAGES; p++)
+        {
+            TCITEMW it;
+            ZeroMemory(&it, sizeof(it));
+            it.mask = TCIF_TEXT;
+            it.pszText = (LPWSTR)names[p];
+            SendMessageW(tab, TCM_INSERTITEMW, (WPARAM)p, (LPARAM)&it);
+        }
+    }
+    int LW = W - 64;   /* 列表宽 756 */
+
+    /* ---- 子页 0：引擎包 ---- */
+    {
+        int P = 0;
+        g_mgrPkgList = MgrCtl(P, h, L"SysListView32", L"",
+            WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            28, 148, LW, 246, IDG_PKG_LIST, g_fUI);
+        struct { const wchar_t* t; int w; } cols[] = {
+            { LS(L"版本", L"Version"),  100 },
+            { LS(L"架构", L"Arch"),      64 },
+            { LS(L"线路", L"Line"),      72 },
+            { LS(L"大小", L"Size"),      84 },
+            { LS(L"状态", L"Status"),   420 }
+        };
+        LVCOLUMNW lc;
+        for (int c = 0; c < 5; c++)
+        {
+            ZeroMemory(&lc, sizeof(lc));
+            lc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+            lc.pszText = (LPWSTR)cols[c].t;
+            lc.cx = S(cols[c].w);
+            lc.iSubItem = c;
+            SendMessageW(g_mgrPkgList, LVM_INSERTCOLUMNW, (WPARAM)c, (LPARAM)&lc);
+        }
+        SendMessageW(g_mgrPkgList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+
+        MgrCtl(P, h, L"BUTTON", LS(L"安装并切换", L"Install & switch"),
+               WS_TABSTOP | BS_DEFPUSHBUTTON, 28, 398, 150, 30, IDG_PKG_INSTALL, g_fUI);
+        MgrCtl(P, h, L"BUTTON", LS(L"打开包目录", L"Open package folder"),
+               WS_TABSTOP | BS_PUSHBUTTON, 186, 398, 140, 30, IDG_PKG_OPEN, g_fUI);
+        MgrCtl(P, h, L"BUTTON", LS(L"重新扫描包", L"Rescan packages"),
+               WS_TABSTOP | BS_PUSHBUTTON, 334, 398, 120, 30, IDG_PKG_RESCAN, g_fUI);
+        MgrCtl(P, h, L"STATIC", LS(L"包名形如 clamav-1.5.5.win.x64.zip", L"Name pattern: clamav-1.5.5.win.x64.zip"),
+               SS_LEFT | SS_NOPREFIX, 462, 404, 322, 20, IDG_PKG_NOTE, g_fUI);
+    }
+
+    /* ---- 子页 1：备份（可回退、可删、可按策略清理） ---- */
+    {
+        int P = 1;
+        g_mgrBakList = MgrCtl(P, h, L"SysListView32", L"",
+            WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            28, 148, LW, 220, IDG_BAK_LIST, g_fUI);
+        struct { const wchar_t* t; int w; } cols[] = {
+            { LS(L"备份目录", L"Backup folder"), 236 },
+            { LS(L"版本", L"Version"),            76 },
+            { LS(L"架构", L"Arch"),               60 },
+            { LS(L"时间", L"Time"),              132 },
+            { LS(L"大小", L"Size"),               92 },
+            { LS(L"状态", L"Status"),            150 }
+        };
+        LVCOLUMNW lc;
+        for (int c = 0; c < 6; c++)
+        {
+            ZeroMemory(&lc, sizeof(lc));
+            lc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+            lc.pszText = (LPWSTR)cols[c].t;
+            lc.cx = S(cols[c].w);
+            lc.iSubItem = c;
+            SendMessageW(g_mgrBakList, LVM_INSERTCOLUMNW, (WPARAM)c, (LPARAM)&lc);
+        }
+        SendMessageW(g_mgrBakList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+
+        MgrCtl(P, h, L"BUTTON", LS(L"回退到此备份", L"Roll back to this backup"),
+               WS_TABSTOP | BS_DEFPUSHBUTTON, 28, 374, 150, 30, IDG_BAK_ROLLBACK, g_fUI);
+        MgrCtl(P, h, L"BUTTON", LS(L"删除选中", L"Delete selected"),
+               WS_TABSTOP | BS_PUSHBUTTON, 186, 374, 120, 30, IDG_BAK_DEL, g_fUI);
+        MgrCtl(P, h, L"BUTTON", LS(L"打开备份目录", L"Open backup folder"),
+               WS_TABSTOP | BS_PUSHBUTTON, 314, 374, 140, 30, IDG_BAK_OPEN, g_fUI);
+
+        MgrCtl(P, h, L"STATIC", LS(L"保留最近", L"Keep last"), SS_LEFT, 28, 414, 64, 20, -1, g_fUI);
+        g_mgrKeep = MgrCtl(P, h, L"COMBOBOX", L"", WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL,
+                           94, 408, 62, 200, IDG_BAK_KEEP, g_fUI);
+        for (int k = 1; k <= 8; k++)
+            SendMessageW(g_mgrKeep, CB_ADDSTRING, 0, (LPARAM)(WInt(k) + LS(L" 份", L"")).c_str());
+        MgrCtl(P, h, L"BUTTON", LS(L"立即清理", L"Clean up now"),
+               WS_TABSTOP | BS_PUSHBUTTON, 166, 408, 110, 28, IDG_BAK_CLEAN, g_fUI);
+        MgrCtl(P, h, L"STATIC",
+               LS(L"删除进回收站，可恢复；每次切换成功后自动按该数量清理。",
+                  L"Deleted backups go to the Recycle Bin; pruned after every successful switch."),
+               SS_LEFT | SS_NOPREFIX, 286, 414, 498, 20, IDG_BAK_NOTE, g_fUI);
+    }
+
+    /* ---- 子页 2：历史（表格 + 回退） ---- */
+    {
+        int P = 2;
+        g_histList = MgrCtl(P, h, L"SysListView32", L"",
+            WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            28, 148, LW, 210, IDG_HIS_LIST, g_fUI);
+        g_mgrHistList = g_histList;
+        struct { const wchar_t* t; int w; } cols[] = {
+            { LS(L"时间", L"Time"),        132 },
+            { LS(L"动作", L"Action"),       48 },
+            { LS(L"从版本", L"From"),       64 },
+            { LS(L"到版本", L"To"),         64 },
+            { LS(L"架构", L"Arch"),         50 },
+            { LS(L"包名", L"Package"),     150 },
+            { LS(L"耗时", L"Cost"),         64 },
+            { LS(L"结果", L"Result"),       46 },
+            { LS(L"说明", L"Note"),        124 }
+        };
+        LVCOLUMNW lc;
+        for (int c = 0; c < 9; c++)
+        {
+            ZeroMemory(&lc, sizeof(lc));
+            lc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+            lc.pszText = (LPWSTR)cols[c].t;
+            lc.cx = S(cols[c].w);
+            lc.iSubItem = c;
+            SendMessageW(g_histList, LVM_INSERTCOLUMNW, (WPARAM)c, (LPARAM)&lc);
+        }
+        SendMessageW(g_histList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+
+        MgrCtl(P, h, L"BUTTON", LS(L"回退到此版本", L"Roll back to this version"),
+               WS_TABSTOP | BS_DEFPUSHBUTTON, 28, 364, 150, 30, IDG_HIS_ROLLBACK, g_fUI);
+        MgrCtl(P, h, L"BUTTON", LS(L"刷新", L"Refresh"),
+               WS_TABSTOP | BS_PUSHBUTTON, 186, 364, 100, 30, IDG_HIS_REFRESH, g_fUI);
+        MgrCtl(P, h, L"BUTTON", LS(L"打开备份目录", L"Open backup folder"),
+               WS_TABSTOP | BS_PUSHBUTTON, 294, 364, 140, 30, IDG_HIS_OPEN, g_fUI);
+        g_histInfo = MgrCtl(P, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 28, 402, 700, 20, IDG_INFO, g_fUI);
+    }
+
+    /* ---- 底部 ---- */
+    g_mgrInfo = MgrCtl(-1, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 16, 472, 640, 20, IDG_MINFO, g_fUI);
+    MgrCtl(-1, h, L"BUTTON", LS(L"关闭", L"Close"),
+           WS_TABSTOP | BS_PUSHBUTTON, W - 108, 468, 92, 30, IDG_CLOSE, g_fUI);
+}
+
+static int MgrSelRow(HWND lv)
+{
+    return (int)SendMessageW(lv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
+}
+
+static LRESULT CALLBACK MgrProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
     {
     case WM_CREATE:
     {
-        int W = 940;
-        DlgCtl(h, L"STATIC",
-               LS(L"每次安装 / 回退都会留一行记录。选中一行后点「回退到此版本」，会把该行「从版本」对应的引擎备份还原回来（同样做校验，失败自动回滚）。",
-                  L"Pick a row and press \"Roll back to this version\" to restore the engine backup recorded as its From version."),
-               SS_LEFT, 16, 8, W - 32, 26, IDH_HINT, g_fUI);
+        g_mgr = h;
+        for (int p = 0; p < MGR_PAGES; p++) g_mgrPg[p].clear();
+        g_mgrPgCur = 0;
+        g_mgrL1 = g_mgrL2 = g_mgrL3 = g_mgrWarn = g_mgrInfo = NULL;
+        g_mgrPkgList = g_mgrBakList = g_histList = NULL;
+        g_mgrKeep = NULL;
+        g_histInfo = NULL;
 
-        g_histList = DlgCtl(h, L"SysListView32", L"",
-            WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-            16, 38, W - 32, 290, IDH_LIST, g_fUI);
+        MgrLayout(h);
+
+        SendMessageW(g_mgrKeep, CB_SETCURSEL, 2, 0);      /* 默认保留 3 份 */
+        EngReloadList(g_mgrPkgList);
+        EngReloadBakList();
+        HistReload();
+        EngFillMgr();
+        MgrShowPage(0);
+
+        /* 自动化测试用：CLAMV_PKG_SEL=行号，预选一个包（跨进程没法安全发 LVM_SETITEMSTATE） */
         {
-            struct { const wchar_t* t; int w; } cols[] = {
-                { LS(L"时间", L"Time"),        136 },
-                { LS(L"动作", L"Action"),      50 },
-                { LS(L"从版本", L"From"),      66 },
-                { LS(L"到版本", L"To"),        66 },
-                { LS(L"架构", L"Arch"),        54 },
-                { LS(L"包名", L"Package"),    180 },
-                { LS(L"耗时", L"Cost"),        74 },
-                { LS(L"结果", L"Result"),      50 },
-                { LS(L"说明", L"Note"),       192 }
-            };
-            LVCOLUMNW lc;
-            for (int c = 0; c < 9; c++)
+            wchar_t sb[16];
+            DWORD n = GetEnvironmentVariableW(L"CLAMV_PKG_SEL", sb, 16);
+            if (n > 0 && n < 16)
             {
-                ZeroMemory(&lc, sizeof(lc));
-                lc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
-                lc.pszText = (LPWSTR)cols[c].t;
-                lc.cx = S(cols[c].w);
-                lc.iSubItem = c;
-                SendMessageW(g_histList, LVM_INSERTCOLUMNW, (WPARAM)c, (LPARAM)&lc);
+                int r = (int)wcstol(sb, NULL, 10);
+                if (r >= 0 && r < (int)g_engPkgs.size()) LvSelectRow(g_mgrPkgList, r);
             }
-            SendMessageW(g_histList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
         }
 
-        g_histInfo = DlgCtl(h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 16, 336, 540, 20, IDH_INFO, g_fUI);
-
-        DlgCtl(h, L"BUTTON", LS(L"回退到此版本", L"Roll back to this version"),
-               WS_TABSTOP | BS_DEFPUSHBUTTON, 16, 366, 150, 30, IDH_ROLLBACK, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"打开备份目录", L"Open backup folder"),
-               WS_TABSTOP | BS_PUSHBUTTON, 176, 366, 140, 30, IDH_OPENBAK, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"刷新", L"Refresh"),
-               WS_TABSTOP | BS_PUSHBUTTON, 326, 366, 90, 30, IDH_REFRESH, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"关闭", L"Close"),
-               WS_TABSTOP | BS_PUSHBUTTON, W - 112, 366, 96, 30, IDH_CLOSE, g_fUI);
+        /* 截图/调试：CLAMV_MGR_PAGE=0..2 */
+        {
+            wchar_t pgb[16];
+            DWORD n = GetEnvironmentVariableW(L"CLAMV_MGR_PAGE", pgb, 16);
+            if (n > 0 && n < 16)
+            {
+                int pg = (int)wcstol(pgb, NULL, 10);
+                if (pg >= 0 && pg < MGR_PAGES)
+                {
+                    SendMessageW(g_mgrTab, TCM_SETCURSEL, (WPARAM)pg, 0);
+                    MgrShowPage(pg);
+                }
+            }
+        }
         return 0;
+    }
+
+    case WM_NOTIFY:
+    {
+        LPNMHDR nh = (LPNMHDR)lp;
+        if (nh && nh->idFrom == IDG_TAB && nh->code == TCN_SELCHANGE)
+        {
+            int sel = (int)SendMessageW(g_mgrTab, TCM_GETCURSEL, 0, 0);
+            if (sel >= 0) MgrShowPage(sel);
+            return 0;
+        }
+        break;
     }
 
     case WM_COMMAND:
     {
         int id = LOWORD(wp);
-        if (id == IDH_CLOSE) { DestroyWindow(h); return 0; }
-        if (id == IDH_REFRESH) { HistReload(); return 0; }
-        if (id == IDH_OPENBAK)
+
+        if (id == IDG_CLOSE) { DestroyWindow(h); return 0; }
+
+        if (id == IDG_CHECK)
+        {
+            EnableWindow(GetDlgItem(h, IDG_CHECK), FALSE);
+            SetTxt(GetDlgItem(h, IDG_CHECK), LS(L"检查中…", L"Checking..."));
+            EngineOfficialCheckAsync(h);
+            return 0;
+        }
+
+        /* ---------- 引擎包 ---------- */
+        if (id == IDG_PKG_OPEN)
+        {
+            EnsureDirW(EnginePkgDirPath());
+            ShellExecuteW(h, L"open", EnginePkgDirPath().c_str(), NULL, NULL, SW_SHOWNORMAL);
+            return 0;
+        }
+        if (id == IDG_PKG_RESCAN)
+        {
+            EngReloadList(g_mgrPkgList);
+            EngFillMgr();
+            return 0;
+        }
+        if (id == IDG_PKG_INSTALL)
+        {
+            int sel = MgrSelRow(g_mgrPkgList);
+            if (sel < 0 || sel >= (int)g_engPkgs.size())
+            {
+                MessageBoxW(h, LS(L"请先在列表里选中一个引擎包。", L"Select a package first."),
+                            APP_NAME, MB_ICONINFORMATION);
+                return 0;
+            }
+            EnginePkg pkg = g_engPkgs[sel];
+            if (EngIsCurrent(pkg))
+            {
+                MessageBoxW(h, LS(L"这个包就是当前在用的引擎，不需要重复安装。",
+                                  L"This package is already the engine in use."),
+                            APP_NAME, MB_ICONINFORMATION);
+                return 0;
+            }
+            if (!pkg.usable)
+            {
+                MessageBoxW(h, (LS(L"这个包不能装在这台机器上：", L"This package cannot run here: ") + pkg.note).c_str(),
+                            APP_NAME, MB_ICONWARNING);
+                return 0;
+            }
+            std::wstring body = LS(L"将把引擎切换到 ", L"Switch engine to ") + pkg.ver + L" (" + pkg.arch + L")？\r\n\r\n"
+                + LS(L"· 会先停止正在进行的扫描与实时防护\r\n"
+                     L"· 新引擎会做四道校验，不通过自动回滚\r\n"
+                     L"· 只安装运行时文件，不再带 pdb / 头文件等开发文件\r\n"
+                     L"· 病毒库、排除清单、隔离区都不受影响",
+                     L"· running scan and real-time protection are stopped\r\n"
+                     L"· the new engine gets 4 checks and rolls back on failure\r\n"
+                     L"· only runtime files are installed (no pdb / headers)\r\n"
+                     L"· database, exclusions and quarantine are untouched");
+            if (!ShowConfirm(h, LS(L"切换引擎", L"Switch engine"), body,
+                             LS(L"开始切换", L"Switch"), LS(L"取消", L"Cancel")))
+                return 0;
+
+            if (g_scan.running) StopScan();
+            RtStop();
+            EngDoInstall(h, pkg);
+            return 0;
+        }
+
+        /* ---------- 备份 ---------- */
+        if (id == IDG_BAK_OPEN)
         {
             EnsureDirW(EngineBackupDirPath());
             ShellExecuteW(h, L"open", EngineBackupDirPath().c_str(), NULL, NULL, SW_SHOWNORMAL);
             return 0;
         }
-        if (id == IDH_ROLLBACK)
+        if (id == IDG_BAK_ROLLBACK)
         {
-            int row = (int)SendMessageW(g_histList, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
+            int row = MgrSelRow(g_mgrBakList);
+            if (row < 0 || row >= (int)g_bakInfos.size())
+            {
+                MessageBoxW(h, LS(L"先在表里选中一份备份。", L"Select a backup first."),
+                            APP_NAME, MB_ICONINFORMATION);
+                return 0;
+            }
+            const EngineBackupInfo b = g_bakInfos[row];
+            if (b.ver == g_eng.ver && b.arch == g_eng.arch)
+            {
+                MessageBoxW(h, LS(L"这份备份与当前引擎同版本，回退没有意义。",
+                                  L"This backup is the same version as the current engine."),
+                            APP_NAME, MB_ICONINFORMATION);
+                return 0;
+            }
+            if (b.arch != LocalArch())
+            {
+                MessageBoxW(h, (LS(L"这份备份是 ", L"Backup architecture is ") + b.arch +
+                                LS(L" 架构，与本机不一致，不能回退。", L", which does not match this machine.")).c_str(),
+                            APP_NAME, MB_ICONWARNING);
+                return 0;
+            }
+            std::wstring dir = JoinPath(EngineBackupDirPath(), b.name);
+            std::wstring body = LS(L"将把在用引擎回退到 ", L"Roll the engine back to ") + b.ver + L" (" + b.arch + L")？\r\n\r\n"
+                + LS(L"· 会先停止正在进行的扫描与实时防护\r\n"
+                     L"· 回退前仍会做四道校验，不通过自动回滚\r\n"
+                     L"· 病毒库、排除清单、隔离区都不受影响\r\n",
+                     L"· running scan and real-time protection are stopped\r\n"
+                     L"· the backup gets the same 4 checks, auto rollback on failure\r\n"
+                     L"· database, exclusions and quarantine are untouched\r\n")
+                + LS(L"备份来源：", L"Source: ") + dir;
+            if (!ShowConfirm(h, LS(L"回退引擎", L"Roll back engine"), body,
+                             LS(L"开始回退", L"Roll back"), LS(L"取消", L"Cancel")))
+                return 0;
+            if (g_scan.running) StopScan();
+            RtStop();
+            EngRunSwitch(h, 1, dir, b.ver + L" (" + b.arch + L")");
+            return 0;
+        }
+        if (id == IDG_BAK_DEL)
+        {
+            int row = MgrSelRow(g_mgrBakList);
+            if (row < 0 || row >= (int)g_bakInfos.size())
+            {
+                MessageBoxW(h, LS(L"先在表里选中一份备份。", L"Select a backup first."),
+                            APP_NAME, MB_ICONINFORMATION);
+                return 0;
+            }
+            const EngineBackupInfo b = g_bakInfos[row];
+            std::wstring body = LS(L"删除这份引擎备份？\r\n\r\n", L"Delete this engine backup?\r\n\r\n") + b.name +
+                                L"\r\n" + HumanSize(b.size) +
+                                LS(L"\r\n\r\n删除后进回收站，可以从系统回收站恢复；但历史里的「回退到此版本」会失效。",
+                                   L"\r\n\r\nIt goes to the Recycle Bin and can be restored, but \"roll back to this version\" will stop working.");
+            if (!ShowConfirm(h, LS(L"删除备份", L"Delete backup"), body,
+                             LS(L"删除", L"Delete"), LS(L"取消", L"Cancel")))
+                return 0;
+            std::wstring err;
+            if (!EngineDeleteBackup(b.name, err))
+                MessageBoxW(h, err.c_str(), APP_NAME, MB_ICONERROR);
+            EngReloadBakList();
+            EngFillMgr();
+            HistReload();
+            return 0;
+        }
+        if (id == IDG_BAK_CLEAN)
+        {
+            int keep = (int)SendMessageW(g_mgrKeep, CB_GETCURSEL, 0, 0) + 1;
+            if (keep < 1) keep = 3;
+            std::vector<std::wstring> rm;
+            int n = EnginePruneBackups(keep, rm);
+            EngReloadBakList();
+            EngFillMgr();
+            HistReload();
+            std::wstring body = (n == 0)
+                ? LS(L"没有需要清理的备份。", L"Nothing to clean up.")
+                : (LS(L"已清理 ", L"Cleaned up ") + WInt(n) + LS(L" 份旧备份（进回收站，保留最近 ", L", kept last ") +
+                   WInt(keep) + LS(L" 份）。", L"."));
+            ShowNotice(h, LS(L"清理备份", L"Clean up backups"), body, false);
+            return 0;
+        }
+
+        /* ---------- 历史 ---------- */
+        if (id == IDG_HIS_REFRESH) { HistReload(); EngFillMgr(); return 0; }
+        if (id == IDG_HIS_OPEN)
+        {
+            EnsureDirW(EngineBackupDirPath());
+            ShellExecuteW(h, L"open", EngineBackupDirPath().c_str(), NULL, NULL, SW_SHOWNORMAL);
+            return 0;
+        }
+        if (id == IDG_HIS_ROLLBACK)
+        {
+            int row = MgrSelRow(g_histList);
             if (row < 0 || row >= (int)g_histRows.size())
             {
                 MessageBoxW(h, LS(L"先在表里选中一条记录。", L"Select a row first."), APP_NAME, MB_ICONINFORMATION);
@@ -630,8 +1080,22 @@ static LRESULT CALLBACK HistProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (g_scan.running) StopScan();
             RtStop();
             EngRunSwitch(h, 1, bak, fromVer + L" (" + arch + L")");
-            HistReload();        /* 回退完再刷一遍表 */
+            HistReload();
             return 0;
+        }
+        return 0;
+    }
+
+    case WM_APP_ENGCHK:
+    {
+        std::wstring* s = (std::wstring*)lp;
+        EnableWindow(GetDlgItem(h, IDG_CHECK), TRUE);
+        SetTxt(GetDlgItem(h, IDG_CHECK), LS(L"检查官方版本", L"Check official version"));
+        EngFillMgr();
+        if (s)
+        {
+            MessageBoxW(h, s->c_str(), LS(L"官方引擎版本", L"Official engine version"), MB_ICONINFORMATION);
+            delete s;
         }
         return 0;
     }
@@ -639,15 +1103,25 @@ static LRESULT CALLBACK HistProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CLOSE:
         DestroyWindow(h);
         return 0;
+
+    case WM_DESTROY:
+        g_mgr = NULL;
+        g_histList = NULL;
+        g_histInfo = NULL;
+        g_mgrPkgList = g_mgrBakList = NULL;
+        g_mgrL1 = g_mgrL2 = g_mgrL3 = g_mgrWarn = g_mgrInfo = NULL;
+        g_mgrKeep = NULL;
+        g_mgrTab = NULL;
+        return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
 }
 
-void ShowEngineHistoryDialog(HWND owner)
+static void ShowEngineManagerPage(HWND owner, int page)
 {
-    if (FindWindowW(L"ClamAVGuardEngHist", NULL))
+    if (FindWindowW(L"ClamAVGuardEngMgr", NULL))
     {
-        SetForegroundWindow(FindWindowW(L"ClamAVGuardEngHist", NULL));
+        SetForegroundWindow(FindWindowW(L"ClamAVGuardEngMgr", NULL));
         return;
     }
     DlgDpi();
@@ -655,24 +1129,37 @@ void ShowEngineHistoryDialog(HWND owner)
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = HistProc;
+    wc.lpfnWndProc = MgrProc;
     wc.hInstance = g_hInst;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-    wc.lpszClassName = L"ClamAVGuardEngHist";
+    wc.lpszClassName = L"ClamAVGuardEngMgr";
     RegisterClassExW(&wc);
 
-    g_histList = NULL;
-    g_histInfo = NULL;
-    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardEngHist",
-        LS(L"引擎切换历史", L"Engine switch history"),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(940), S(440), owner, NULL, g_hInst, NULL);
+    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardEngMgr",
+        LS(L"引擎管理器", L"Engine manager"),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(820), S(536), owner, NULL, g_hInst, NULL);
     if (!h) return;
 
-    HistReload();
-    CenterDialogClient(h, owner, 940, 440);
+    if (page > 0 && g_mgrTab)
+    {
+        SendMessageW(g_mgrTab, TCM_SETCURSEL, (WPARAM)page, 0);
+        MgrShowPage(page);
+    }
+    CenterDialogClient(h, owner, 820, 536);
     ShowWindow(h, SW_SHOW);
     RunModal(h, owner);
+}
+
+void ShowEngineManagerDialog(HWND owner)
+{
+    ShowEngineManagerPage(owner, 0);
+}
+
+void ShowEngineHistoryDialog(HWND owner)
+{
+    /* 7.2：历史并进引擎管理器的第三个子页 */
+    ShowEngineManagerPage(owner, 2);
 }
 
 static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
@@ -694,8 +1181,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 LS(L"扫描设置", L"Scan settings"),
                 LS(L"自动化", L"Automation"),
                 LS(L"实时防护", L"Real-time protection"),
-                LS(L"排除文件", L"Exclusions"),
-                LS(L"引擎", L"Engine")
+                LS(L"排除文件", L"Exclusions")
             };
             for (int p = 0; p < SET_PAGES; p++)
             {
@@ -837,64 +1323,10 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 ExListAdd(u->exList, g_cfg.excludeFiles[i]);
         }
 
-        /* ---------- 页 5：引擎（多引擎切换 + 官方版本检查） ---------- */
-        {
-            int P = 5;
-            PCtl(P, h, L"BUTTON", LS(L" 在用引擎 ", L" Engine in use "), BS_GROUPBOX,
-                 10, 42, W - 20, 74, -1, g_fUI);
-            u->engL1 = PCtl(P, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 24, 58, W - 48, 18, IDS_ENG_L1, g_fUI);
-            u->engL2 = PCtl(P, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 24, 78, W - 48, 18, IDS_ENG_L2, g_fUI);
-            u->engL3 = PCtl(P, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 24, 96, W - 48, 18, IDS_ENG_L3, g_fUI);
-
-            PCtl(P, h, L"BUTTON", LS(L" 可选引擎包（engine-packages） ", L" Available packages "),
-                 BS_GROUPBOX, 10, 118, W - 20, 112, -1, g_fUI);
-            u->engList = PCtl(P, h, L"SysListView32", L"",
-                WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-                22, 136, 468, 82, IDS_ENG_LIST, g_fUI);
-            {
-                struct { const wchar_t* t; int w; } cols[] = {
-                    { LS(L"版本", L"Version"), 92 },
-                    { LS(L"架构", L"Arch"),    58 },
-                    { LS(L"线路", L"Line"),    66 },
-                    { LS(L"大小", L"Size"),    72 },
-                    { LS(L"状态", L"Status"), 160 }
-                };
-                LVCOLUMNW lc;
-                for (int c = 0; c < 5; c++)
-                {
-                    ZeroMemory(&lc, sizeof(lc));
-                    lc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
-                    lc.pszText = (LPWSTR)cols[c].t;
-                    lc.cx = S(cols[c].w);
-                    lc.iSubItem = c;
-                    SendMessageW(u->engList, LVM_INSERTCOLUMNW, (WPARAM)c, (LPARAM)&lc);
-                }
-                SendMessageW(u->engList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
-                             LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
-            }
-            u->engInstall = PCtl(P, h, L"BUTTON", LS(L"安装并切换", L"Install && switch"),
-                WS_TABSTOP | BS_PUSHBUTTON, 500, 136, 148, 28, IDS_ENG_INSTALL, g_fUI);
-            u->engOpenPkg = PCtl(P, h, L"BUTTON", LS(L"打开包目录", L"Open package folder"),
-                WS_TABSTOP | BS_PUSHBUTTON, 500, 170, 148, 26, IDS_ENG_OPENPKG, g_fUI);
-            u->engRefresh = PCtl(P, h, L"BUTTON", LS(L"重新扫描包", L"Rescan packages"),
-                WS_TABSTOP | BS_PUSHBUTTON, 500, 200, 148, 26, IDS_ENG_REFRESH, g_fUI);
-
-            u->engCheck = PCtl(P, h, L"BUTTON", LS(L"检查官方版本", L"Check official version"),
-                WS_TABSTOP | BS_PUSHBUTTON, 26, 238, 128, 28, IDS_ENG_CHECK, g_fUI);
-            u->engHist = PCtl(P, h, L"BUTTON", LS(L"切换历史", L"Switch history"),
-                WS_TABSTOP | BS_PUSHBUTTON, 162, 238, 104, 28, IDS_ENG_HIST, g_fUI);
-            u->engWarn = PCtl(P, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX,
-                              274, 243, W - 288, 20, IDS_ENG_WARN, g_fUI);
-            u->engHint = PCtl(P, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX,
-                              26, 270, W - 52, 20, IDS_ENG_HINT, g_fUI);
-        }
-
         DlgCtl(h, L"BUTTON", LS(L"保存", L"Save"), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 226, 310, 96, 30, IDS_OK, g_fUI);
         DlgCtl(h, L"BUTTON", LS(L"取消", L"Cancel"), WS_TABSTOP | BS_PUSHBUTTON, W - 120, 310, 96, 30, IDS_CANCEL, g_fUI);
 
-        /* 引擎页初始内容：只读目录 + 读状态缓存，不启动任何进程 */
-        EngReloadList(u->engList);
-        EngFillState(u);
+        /* 7.2：引擎页已拆到引擎管理器；这里只按在用引擎的能力给「扫压缩包」置灰 */
         EngApplyGate(u);
         SettingsShowPage(0);
         /* 调试/截图辅助：环境变量 CLAMV_SETTINGS_PAGE=0..3 可直接打开指定页签 */
@@ -949,71 +1381,6 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
         if (id == IDS_CANCEL) { DestroyWindow(h); return 0; }
 
-        /* ---------- 引擎页：打开包目录 / 重扫 / 历史 / 检查官方 / 安装切换 ---------- */
-        if (id == IDS_ENG_OPENPKG)
-        {
-            EnsureDirW(EnginePkgDirPath());
-            ShellExecuteW(h, L"open", EnginePkgDirPath().c_str(), NULL, NULL, SW_SHOWNORMAL);
-            return 0;
-        }
-        if (id == IDS_ENG_REFRESH)
-        {
-            EngReloadList(u->engList);
-            EngFillState(u);
-            EngApplyGate(u);
-            return 0;
-        }
-        if (id == IDS_ENG_HIST)
-        {
-            ShowEngineHistoryDialog(h);
-            return 0;
-        }
-        if (id == IDS_ENG_CHECK)
-        {
-            EnableWindow(u->engCheck, FALSE);
-            SetTxt(u->engCheck, LS(L"检查中…", L"Checking..."));
-            EngineOfficialCheckAsync(h);
-            return 0;
-        }
-        if (id == IDS_ENG_INSTALL)
-        {
-            int sel = (int)SendMessageW(u->engList, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
-            if (sel < 0 || sel >= (int)g_engPkgs.size())
-            {
-                MessageBoxW(h, LS(L"请先在列表里选中一个引擎包。", L"Select a package first."),
-                            APP_NAME, MB_ICONINFORMATION);
-                return 0;
-            }
-            EnginePkg pkg = g_engPkgs[sel];
-            if (EngIsCurrent(pkg))
-            {
-                MessageBoxW(h, LS(L"这个包就是当前在用的引擎，不需要重复安装。",
-                                  L"This package is already the engine in use."),
-                            APP_NAME, MB_ICONINFORMATION);
-                return 0;
-            }
-            if (!pkg.usable)
-            {
-                MessageBoxW(h, (LS(L"这个包不能装在这台机器上：", L"This package cannot run here: ") + pkg.note).c_str(),
-                            APP_NAME, MB_ICONWARNING);
-                return 0;
-            }
-            std::wstring body = LS(L"将把引擎切换到 ", L"Switch engine to ") + pkg.ver + L" (" + pkg.arch + L")？\r\n\r\n"
-                + LS(L"· 会先停止正在进行的扫描与实时防护\r\n"
-                     L"· 新引擎会做四道校验，不通过自动回滚\r\n"
-                     L"· 病毒库、排除清单、隔离区都不受影响",
-                     L"· running scan and real-time protection will be stopped\r\n"
-                     L"· the new engine gets 4 checks and rolls back on failure\r\n"
-                     L"· database, exclusions and quarantine are untouched");
-            if (!ShowConfirm(h, LS(L"切换引擎", L"Switch engine"), body,
-                             LS(L"开始切换", L"Switch"), LS(L"取消", L"Cancel")))
-                return 0;
-
-            if (g_scan.running) StopScan();
-            RtStop();          /* clamd 握着 libclamav.dll，不先停掉换不动文件 */
-            EngDoInstall(h, pkg);
-            return 0;
-        }
 
         /* ---- 排除文件列表：添加 / 删除选中 / 清空 ---- */
         if (id == IDS_EXADD)
@@ -1184,15 +1551,11 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_APP_ENGCHK:
     {
+        /* 7.2：引擎管理器换了引擎 → 设置窗重新按能力置灰；lp 为空表示只是通知刷新 */
+        if (g_su) EngApplyGate(g_su);
         std::wstring* s = (std::wstring*)lp;
         if (s)
         {
-            if (g_su)
-            {
-                EnableWindow(g_su->engCheck, TRUE);
-                SetTxt(g_su->engCheck, LS(L"检查官方版本", L"Check official version"));
-                EngFillState(g_su);
-            }
             MessageBoxW(h, s->c_str(), LS(L"官方引擎版本", L"Official engine version"), MB_ICONINFORMATION);
             delete s;
         }

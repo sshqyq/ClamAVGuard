@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 7.1  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 7.1  -  Antivirus Frontend"
-#define APP_VER     L"7.1"
+#define APP_TITLE   L"ClamAV Guard 7.2  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 7.2  -  Antivirus Frontend"
+#define APP_VER     L"7.2"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -178,6 +178,9 @@ enum {
     IDM_TRAY_EXIT,
 
     IDM_SCAN_MEM = 2200,
+
+    /* 7.2：引擎管理器（独立窗口，不进「选项设置」） */
+    IDM_ENGINE_MGR = 2300,
 
     /* 设置 / freshclam / 隔离区 对话框内部 ID */
     IDC_SET_BASE = 3000
@@ -336,6 +339,16 @@ struct EngineSwitchResult {
     std::wstring action;        /* 历史里的动作名：切换 / 回退 */
 };
 
+/* 7.2：引擎备份清单（供「备份」子页展示与清理） */
+struct EngineBackupInfo {
+    std::wstring name;      /* 目录名 <版本>_<架构>_<YYYYmmdd-HHMMSS> */
+    std::wstring ver, arch, stamp;
+    unsigned __int64 size;
+};
+std::vector<EngineBackupInfo> EngineBackupList();          /* 按时间倒序 */
+bool EngineDeleteBackup(const std::wstring& name, std::wstring& err);   /* 删到回收站 */
+int  EnginePruneBackups(int keep, std::vector<std::wstring>& removed); /* 保留最近 keep 份 */
+
 void EngineInstallAsync(HWND notify, const std::wstring& pkgPath, const std::wstring& pkgName);
 void EngineRollbackAsync(HWND notify, const std::wstring& backupDir, const std::wstring& label);
 void EngineApplySwitchResult(const EngineSwitchResult& r);   /* 只在 UI 线程调用 */
@@ -485,7 +498,8 @@ void RtDefaultDirs(std::vector<std::wstring>& v);
 /* ---------------- dialogs.cpp ---------------- */
 void ShowSettingsDialog(HWND owner);
 void ShowFreshclamDialog(HWND owner);
-void ShowEngineHistoryDialog(HWND owner);   /* 7.1：切换历史表格 + 回退 */
+void ShowEngineHistoryDialog(HWND owner);   /* 7.1：切换历史表格 + 回退（7.2 起跳到管理器第 3 页） */
+void ShowEngineManagerDialog(HWND owner);    /* 7.2：引擎管理器（引擎包 / 备份 / 历史） */
 void ShowQuarantineDialog(HWND owner);
 void ShowAboutDialog(HWND owner);
 

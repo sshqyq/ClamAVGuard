@@ -961,6 +961,8 @@ static void BuildMenu(HWND h)
     AppendMenuW(mb, MF_POPUP | MF_STRING, (UINT_PTR)mQ, LS(L"隔离区(&Q)", L"&Quarantine"));
 
     HMENU mTool = CreatePopupMenu();
+    AppendMenuW(mTool, MF_STRING, IDM_ENGINE_MGR, LS(L"引擎管理器(&E)…", L"&Engine manager..."));
+    AppendMenuW(mTool, MF_SEPARATOR, 0, NULL);
     AppendMenuW(mTool, MF_STRING, IDM_TOOL_SETTINGS, LS(L"选项设置(&O)…", L"&Options..."));
     AppendMenuW(mTool, MF_STRING, IDM_TOOL_OPENLOG, LS(L"打开日志目录", L"Open log folder"));
     AppendMenuW(mTool, MF_STRING, IDM_TOOL_CLEARLOG, LS(L"清空日志窗口", L"Clear log window"));
@@ -4029,7 +4031,7 @@ static void OnCommand(HWND h, int id, int code)
        双击快捷方式启动时，第二下鼠标往往正好落在新窗口上（点穿） */
     if (g_shownTick && GetTickCount() - g_shownTick < 600 &&
         (id == IDC_TAB_DB || id == IDC_TAB_QUAR ||
-         id == IDM_TOOL_SETTINGS || id == IDM_UPD_CONF || id == IDM_QUAR_OPEN))
+         id == IDM_TOOL_SETTINGS || id == IDM_UPD_CONF || id == IDM_QUAR_OPEN || id == IDM_ENGINE_MGR))
         return;
 
     /* 面板内子页签：查杀结果 / 运行日志 */
@@ -4151,6 +4153,7 @@ static void OnCommand(HWND h, int id, int code)
     case IDM_QUAR_OPEN:    ShowQuarantineDialog(h); break;
     case IDM_QUAR_CLEAR:   ClearQuarantineWithConfirm(h); break;
 
+    case IDM_ENGINE_MGR:    ShowEngineManagerDialog(h); break;
     case IDM_TOOL_SETTINGS: ShowSettingsDialog(h); break;
     case IDM_TOOL_OPENLOG:  OpenInExplorer(g_cfg.logDir); break;
     case IDM_TOOL_CLEARLOG: LogClear(); break;

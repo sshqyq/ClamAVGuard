@@ -511,6 +511,79 @@ static bool ShDelete(const std::wstring& what)
     return SHFileOperationW(&op) == 0;
 }
 
+/* ------------------------------------------------------------------
+   7.2：运行时白名单。官方 zip 里有 .pdb/.lib/include/UserManual，
+   加起来约 1.6 GB，程序一个都用不到；装包/回退只拷下面这些。
+   ------------------------------------------------------------------ */
+static bool IsRuntimeFile(const std::wstring& n)
+{
+    const wchar_t* skip[] = { L".pdb", L".lib", L".a", L".h", L".hpp", L".def",
+                              L".exp", L".obj", L".o", L".cpp", L".c" };
+    const wchar_t* keep[] = { L".exe", L".dll", L".conf", L".crt", L".md", L".txt" };
+    std::wstring ext;
+    size_t dot = n.rfind(L'.');
+    if (dot != std::wstring::npos) ext = n.substr(dot);
+    for (int i = 0; i < 10; i++)
+        if (_wcsicmp(ext.c_str(), skip[i]) == 0) return false;
+    if (_wcsicmp(n.c_str(), L"COPYING") == 0 || _wcsicmp(n.c_str(), L"COPYING.txt") == 0) return true;
+    for (int i = 0; i < 6; i++)
+        if (_wcsicmp(ext.c_str(), keep[i]) == 0) return true;
+    return false;
+}
+
+static bool CopyRuntimeFiles(const std::wstring& src, const std::wstring& dst, std::wstring& err)
+{
+    EnsureDirW(dst);
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW((src + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) { err = L"读不到目录 " + src; return false; }
+    bool ok = true;
+    do
+    {
+        std::wstring n = fd.cFileName;
+        if (n == L"." || n == L"..") continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            /* 只递归 certs\（1.4.x 只认引擎目录下的证书），其余子目录全是开发文件 */
+            if (_wcsicmp(n.c_str(), L"certs") == 0 && CopyRuntimeFiles(JoinPath(src, n), JoinPath(dst, n), err) == false)
+                ok = false;
+            continue;
+        }
+        if (!IsRuntimeFile(n)) continue;
+        if (!CopyFileW(JoinPath(src, n).c_str(), JoinPath(dst, n).c_str(), FALSE))
+        {
+            err = L"复制 " + n + L" 失败";
+            ok = false;
+        }
+    }
+    while (ok && FindNextFileW(h, &fd));
+    FindClose(h);
+    return ok;
+}
+
+/* 目录总大小（只往下两层足够覆盖 certs\） */
+static unsigned __int64 DirSizeOf(const std::wstring& d, int depth)
+{
+    unsigned __int64 sz = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(JoinPath(d, L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do
+    {
+        if (fd.cFileName[0] == L'.' &&
+            (fd.cFileName[1] == 0 || (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0))) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+        {
+            if (depth > 0) sz += DirSizeOf(JoinPath(d, fd.cFileName), depth - 1);
+            continue;
+        }
+        sz += (unsigned __int64)fd.nFileSizeLow + ((unsigned __int64)fd.nFileSizeHigh << 32);
+    }
+    while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return sz;
+}
+
 /* 清空 engine\ 下的实际引擎文件，但保留 .staging（暂存区就在里面） */
 static bool ClearEngineDir(std::wstring& err)
 {
@@ -569,6 +642,69 @@ static bool BackupEngineTo(const std::wstring& dst, std::wstring& err)
     while (ok && FindNextFileW(h, &fd));
     FindClose(h);
     return ok;
+}
+
+/* ------------------------------------------------------------------
+   7.2 备份管理：列表 / 删除（到回收站）/ 按策略清理
+   ------------------------------------------------------------------ */
+std::vector<EngineBackupInfo> EngineBackupList()
+{
+    std::vector<EngineBackupInfo> v;
+    std::vector<std::wstring> dirs = EngineBackupDirs();      /* 名字倒序 = 时间倒序 */
+    std::wstring base = EngineBackupDirPath();
+    for (size_t i = 0; i < dirs.size(); i++)
+    {
+        EngineBackupInfo bi;
+        bi.name = dirs[i];
+        size_t p2 = dirs[i].rfind(L'_');
+        if (p2 != std::wstring::npos)
+        {
+            bi.stamp = dirs[i].substr(p2 + 1);
+            std::wstring left = dirs[i].substr(0, p2);
+            size_t p1 = left.rfind(L'_');
+            if (p1 != std::wstring::npos) { bi.ver = left.substr(0, p1); bi.arch = left.substr(p1 + 1); }
+            else bi.ver = left;
+        }
+        else bi.ver = dirs[i];
+        bi.size = DirSizeOf(JoinPath(base, dirs[i]), 2);
+        v.push_back(bi);
+    }
+    return v;
+}
+
+bool EngineDeleteBackup(const std::wstring& name, std::wstring& err)
+{
+    std::wstring p = JoinPath(EngineBackupDirPath(), name);
+    if (!DirExistsW(p)) { err = LS(L"备份不存在：", L"No such backup: ") + name; return false; }
+    std::wstring nf = DoubleNul(p);
+    SHFILEOPSTRUCTW op;
+    ZeroMemory(&op, sizeof(op));
+    op.wFunc = FO_DELETE;
+    op.pFrom = nf.c_str();
+    op.fFlags = FOF_SILENT | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_ALLOWUNDO;  /* 进回收站，可恢复 */
+    int r = SHFileOperationW(&op);
+    if (r != 0 || op.fAnyOperationsAborted)
+    {
+        err = LS(L"删除失败（代码 ", L"Delete failed (code ") + WInt(r) + L"）";
+        return false;
+    }
+    return true;
+}
+
+int EnginePruneBackups(int keep, std::vector<std::wstring>& removed)
+{
+    removed.clear();
+    if (keep < 1) keep = 1;
+    std::vector<std::wstring> dirs = EngineBackupDirs();
+    int n = 0;
+    for (size_t i = (size_t)keep; i < dirs.size(); i++)
+    {
+        std::wstring e;
+        if (EngineDeleteBackup(dirs[i], e)) { removed.push_back(dirs[i]); n++; }
+        LogLine(LS(L"[引擎] 清理旧备份 ", L"[Engine] pruned backup ") + dirs[i] +
+                (e.empty() ? std::wstring() : LS(L" 失败：", L" failed: ") + e));
+    }
+    return n;
 }
 
 /* 读 PE 头里的 Machine 字段：包名可以骗人，exe 头不会 */
@@ -778,9 +914,9 @@ static bool DoSwitch(SwitchJob* job, EngineSwitchResult* r, std::wstring& err)
 
     PostProg(job->notify, 58, L"替换引擎文件…");
     if (!ClearEngineDir(err)) return false;
-    if (!ShCopy(root, EngineDirPath(), err))
+    if (!CopyRuntimeFiles(root, EngineDirPath(), err))
     {
-        if (!bk.empty()) { ClearEngineDir(err); ShCopy(bk, EngineDirPath(), err); }
+        if (!bk.empty()) { ClearEngineDir(err); CopyRuntimeFiles(bk, EngineDirPath(), err); }
         err = L"写入新引擎失败，已回滚：" + err;
         return false;
     }
@@ -804,7 +940,7 @@ static bool DoSwitch(SwitchJob* job, EngineSwitchResult* r, std::wstring& err)
         {
             std::wstring e3;
             ClearEngineDir(e3);
-            ShCopy(bk, EngineDirPath(), e3);
+            CopyRuntimeFiles(bk, EngineDirPath(), e3);
             err = L"新引擎复验失败，已回滚到 " +
                   (g_eng.ver.empty() ? std::wstring(L"原状态") : g_eng.ver) + L"：" + err2;
         }
@@ -813,6 +949,16 @@ static bool DoSwitch(SwitchJob* job, EngineSwitchResult* r, std::wstring& err)
             err = L"新引擎复验失败：" + err2;
         }
         return false;
+    }
+
+    /* 7.2：解压出来的整包（含 pdb / lib / UserManual）用完即删，别留在 engine\.staging 里占地方 */
+    PostProg(job->notify, 90, L"清理暂存目录…");
+    if (job->mode == 0) ShDelete(stage);
+
+    /* 7.2：备份按策略保留最近 3 份，多的删到回收站（切换失败时不动，保证回滚有据可查） */
+    {
+        std::vector<std::wstring> rm;
+        EnginePruneBackups(3, rm);
     }
 
     PostProg(job->notify, 94, L"写入引擎状态…");
@@ -1006,10 +1152,16 @@ std::vector<std::wstring> EngineBackupDirs()
     } while (FindNextFileW(hf, &fd));
     FindClose(hf);
 
-    /* 按名字倒序：名字尾部就是时间戳，字典序即时间序 */
+    /* 按时间戳倒序。注意不能直接比整个目录名：名字以版本号开头，
+       1.4.7 的目录名永远排在 1.5.5 后面，按名字清理会把"上一个版本"的备份先删掉 */
     for (size_t i = 0; i + 1 < names.size(); i++)
         for (size_t k = 0; k + 1 < names.size() - i; k++)
-            if (names[k] < names[k + 1]) { std::wstring t = names[k]; names[k] = names[k + 1]; names[k + 1] = t; }
+        {
+            size_t p1 = names[k].rfind(L'_'), p2 = names[k + 1].rfind(L'_');
+            std::wstring s1 = (p1 == std::wstring::npos) ? names[k] : names[k].substr(p1 + 1);
+            std::wstring s2 = (p2 == std::wstring::npos) ? names[k + 1] : names[k + 1].substr(p2 + 1);
+            if (s1 < s2) { std::wstring t = names[k]; names[k] = names[k + 1]; names[k + 1] = t; }
+        }
     return names;
 }
 

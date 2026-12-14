@@ -1,4 +1,4 @@
-# ClamAV Guard 7.3
+# ClamAV Guard 7.3.1
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%207%2B-blue.svg)](#系统要求)
@@ -48,7 +48,7 @@
 
 ![升级配置：离线更新](images/screenshot-update-offline-cn.png)
 
-### 托盘图标三态（7.3 起）
+### 托盘图标三态（7.3 起，7.3.1 修正"开启不变绿"）
 
 程序常驻托盘，图标本身就是防护状态：
 
@@ -59,6 +59,8 @@
 - **红盾**：实时扫描命中威胁。查杀清单里还有未处理项就一直红，自动处置的也至少红 3 分钟，免得一闪而过看不见。
 
 颜色每秒按实际防护状态重算，所以手动关掉实时防护、clamd 意外退出都会在 1 秒内回到蓝盾，不会出现"绿着但其实没在防护"的假象。悬停提示也会同步变成「实时防护已开启」或「发现威胁（N 项待处理）」。
+
+点开实时防护后图标**立即**变绿——clamd 载入特征库要十几秒，这段"启动中"也算已开启（tooltip 显示「实时防护正在启动…」），真起不来（没有可监视目录 / 目录打不开 / clamd 不可用）才会退回蓝盾并弹错误气泡。
 
 ### 实时防护命中
 
@@ -86,7 +88,7 @@
 
 ## 系统要求
 
-- Windows 7 及以上（同时提供 32 位与 64 位两个 exe，任选其一运行；两者版本同为 7.3，共享同一单实例）
+- Windows 7 及以上（同时提供 32 位与 64 位两个 exe，任选其一运行；两者版本同为 7.3.1，共享同一单实例）
 - ClamAV for Windows 的引擎文件与病毒库：可以放在程序目录 `engine\`（推荐，7.0 起由引擎管理器安装切换），也可以指向任意已安装的 ClamAV 目录（需要 `clamscan.exe`、`freshclam.exe` 与 `database\`；开启实时防护还需要同目录下的 `clamd.exe`）
 - 无需 .NET Framework、无 VC 运行库依赖
 

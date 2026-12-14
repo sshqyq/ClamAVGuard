@@ -1095,6 +1095,7 @@ static void TrayApplyState(bool force);
 static int  TrayCalcState();
 static HICON TrayIconForState(int st);
 static std::wstring TrayTipForState(int st);
+static DWORD g_trayRtfail = 0;   /* 实时防护启动失败的 tick（>0 表示确实起不来，别显示绿） */
 static HWND g_trayHwnd = NULL;
 static int  g_trayState = -1;            /* 0=原色 1=绿 2=红 */
 static DWORD g_trayAlertUntil = 0;       /* 命中后至少保持红色到这个 tick */
@@ -1171,7 +1172,13 @@ static int TrayCalcState()
     DWORD fn = GetEnvironmentVariableW(L"CLAMV_TRAY_FORCE", fb, 8);
     if (fn > 0 && fn < 8) return (int)wcstol(fb, NULL, 10);
 
-    if (!RtIsActive()) return 0;                      /* 实时防护没在跑 → 原色 */
+    if (!RtIsActive())
+    {
+        /* 用户把实时防护打开了，但 clamd 载库要十几秒 —— 这段"启动中"按已开启算绿色，
+           否则点了开启图标不动，看着就像没生效；真起不来（收到启动失败）才回蓝 */
+        if (g_cfg.rtEnabled && !g_trayRtfail) return 1;
+        return 0;
+    }
     if (TrayPendingThreats() > 0) return 2;           /* 还有没处理的 → 红 */
     if (g_trayAlertUntil && (long)(GetTickCount() - g_trayAlertUntil) < 0) return 2;
     return 1;                                         /* 正常防护 → 绿 */
@@ -1188,7 +1195,12 @@ static std::wstring TrayTipForState(int st)
 {
     std::wstring tip = LS(APP_TITLE, APP_TITLE_EN);
     if (st == 1)
-        tip += LS(L"  —  实时防护已开启", L"  -  real-time protection on");
+    {
+        if (RtIsActive())
+            tip += LS(L"  —  实时防护已开启", L"  -  real-time protection on");
+        else
+            tip += LS(L"  —  实时防护正在启动…", L"  -  real-time protection starting...");
+    }
     else if (st == 2)
     {
         int p = TrayPendingThreats();
@@ -1202,6 +1214,11 @@ static void TrayApplyState(bool force)
 {
     int st = TrayCalcState();
     if (!force && st == g_trayState) return;
+    if (st != g_trayState)
+        LogLine(LSW(L"[托盘] 状态 ", L"[Tray] state ") + WInt(g_trayState) + L" -> " + WInt(st) +
+                LSW(L"（防护=", L" (rt=") + WInt(RtIsActive() ? 1 : 0) +
+                LSW(L" 待处理=", L" pending=") + WInt(TrayPendingThreats()) +
+                LSW(L" 保持至=", L" hold=") + WInt((int)g_trayAlertUntil) + L")");
     g_trayState = st;
     if (!g_trayAdded || !g_trayHwnd) return;
 
@@ -5039,6 +5056,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                            L"[RT] Policy: report only (findings go to the result list for you to handle)"));
             RefreshInfoPanel();
             InvalidateRect(h, NULL, FALSE);
+            g_trayRtfail = 0;           /* 7.3：起来了，清掉"启动失败"标记 */
             TrayApplyState(false);      /* 7.3：实时防护启动 → 托盘转绿 */
         }
         else if (ev->kind == RT_EV_HIT)
@@ -5087,6 +5105,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             LogLine(LS(L"[实时][错误] ", L"[RT][Error] ") +
                     (ev->file.empty() ? std::wstring(L"") : (ev->file + L"  ")) + ev->name);
             TrayBalloon(LS(L"实时防护提示", L"Real-time protection"), ev->name, NIIF_ERROR, -1);
+            /* 7.3：起不来的错误（没目录可监视 / 目录全打不开 / clamd 挂掉）要立刻放弃绿色，
+               否则会出现"图标绿着、实际没在防护"这种最危险的情况 */
+            if (!RtIsActive())
+            {
+                g_trayRtfail = GetTickCount();
+                if (!g_trayRtfail) g_trayRtfail = 1;   /* 0 留作"没失败"的标记 */
+            }
+            TrayApplyState(false);
             RefreshInfoPanel();
             InvalidateRect(h, NULL, FALSE);
         }

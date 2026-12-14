@@ -1,5 +1,5 @@
 # =====================================================================
-#  ClamAV Guard 7.3 - PowerShell 编译脚本（推荐，产物 bin\ClamAVGuard.exe）
+#  ClamAV Guard 7.3.1 - PowerShell 编译脚本（推荐，产物 bin\ClamAVGuard.exe）
 #  适用于 Dev-C++ 4.9.9.2 / GCC 3.4.2 这类老工具链：
 #  其 g++ 驱动与 collect2 在新版 Windows 上会崩溃，
 #  这里绕过 g++/collect2，直接用 gcc -c 与 ld 完成编译链接。

@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 7.3.1  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 7.3.1  -  Antivirus Frontend"
-#define APP_VER     L"7.3.1"
+#define APP_TITLE   L"ClamAV Guard 7.6.5  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 7.6.5  -  Antivirus Frontend"
+#define APP_VER     L"7.6.5"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -156,6 +156,12 @@ enum {
     IDC_BTN_BIG = 1031,
     IDC_AUTO_START = 1032,
 
+    /* 7.5：查杀结果区 —— 汇总条 / 筛选 / 一键处置 / 空态引导 */
+    IDC_SUM_INFO = 1040,
+    IDC_FLT_BTN,
+    IDC_TREAT_BTN,
+    IDC_EMPTY_HINT,
+
     IDM_SCAN_FILE = 2001,
     IDM_EXIT,
     IDM_SCAN_QUICK,
@@ -170,6 +176,7 @@ enum {
     IDM_TOOL_SETTINGS,
     IDM_TOOL_OPENLOG,
     IDM_TOOL_CLEARLOG,
+    IDM_TOOL_VIEWLOG,       /* 7.5.2：主界面不再嵌日志窗口，改为打开当日日志文件 */
     IDM_HELP_ABOUT,
 
     IDM_TRAY_SHOW = 2101,
@@ -181,6 +188,12 @@ enum {
 
     /* 7.2：引擎管理器（独立窗口，不进「选项设置」） */
     IDM_ENGINE_MGR = 2300,
+
+    /* 7.5：查杀结果导出 / 筛选 */
+    IDM_EXPORT_CSV = 2400,
+    IDM_FLT_ALL,
+    IDM_FLT_PENDING,
+    IDM_FLT_DONE,
 
     /* 设置 / freshclam / 隔离区 对话框内部 ID */
     IDC_SET_BASE = 3000
@@ -234,7 +247,8 @@ struct ThreatItem {
     std::wstring name;
     std::wstring src;      /* 来源：实时监控 / 扫描 */
     std::wstring action;
-    int row;
+    std::wstring foundAt;  /* 7.5：发现时间（HH:MM:SS），排序与导出用 */
+    int row;               /* 废弃：7.5 起列表行号与下标解耦，改用 ThreatDataIndex() */
 };
 
 struct ScanStats {
@@ -361,6 +375,9 @@ void EngineOfficialCheckAsync(HWND notify);
 std::wstring EngineUpdateCacheRead();                        /* 读 config\engine-update.ini 摘要 */
 bool EngineInterrupted();                                    /* 7.1：上次切换被强行中断 */
 void EngineSetSwitching(bool on);                            /* 7.1：切换标记文件 */
+bool EngineSwitchingNow();                                   /* 7.4：切换进行中的内存态（跨线程查询） */
+void RtKickDeferred();                                       /* 7.4：扫描结束后补上被推迟的防护启动 */
+bool RtStarting();                                           /* 7.4：后台启动线程是否在跑 */
 bool EngineCertsFileOk();                                    /* certs\clamav.crt 是否可用 */
 std::wstring EngineCapList(bool onlyUnsupported);            /* 能力表转文字 */
 
@@ -479,9 +496,21 @@ std::wstring ThreatKindCn(const std::wstring& sig);
 std::wstring ThreatFamily(const std::wstring& sig);
 std::wstring NormalizeDateW(const std::wstring& in);
 std::wstring DateCn(const std::wstring& s);
-void AddThreatRow(const ThreatItem& t);
-void UpdateThreatAction(int row, const std::wstring& action);
+void AddThreatRow(const ThreatItem& t, int dataIndex);
+void UpdateThreatAction(int dataIndex, const std::wstring& action);
 int  GetThreatRowCount();
+
+/* 7.5：列表行号与 g_threats 下标解耦。排序/筛选之后两者不再相等，
+   所有"按列表行取数据"的地方必须走这里换回数据下标（取不到返回 -1）。 */
+int  ThreatDataIndex(int lvRow);
+void RefreshThreatSummary();      /* 汇总条 + 空态提示 */
+void RebuildThreatList();         /* 按当前筛选/排序重建列表 */
+void ExportThreatsCsv(HWND owner);/* 结果导出为 CSV */
+
+/* 7.6.5：整机 CPU 占用（非阻塞）。取"距上次调用"这段窗口的占用率，
+   第一次调用只登记基准并返回 -1。用于"忙的时候不加载实时防护"这类门控。 */
+int  CpuPercentWindow();
+bool AppExiting();                /* 7.6.5：正在退出（各模块的延后/补开逻辑据此收手） */
 
 /* ---------------- rtprotect.cpp（实时防护） ---------------- */
 bool RtStart();

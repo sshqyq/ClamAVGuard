@@ -232,8 +232,18 @@ void LoadEngineState()
 
 bool EngineInterrupted() { return g_engInterrupted; }
 
+/* 7.4：切换进行中的内存态。文件标记只在下次启动时被读到，
+   进程内要不要拦扫描/拦实时防护启动，得有一个能立刻查到的标记。 */
+static LONG g_engSwitching = 0;
+
+bool EngineSwitchingNow()
+{
+    return InterlockedCompareExchange(&g_engSwitching, 1, 1) != 0;
+}
+
 void EngineSetSwitching(bool on)
 {
+    InterlockedExchange(&g_engSwitching, on ? 1 : 0);
     std::wstring p = SwitchingFlagPath();
     if (on)
     {

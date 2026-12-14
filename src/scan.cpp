@@ -157,9 +157,9 @@ static bool TryFileResultLine(const std::wstring& t)
         it.name = name;
         it.src = LS(L"扫描", L"Scan");
         it.action = L"";
-        it.row = GetThreatRowCount();
+        it.foundAt = NowString(L"%H:%M:%S");   /* 7.5：发现时间列 */
         g_threats.push_back(it);
-        AddThreatRow(g_threats[g_threats.size() - 1]);
+        AddThreatRow(g_threats[g_threats.size() - 1], (int)g_threats.size() - 1);
         g_scan.infectedFiles = (int)g_threats.size();
         LogLine(LS(L"[威胁] ", L"[Threat] ") + name + L"  " +
                 (isProc ? (pd + L"  ") : L"") + file);
@@ -235,6 +235,13 @@ static void StartScan(int mode, const std::wstring& desc, const std::vector<std:
         return;
     }
     if (!chain && NoticeActive()) return;
+    /* 7.4：引擎正在被替换，扫描会读到半新半旧的引擎/病毒库；等切换结束再扫 */
+    if (!chain && EngineSwitchingNow())
+    {
+        ShowNotice(g_hUi, LS(L"正在切换引擎", L"Engine switch in progress"),
+                   LS(L"引擎正在切换，请等切换结束后再开始扫描。", L"The engine is being switched. Start the scan after it finishes."), false);
+        return;
+    }
     if (!CheckClamscan()) return;
     if (targets.empty() && fileList.empty()) return;
 

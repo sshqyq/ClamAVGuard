@@ -52,6 +52,17 @@ struct IniFile
         out += L"# ClamAV Guard 配置文件（请勿手工修改格式）\r\n";
         for (size_t i = 0; i < kv.size(); i++)
             out += kv[i].first + L"=" + kv[i].second + L"\r\n";
+
+        /* 7.6.2 原子写：先写同目录的 .tmp，再一次性替换。
+           直接覆盖原文件时，一旦写到一半断电 / 被结束进程，settings.ini 就成了半截文件，
+           下次启动整份配置回落默认值。替换式写入只有"旧的"和"新的"两种结果，不会半截。 */
+        std::wstring tmp = path + L".tmp";
+        if (!WriteTextFileW(tmp, out)) return WriteTextFileW(path, out);  /* 临时文件写不了就退回直写 */
+        if (MoveFileExW(tmp.c_str(), path.c_str(),
+                        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+            return true;
+        /* 替换失败（被同步盘/杀软短暂占用）：原文件仍在，清掉临时文件后直写兜底 */
+        DeleteFileW(tmp.c_str());
         return WriteTextFileW(path, out);
     }
 };
@@ -264,7 +275,25 @@ void LoadSettings()
     Defaults(g_cfg);
     IniFile ini;
     std::wstring path = SettingsPath();
-    if (FileExistsW(path)) ini.Load(path);
+    bool existed = FileExistsW(path);
+    if (existed) ini.Load(path);
+
+    /* 7.6.2 配置治理：
+       文件在、却一条键都读不出来 —— 只可能是写坏了（半截文件 / 编码被改）。
+       这时候先留证据（.bad 副本）再回落默认值，避免"配置莫名全丢、还查不到原因"。
+       读得出来就顺手留一份 .bak，用户改坏了随时能对照恢复。 */
+    if (existed && ini.kv.empty())
+    {
+        std::wstring bad = path + L".bad";
+        CopyFileW(path.c_str(), bad.c_str(), FALSE);
+        LogLine(LS(L"[配置] settings.ini 无可用内容，已另存为 .bad 并回落默认值",
+                   L"[Config] settings.ini unreadable, saved as .bad and fell back to defaults"));
+    }
+    else if (existed)
+    {
+        std::wstring bak = path + L".bak";
+        CopyFileW(path.c_str(), bak.c_str(), FALSE);
+    }
 
     g_cfg.clamavDir      = ini.Get(L"ClamAVDir", g_cfg.clamavDir.c_str());
     g_cfg.clamscanPath   = ini.Get(L"ClamscanPath", g_cfg.clamscanPath.c_str());

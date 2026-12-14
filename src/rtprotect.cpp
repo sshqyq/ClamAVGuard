@@ -17,9 +17,13 @@
 #define RT_BUF_SIZE      (64 * 1024)
 #define RT_PROBE_TIMEOUT 30000
 #define RT_DEBOUNCE_MS   1000	/* 同一路径 1 秒内的多次事件合并成一次扫描 */
+#define RT_BOOT_JOIN_MS  8000	/* RtStop 等后台启动线程收尾的上限（7.4） */
 #define RT_MIN_FREE_MB   1500	/* 起 clamd 前的最低可用物理内存（单实例实测约 960MB） */
 
-/* ---------------- 内部状态 ---------------- */
+/* 每个监视目录的上下文改成堆上的独立对象（7.4）：
+   以前放在进程全局数组里，RtStop 等不到线程超时后仍然会 clear 缓冲区并复用这个槽位，
+   而线程可能还在 ReadDirectoryChangesW 里用这块内存 → 释放后使用。
+   现在对象的生命周期只由 RtStop / RtStart 管，线程只读不释放；超时就宁可不回收也不复用。 */
 struct RtDir {
     HANDLE h;
     HANDLE th;          /* 该目录自己的监视线程 */
@@ -39,19 +43,50 @@ static HANDLE g_rtWorkEv  = NULL;
 static HANDLE g_rtWatchTh = NULL;
 static HANDLE g_rtScanTh  = NULL;
 
-/* 启动/重启的单飞控制：同一时刻只允许一个后台启动线程，重复请求合并成"再来一遍"。
-   以前每点一次徽章就新开一个线程跑 RtStop+RtStart，连点会把多个 clamd 一起拉起来。 */
+/* 启动/重启的单飞控制：同一时刻只允许一个后台启动线程。
+   7.4：重复请求不再用"再来一遍"的布尔标记（那个标记存在丢请求的窗口：
+   在检查完之后、把 busy 清零之前到的请求会被永久丢掉），改成代次计数——
+   线程跑完一轮后比较代次是否变化，变了就再跑一轮，请求绝不丢。 */
 static HANDLE g_rtBootTh   = NULL;
 static DWORD  g_rtBootTid  = 0;
 static LONG   g_rtBootBusy = 0;	/* 1 = 已有启动线程在跑 */
-static LONG   g_rtBootAgain = 0;	/* 1 = 跑完当前这轮后再来一次 */
+static LONG   g_rtReqGen   = 0;	/* 重启请求代次：每次请求 +1 */
+static LONG   g_rtStopGen  = 0;	/* 停止代次：RtStop 每调用一次 +1。RtRestart 用它判断
+                                   自己刚做完 RtStop 时有没有被别人抢着停了，抢停就别再启动 */
+static bool   g_rtStartAfterScan = false;	/* 扫描进行中被推迟的开启请求 */
+static bool   g_rtBusyDeferred   = false;	/* 7.6.5：CPU 超过阈值、暂缓加载防护 */
+
+/* 7.6.5：加载实时防护的 CPU 门槛（整机占用，百分比）。
+   clamd 启动时要读一遍病毒库，本身就是一份 CPU/磁盘开销；机器已经忙的时候
+   再压上去，用户的感受是"开了防护更卡"。超过这个值就先不加载，等空闲再拉。 */
+#define RT_CPU_GATE 20
+
+/* 门槛默认 20%，调试开关 CLAMV_RT_CPU_GATE=<0..100> 可覆盖（只读一次）。
+   用处：手工回归这条分支时不必真把机器压到 20% 以上。 */
+static int RtCpuGate()
+{
+    static int s_gate = -1;
+    if (s_gate < 0)
+    {
+        s_gate = RT_CPU_GATE;
+        wchar_t b[32];
+        b[0] = 0;
+        DWORD n = GetEnvironmentVariableW(L"CLAMV_RT_CPU_GATE", b, 32);
+        if (n > 0 && n < 32)
+        {
+            int v = _wtoi(b);
+            if (v >= 0 && v <= 100) s_gate = v;
+        }
+    }
+    return s_gate;
+}
 
 static CRITICAL_SECTION g_rtCs;
 static bool   g_rtCsReady = false;
 static std::deque<std::wstring> g_rtQ;
 static std::map<std::wstring, DWORD> g_rtLastTick;	/* 去抖：path -> 上次入队 tick */
 static int    g_rtDropped = 0;			/* 队列满被丢弃的次数 */
-static RtDir  g_rtDirs[RT_WATCH_MAX];
+static RtDir* g_rtDirs[RT_WATCH_MAX];
 static int    g_rtDirCount = 0;
 
 static HANDLE g_rtClamd = NULL;           /* 自己起的 clamd 进程（复用的为 NULL） */
@@ -145,20 +180,81 @@ static void RtPost(int kind, const std::wstring& a, const std::wstring& b)
 static void RtAddDir(std::vector<std::wstring>& v, const std::wstring& d)
 {
     if (d.size() < 3) return;
-    if (!DirExistsW(d)) return;
+    if (!DirExistsW(d)) { RtDbg(L"skip missing dir " + d); return; }   /* 7.4：不再静默丢弃 */
     for (size_t i = 0; i < v.size(); i++)
         if (RtLower(v[i]) == RtLower(d)) return;
     v.push_back(d);
 }
 
+/* 7.4：默认目录不再用 "%USERPROFILE%\Desktop" 这种英文硬拼路径。
+   桌面被 OneDrive 接管后真实路径是 %USERPROFILE%\OneDrive\Desktop，
+   硬拼的三个路径全都打不开，监视列表为空 → 实时防护"开着但什么都不扫"。
+   这里先问系统要已知文件夹（SHGetKnownFolderPath），拿不到再按候选路径回退。
+   32 位的老头文件里没有这个 API 和 GUID，所以动态取函数 + 自带 GUID。 */
+struct CgGuid { DWORD d1; WORD d2, d3; BYTE d4[8]; };
+
+typedef HRESULT (WINAPI *PFN_SHKnownFolder)(const CgGuid*, DWORD, HANDLE, LPWSTR*);
+typedef void (WINAPI *PFN_CoTaskMemFree)(LPVOID);
+
+static std::wstring RtKnownFolder(const CgGuid& id)
+{
+    static PFN_SHKnownFolder pfn = NULL;
+    static PFN_CoTaskMemFree pfnFree = NULL;
+    static bool tried = false;
+    if (!tried)
+    {
+        tried = true;
+        HMODULE sh = LoadLibraryW(L"shell32.dll");
+        if (sh) pfn = (PFN_SHKnownFolder)GetProcAddress(sh, "SHGetKnownFolderPath");
+        HMODULE ol = LoadLibraryW(L"ole32.dll");
+        if (ol) pfnFree = (PFN_CoTaskMemFree)GetProcAddress(ol, "CoTaskMemFree");
+    }
+    if (!pfn) return std::wstring();
+    LPWSTR p = NULL;
+    if (FAILED(pfn(&id, 0, NULL, &p)) || !p) return std::wstring();
+    std::wstring r = p;
+    if (pfnFree) pfnFree(p);
+    return r;
+}
+
 void RtDefaultDirs(std::vector<std::wstring>& v)
 {
+    /* FOLDERID_Desktop / FOLDERID_Downloads / FOLDERID_Documents */
+    static const CgGuid kDesktop   = { 0xB4BFCC3A, 0xDB2C, 0x424C, { 0xB0, 0x29, 0x7F, 0xE9, 0x9A, 0x87, 0xC6, 0x41 } };
+    static const CgGuid kDownloads = { 0x374DE290, 0x123F, 0x4565, { 0x91, 0x64, 0x39, 0xC4, 0x92, 0x5E, 0x46, 0x7B } };
+    static const CgGuid kDocuments = { 0xFDD39AD0, 0x238F, 0x46AF, { 0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7 } };
+
     std::wstring home = GetEnvW(L"USERPROFILE");
-    if (!home.empty())
+
+    std::wstring desk = RtKnownFolder(kDesktop);
+    if (!desk.empty()) RtAddDir(v, desk);
+    else if (!home.empty())
     {
+        /* 回退：OneDrive 重定向后的位置 + 传统位置都试一遍（不存在的会被 RtAddDir 跳过并记日志） */
+        RtAddDir(v, JoinPath(JoinPath(home, L"OneDrive"), L"Desktop"));
         RtAddDir(v, JoinPath(home, L"Desktop"));
+    }
+
+    std::wstring down = RtKnownFolder(kDownloads);
+    if (!down.empty()) RtAddDir(v, down);
+    else if (!home.empty())
+    {
+        RtAddDir(v, JoinPath(JoinPath(home, L"OneDrive"), L"Downloads"));
         RtAddDir(v, JoinPath(home, L"Downloads"));
+    }
+
+    std::wstring docs = RtKnownFolder(kDocuments);
+    if (!docs.empty()) RtAddDir(v, docs);
+    else if (!home.empty())
+    {
+        RtAddDir(v, JoinPath(JoinPath(home, L"OneDrive"), L"Documents"));
         RtAddDir(v, JoinPath(home, L"Documents"));
+    }
+
+    {
+        std::wstring all;
+        for (size_t i = 0; i < v.size(); i++) all += (i ? L" | " : L"") + v[i];
+        RtDbg(L"RtDefaultDirs -> " + (all.empty() ? std::wstring(L"(空)") : all));
     }
     /* %TEMP% 不再默认递归监视：系统进程往临时目录高频写文件，会把扫描队列打满、
        让 clamd 长时间占着 CPU/磁盘。需要的话由用户在设置里手工添加。 */
@@ -753,6 +849,14 @@ bool RtEngineReady()
     return InterlockedCompareExchange(&g_rtEngineOk, 1, 1) != 0;
 }
 
+/* 7.4：后台启动线程是否在跑。主界面的"迟迟没起来就补一枪"必须先看这个，
+   否则正好在载库中途补枪，会把正在正常启动的防护停掉重来（实测冷启动 11 秒就完成，
+   而补枪阈值 20 秒，稍有波动就会被误杀一次）。 */
+bool RtStarting()
+{
+    return InterlockedCompareExchange(&g_rtBootBusy, 0, 0) != 0;
+}
+
 int RtHitCount()
 {
     return (int)InterlockedCompareExchange(&g_rtHits, 0, 0);
@@ -796,8 +900,11 @@ bool RtStart()
         ZeroMemory(&wd, sizeof(wd));
         if (WSAStartup(MAKEWORD(2, 2), &wd) == 0) g_rtWsa = true;
     }
+    RtDbg(L"RtStart clamd ensure begin");
     if (!RtClamdEnsure(err))
     {
+        RtDbg(L"RtStart clamd ensure FAILED: " + err + L"  stop=" +
+              WInt((int)InterlockedCompareExchange(&g_rtStop, 0, 0)));
         /* 启动途中用户已经关掉实时防护（徽章 / 设置里点了关闭）：这不是错误，
            不往运行日志里写红字，免得看起来像防护出故障 */
         if (!InterlockedCompareExchange(&g_rtStop, 0, 0))
@@ -822,12 +929,17 @@ bool RtStart()
                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                                NULL, OPEN_EXISTING,
                                FILE_FLAG_BACKUP_SEMANTICS, NULL);   /* 同步句柄，不用 OVERLAPPED */
-        if (h == INVALID_HANDLE_VALUE) continue;
-        RtDir* d = &g_rtDirs[g_rtDirCount];
+        if (h == INVALID_HANDLE_VALUE)
+        {
+            RtDbg(L"watch open FAILED " + dirs[i] + L" err=" + WInt((int)GetLastError()));
+            continue;
+        }
+        RtDir* d = new RtDir;
         d->h = h;
         d->th = NULL;
         d->root = dirs[i];
         d->buf.resize(RT_BUF_SIZE);
+        g_rtDirs[g_rtDirCount] = d;
         g_rtDirCount++;
     }
 
@@ -842,37 +954,70 @@ bool RtStart()
 
     DWORD tid = 0;
     for (int i = 0; i < g_rtDirCount; i++)
-        g_rtDirs[i].th = CreateThread(NULL, 0, RtDirThread, &g_rtDirs[i], 0, &tid);
+        g_rtDirs[i]->th = CreateThread(NULL, 0, RtDirThread, g_rtDirs[i], 0, &tid);
     g_rtWatchTh = NULL;
     g_rtScanTh  = CreateThread(NULL, 0, RtScanThread, NULL, 0, &tid);
     InterlockedExchange(&g_rtActive, 1);
+    RtDbg(L"RtStart OK dirCount=" + WInt(g_rtDirCount));
 
     RtPost(RT_EV_STARTED, WInt(g_rtDirCount), L"");
     return true;
 }
 
+/* 取消挂起的目录监视 IO。CloseHandle 遇到"未完成的同步 ReadDirectoryChangesW"会一直
+   阻塞（实测 OneDrive 重定向后的桌面目录能卡死在这里，整个启停链条就断在那一步），
+   所以先 CancelIoEx 把挂起的读取消掉，再等线程退出，最后关句柄。 */
+typedef BOOL (WINAPI *PFN_CancelIoEx)(HANDLE, LPOVERLAPPED);
+
+static void RtCancelIo(HANDLE h)
+{
+    static PFN_CancelIoEx pfn = NULL;
+    static bool tried = false;
+    if (!tried)
+    {
+        tried = true;
+        HMODULE k = GetModuleHandleW(L"kernel32.dll");
+        if (k) pfn = (PFN_CancelIoEx)GetProcAddress(k, "CancelIoEx");
+    }
+    if (pfn) pfn(h, NULL);
+    else CancelIo(h);   /* 老系统兜底（只对本线程发起的 IO 有效） */
+}
+
 void RtStop()
 {
-    RtDbg(L"RtStop enter active=" + WInt((int)InterlockedCompareExchange(&g_rtActive, 0, 0)) +
+    LONG gen = InterlockedIncrement(&g_rtStopGen);
+    RtDbg(L"RtStop enter gen=" + WInt((int)gen) + L" active=" +
+          WInt((int)InterlockedCompareExchange(&g_rtActive, 0, 0)) +
           L" dirCount=" + WInt(g_rtDirCount));
     InterlockedExchange(&g_rtStop, 1);   /* 先叫停：启动中的 clamd 等待循环会立即退出 */
 
-    /* 有后台启动线程在跑（正在载库或正在建线程）：等它自己收尾再动手，
-       否则两边同时 CloseHandle / ReadDirectoryChangesW 会用已关闭的句柄。
-       自己就是那个线程（RtRestart 里调进来）时不能等自己。 */
+    /* 7.4：后台启动线程在跑就等它收尾（否则两边同时关句柄）。
+       "自己就是那个线程"必须认准：线程号由线程自己在入口写入，不看创建者传出的值。
+       等不到也不无限等——它看到 g_rtStop 后最多 700ms 就会从载库循环里退出。 */
+    if (InterlockedCompareExchange(&g_rtBootBusy, 0, 0) &&
+        g_rtBootTid != GetCurrentThreadId())
     {
-        HANDLE bt = g_rtBootTh;
-        if (bt && g_rtBootTid != GetCurrentThreadId())
-            WaitForSingleObject(bt, 15000);
+        DWORD t0 = GetTickCount();
+        while (InterlockedCompareExchange(&g_rtBootBusy, 0, 0))
+        {
+            if ((DWORD)(GetTickCount() - t0) > RT_BOOT_JOIN_MS)
+            {
+                RtDbg(L"RtStop boot join timeout, continue");
+                break;
+            }
+            Sleep(100);
+        }
     }
 
     if (!RtIsActive() && g_rtDirCount == 0 && !g_rtClamd)
     {
         InterlockedExchange(&g_rtStop, 0);
+        RtDbg(L"RtStop nothing to do, return");
         return;
     }
 
     InterlockedExchange(&g_rtActive, 0);
+    RtDbg(L"RtStop active cleared, joining threads");
     if (g_rtStopEv) SetEvent(g_rtStopEv);
     if (g_rtWorkEv) SetEvent(g_rtWorkEv);
 
@@ -888,18 +1033,36 @@ void RtStop()
         if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
     }
 
-    /* 每个目录一个监视线程，且是同步阻塞在 ReadDirectoryChangesW 上：
-       先关句柄把阻塞的调用顶回来，再等线程退出（顺序不能反，否则会等 5 秒超时）。 */
+    /* 每个目录一个监视线程，同步阻塞在 ReadDirectoryChangesW 上。
+       7.4 顺序改成：先 CancelIoEx 取消挂起的读 → 等线程退出 → 再关句柄。
+       以前的"先关句柄再等线程"在 OneDrive 重定向目录上会让 CloseHandle 直接卡死。 */
+    for (int i = 0; i < g_rtDirCount; i++)
+        if (g_rtDirs[i] && g_rtDirs[i]->h) RtCancelIo(g_rtDirs[i]->h);
+
     for (int i = 0; i < g_rtDirCount; i++)
     {
-        if (g_rtDirs[i].h) { CloseHandle(g_rtDirs[i].h); g_rtDirs[i].h = NULL; }
-    }
-    for (int i = 0; i < g_rtDirCount; i++)
-    {
-        HANDLE th = g_rtDirs[i].th;
-        g_rtDirs[i].th = NULL;
-        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
-        g_rtDirs[i].buf.clear();
+        RtDir* d = g_rtDirs[i];
+        g_rtDirs[i] = NULL;
+        if (!d) continue;
+        HANDLE th = d->th;
+        d->th = NULL;
+        bool gone = true;
+        if (th)
+        {
+            gone = (WaitForSingleObject(th, 3000) == WAIT_OBJECT_0);
+            CloseHandle(th);
+        }
+        if (gone)
+        {
+            if (d->h) { CloseHandle(d->h); d->h = NULL; }
+            delete d;                                        /* 线程已退出，上下文可以收掉 */
+        }
+        else
+        {
+            /* 线程还在里面：句柄一关就会阻塞，上下文一收就会被用到。
+               两种都不做，宁可漏一个句柄 + 一小块内存，也不能把主线程挂在这儿。 */
+            RtDbg(L"dir thread not joined, keep handle+ctx " + d->root);
+        }
     }
     g_rtDirCount = 0;
 
@@ -914,37 +1077,62 @@ void RtStop()
         if (ev) CloseHandle(ev);
     }
 
+    RtDbg(L"RtStop dir threads closed, stop clamd");
     RtClamdStop();
+    RtDbg(L"RtStop clamd stopped, done");
     if (g_rtWsa) { WSACleanup(); g_rtWsa = false; }
     InterlockedExchange(&g_rtStop, 0);
 }
 
-/* 设置保存后重启：先停再起，起不来就只是没有实时防护，不影响其它功能 */
+/* 设置保存后重启：先停再起，起不来就只是没有实时防护，不影响其它功能。
+   7.4：停的过程中如果又被别人抢停（用户关防护、切引擎会直接调 RtStop），
+   就不再启动，避免"关掉之后又被后台重启回来"。 */
 void RtRestart()
 {
+    LONG s0 = InterlockedCompareExchange(&g_rtStopGen, 0, 0);
     RtStop();
-    if (g_cfg.rtEnabled) RtStart();
+    if (!g_cfg.rtEnabled || EngineSwitchingNow())
+    {
+        RtDbg(L"RtRestart skip start (disabled or engine switching)");
+        return;
+    }
+    if (InterlockedCompareExchange(&g_rtStopGen, 0, 0) != s0 + 1)
+    {
+        RtDbg(L"RtRestart skip start (stop taken over by another caller)");
+        return;
+    }
+    RtStart();
 }
 
 /* clamd 载库要十几秒，启动/重启都放到后台线程，别把界面卡住。
-   单飞：同一时刻只有一个启动线程；期间再来的请求合并成"跑完这轮再来一遍"，
-   绝不叠加（以前每点一次就多一个线程，会把多个 clamd 一起拉起来）。 */
+   单飞：同一时刻只有一个启动线程。7.4 用代次计数合并重复请求——
+   以前那个"再来一遍"的布尔标记在"检查完、清零前"会吞掉请求，
+   表现为连点之后任务丢了、防护永远停在启动中。 */
 static DWORD WINAPI RtBootThread(LPVOID)
 {
+    g_rtBootTid = GetCurrentThreadId();   /* 权威线程号：RtStop 靠它判断是不是自己 */
     for (;;)
     {
-        InterlockedExchange(&g_rtBootAgain, 0);
+        Sleep(400);                       /* 7.4：连点时先让请求攒一下，把十几次开关合并成一两轮 */
+        LONG gen = InterlockedCompareExchange(&g_rtReqGen, 0, 0);
         RtRestart();
-        if (!InterlockedCompareExchange(&g_rtBootAgain, 0, 0)) break;
+        if (InterlockedCompareExchange(&g_rtReqGen, 0, 0) != gen) continue;   /* 期间有新请求 */
+        InterlockedExchange(&g_rtBootBusy, 0);
+        if (InterlockedCompareExchange(&g_rtReqGen, 0, 0) != gen)
+        {
+            /* 刚清完 busy 就有请求落进来：抢回 busy 自己接着干，抢不到说明已有新线程接手 */
+            if (InterlockedCompareExchange(&g_rtBootBusy, 1, 0) == 0) continue;
+        }
+        break;
     }
-    InterlockedExchange(&g_rtBootBusy, 0);
+
     if (g_hUi) PostMessageW(g_hUi, WM_APP_RT_DONE, 0, 0);
 
-    /* 线程自己关掉自己的句柄（句柄由创建者存进 g_rtBootTh） */
+    /* 线程自己关掉自己的句柄 */
     {
         HANDLE self = g_rtBootTh;
-        g_rtBootTh = NULL;
         g_rtBootTid = 0;
+        g_rtBootTh = NULL;
         if (self) CloseHandle(self);
     }
     return 0;
@@ -952,12 +1140,44 @@ static DWORD WINAPI RtBootThread(LPVOID)
 
 void RtRestartAsync()
 {
-    if (InterlockedCompareExchange(&g_rtBootBusy, 1, 0) != 0)
+    if (EngineSwitchingNow())
     {
-        InterlockedExchange(&g_rtBootAgain, 1);   /* 已有线程在跑：登记一次"再来一遍" */
+        RtDbg(L"RtRestartAsync skipped: engine switching");
         return;
     }
-    /* 先挂起创建，把句柄/线程号存进全局再放行，避免线程抢在赋值之前就跑完 */
+    /* 7.4：扫描还在跑的时候不要拉 clamd —— 载库 + 并发扫描会把磁盘和 CPU 抢满，
+       用户看到的就是"开了防护以后扫描卡住"。登记成"扫描结束后再开"。 */
+    if (g_scan.running && !RtIsActive())
+    {
+        g_rtStartAfterScan = true;
+        RtDbg(L"RtRestartAsync deferred: scan running");
+        return;
+    }
+
+    /* 7.6.5：整机 CPU 超过阈值就别加载实时防护（clamd 载库本身要吃一份 CPU/IO，
+       机器已经在忙的时候再压上去，用户的感觉就是"开了防护更卡"）。
+       这里只是"暂缓"——每秒的定时器会通过 RtKickDeferred 再问一次，
+       CPU 落回阈值以下就自动拉起来。 */
+    if (g_cfg.rtEnabled && !RtIsActive())
+    {
+        int cpu = CpuPercentWindow();
+        if (cpu >= 0 && cpu > RtCpuGate())
+        {
+            if (!g_rtBusyDeferred)
+            {
+                g_rtBusyDeferred = true;
+                LogLine(LSW(L"[实时] CPU ", L"[RT] CPU ") + WInt(cpu) +
+                        LSW(L"% 超过 ", L"% above ") + WInt(RtCpuGate()) +
+                        LS(L"%，暂缓加载实时防护，空闲后自动拉起",
+                           L"%; real-time protection is deferred until the CPU calms down"));
+            }
+            return;
+        }
+    }
+    g_rtBusyDeferred = false;
+
+    InterlockedIncrement(&g_rtReqGen);   /* 先登记：即使已有线程在跑也不会丢请求 */
+    if (InterlockedCompareExchange(&g_rtBootBusy, 1, 0) != 0) return;
     DWORD tid = 0;
     HANDLE th = CreateThread(NULL, 0, RtBootThread, NULL, CREATE_SUSPENDED, &tid);
     if (!th)
@@ -965,7 +1185,34 @@ void RtRestartAsync()
         InterlockedExchange(&g_rtBootBusy, 0);
         return;
     }
-    g_rtBootTh  = th;
-    g_rtBootTid = tid;
+    g_rtBootTh = th;
     ResumeThread(th);
+}
+
+/* 扫描结束后补上之前被推迟的开启请求（由主界面的 1 秒定时器调用）。
+   7.6.5 起这里还负责"CPU 忙完再加载"的补开。 */
+void RtKickDeferred()
+{
+    if (g_rtStartAfterScan)
+    {
+        if (!g_scan.running)
+        {
+            if (!g_cfg.rtEnabled) g_rtStartAfterScan = false;
+            else
+            {
+                g_rtStartAfterScan = false;
+                RtDbg(L"deferred RT start: scan finished, starting");
+                RtRestartAsync();
+            }
+        }
+    }
+
+    if (!g_rtBusyDeferred) return;
+    if (!g_cfg.rtEnabled || AppExiting()) { g_rtBusyDeferred = false; return; }
+    if (RtIsActive()) { g_rtBusyDeferred = false; return; }
+    int cpu = CpuPercentWindow();
+    if (cpu < 0 || cpu > RtCpuGate()) return;        /* 还忙，下一拍再说 */
+    LogLine(LSW(L"[实时] CPU 已降到 ", L"[RT] CPU dropped to ") + WInt(cpu) +
+            LS(L"%，开始加载实时防护", L"%; loading real-time protection now"));
+    RtRestartAsync();                                 /* 进去会重新判一次，正好放行 */
 }

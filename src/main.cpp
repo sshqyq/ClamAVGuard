@@ -402,6 +402,10 @@ static std::wstring g_logHandlePath;
 static int          g_logDirty = 0;
 static DWORD        s_logRotTick = 0;
 
+/* 7.5.2：状态栏第 0 段既显示"状态 · 进度"，也显示"已完成 xx"这类一次性回执。
+   回执要留得住：设一个短暂占位时间，这段时间里定时刷新不去覆盖它。 */
+static DWORD        g_statusHold = 0;
+
 static void LogFileClose()
 {
     if (g_logHandle != INVALID_HANDLE_VALUE)
@@ -525,10 +529,31 @@ void SetStatusPart(int idx, const std::wstring& s)
     SendMessageW(g_hStatus, SB_SETTEXTW, (WPARAM)idx, (LPARAM)s.c_str());
 }
 
+/* 一次性回执（已完成 / 批量完成 / 已导出）：写第 0 段并压住 2.5 秒不被定时刷新覆盖 */
+static void SetStatusTransient(const std::wstring& s)
+{
+    if (!g_hStatus) return;
+    SetStatusPart(0, s);
+    g_statusHold = GetTickCount() + 2500;
+}
+
+/* 定时刷新要覆盖第 0 段时先问一句：回执还在显示期内吗 */
+static bool StatusHoldActive()
+{
+    if (g_statusHold == 0) return false;
+    if ((int)(GetTickCount() - g_statusHold) < 0) return true;
+    g_statusHold = 0;
+    return false;
+}
+
 void RefreshInfoPanel()
 {
-    if (!g_hLblState) return;
+    /* 7.5.2：旧版信息面板的静态控件已经不在（底图模式靠贴图、回退模式靠自绘），
+       但这函数同时负责状态栏，所以不能因为标签控件不存在就整体返回。 */
+    if (!g_hLblState && !g_hStatus) return;
 
+    if (g_hLblState)
+    {
     std::wstring st;
     if (g_scan.running)
     {
@@ -541,27 +566,31 @@ void RefreshInfoPanel()
     std::wstring db = g_scan.sigs.empty() ? LSW(L"病毒库：未检测到", L"Database: not found") : (LSW(L"病毒库：", L"Database: ") + g_scan.sigs);
     if (g_scan.knownViruses > 0)
         db += LS(L"（特征 ", L" (") + FormatThousands(g_scan.knownViruses) + LS(L" 条）", L" signatures)");
-    SetWindowTextW(g_hLblDb, db.c_str());
+    if (g_hLblDb) SetWindowTextW(g_hLblDb, db.c_str());
 
     std::wstring eng = g_scan.engine.empty() ? LSW(L"扫描引擎：未检测到", L"Engine: not found") : (LSW(L"扫描引擎：", L"Engine: ") + g_scan.engine);
-    SetWindowTextW(g_hLblEng, eng.c_str());
+    if (g_hLblEng) SetWindowTextW(g_hLblEng, eng.c_str());
 
     std::wstring sig = g_scan.sigDate.empty() ? LSW(L"库文件时间：-", L"Database date: -") : (LSW(L"库文件时间：", L"Database date: ") + DateCn(g_scan.sigDate));
-    SetWindowTextW(g_hLblSig, sig.c_str());
+    if (g_hLblSig) SetWindowTextW(g_hLblSig, sig.c_str());
 
     const wchar_t* act[3] = { LS(L"仅报告", L"Report only"), LS(L"自动隔离", L"Quarantine"), LS(L"自动删除", L"Delete") };
     int a = g_cfg.action;
     if (a < 0 || a > 2) a = 0;
-    SetWindowTextW(g_hLblAction, (LSW(L"威胁处理：", L"Threat action: ") + act[a]).c_str());
+    if (g_hLblAction) SetWindowTextW(g_hLblAction, (LSW(L"威胁处理：", L"Threat action: ") + act[a]).c_str());
 
     std::wstring p = LSW(L"ClamAV 路径：\r\n", L"ClamAV path:\r\n") + (g_cfg.clamavDir.empty() ? LSW(L"未设置", L"(not set)") : g_cfg.clamavDir);
-    SetWindowTextW(g_hLblPath, p.c_str());
+    if (g_hLblPath) SetWindowTextW(g_hLblPath, p.c_str());
+    }
 
-    SetStatusPart(0, g_scan.running ? LS(L"运行中", L"Working") : LS(L"就绪", L"Ready"));
-    SetStatusPart(1, g_scan.running
-        ? (LSW(L"已用时 ", L"Elapsed ") + FormatDuration((GetTickCount() - g_scan.startTick) / 1000))
-        : (LSW(L"已扫描文件 ", L"Files scanned ") + WInt(g_scan.scannedFiles) + LS(L" 个", L"")));
+    if (!StatusHoldActive())
+    {
+        SetStatusPart(0, g_scan.running
+            ? (std::wstring(LS(L"运行中", L"Working")) + L" · " + LSW(L"已用时 ", L"Elapsed ") + FormatDuration((GetTickCount() - g_scan.startTick) / 1000))
+            : (std::wstring(LS(L"就绪", L"Ready")) + L" · " + LSW(L"已扫描文件 ", L"Files scanned ") + WInt(g_scan.scannedFiles) + LS(L" 个", L"")));
+    }
     SetStatusPart(2, g_cfg.clamscanPath.empty() ? LS(L"未设置 clamscan.exe", L"clamscan.exe not set") : g_cfg.clamscanPath);
+    RefreshThreatSummary();      /* 7.5：汇总段（项数 / 待处理 / 筛选 / 排序） */
 
     /* 顶栏库信息随之刷新 */
     if (g_hMain)
@@ -812,9 +841,46 @@ void SetBusy(bool busy)
 /* ==================================================================
    威胁列表
    ================================================================== */
+/* ==================================================================
+   威胁列表（7.5：行号与数据下标解耦 + 五列 + 排序 / 筛选 / 批量）
+   ==================================================================
+   关键约束：g_threats 的下标是"数据身份"，ListView 的行号只是"当前显示顺序"。
+   一旦支持排序和筛选，两者就不再相等——所以列表项的 lParam 一律存数据下标，
+   所有"按行取数据"的地方必须走 ThreatDataIndex()。这是 7.5 最要紧的一条，
+   弄反了会变成"用户点 A、实际处置了 B"。
+   ================================================================== */
+#ifndef LVM_SORTITEMSEX
+#define LVM_SORTITEMSEX (LVM_FIRST + 81)   /* 旧头文件缺失；值必须与 SDK 一致，否则排序静默失效 */
+#endif
+
+static int  g_threatFilter = 0;   /* 0=全部 1=只看待处理 2=只看已处理 */
+static int  g_sortCol = -1;       /* -1=按发现顺序 0=文件 1=威胁 2=来源 3=时间 4=处理 */
+static int  g_sortAsc = 1;
+static bool g_threatBatch = false;/* 批量处置进行中：抑制逐条刷新，最后统一重建 */
+
+static HWND g_hSumInfo  = NULL;
+static HWND g_hFltBtn   = NULL;
+static HWND g_hTreatBtn = NULL;
+static HWND g_hEmpty    = NULL;
+
+static void RebuildThreatListInt();
+static void ApplyThreatSort();
+/* g_subSel 定义在本函数之后：用一个小探针隔开声明顺序 */
+static bool EmptyHintAllowed();
+
+static bool ThreatPending(const ThreatItem& t) { return t.action.empty(); }
+
+static bool ThreatMatchFilter(const ThreatItem& t)
+{
+    if (g_threatFilter == 1) return ThreatPending(t);
+    if (g_threatFilter == 2) return !ThreatPending(t);
+    return true;
+}
+
 void ClearThreats()
 {
     if (g_hList) SendMessageW(g_hList, LVM_DELETEALLITEMS, 0, 0);
+    RefreshThreatSummary();
 }
 
 int GetThreatRowCount()
@@ -823,67 +889,224 @@ int GetThreatRowCount()
     return (int)SendMessageW(g_hList, LVM_GETITEMCOUNT, 0, 0);
 }
 
+/* 列表行 -> g_threats 下标；取不到（行已变、数据已清）返回 -1 */
+int ThreatDataIndex(int lvRow)
+{
+    if (!g_hList || lvRow < 0) return -1;
+    LVITEMW it;
+    ZeroMemory(&it, sizeof(it));
+    it.mask = LVIF_PARAM;
+    it.iItem = lvRow;
+    if (!SendMessageW(g_hList, LVM_GETITEMW, 0, (LPARAM)&it)) return -1;
+    int idx = (int)it.lParam;
+    if (idx < 0 || idx >= (int)g_threats.size()) return -1;
+    return idx;
+}
+
+/* 数据下标 -> 列表行；当前筛选下不显示时返回 -1 */
+static int ListRowOfThreat(int dataIndex)
+{
+    if (!g_hList) return -1;
+    int n = GetThreatRowCount();
+    int r;
+    for (r = 0; r < n; r++)
+        if (ThreatDataIndex(r) == dataIndex) return r;
+    return -1;
+}
+
 static void SetColumnWidths()
 {
     if (!g_hList) return;
     RECT rc;
     GetClientRect(g_hList, &rc);
     int w = rc.right - rc.left;
-    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 0, (LPARAM)(int)(w * 0.44));
-    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 1, (LPARAM)(int)(w * 0.26));
-    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 2, (LPARAM)(int)(w * 0.14));
-    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 3, (LPARAM)(w - (int)(w * 0.84) - S(4)));
+    if (w < S(120)) return;
+    /* 5 列：文件 / 威胁名称 / 来源 / 发现时间 / 处理 */
+    int w0 = (int)(w * 0.34);
+    int w1 = (int)(w * 0.21);
+    int w2 = (int)(w * 0.10);
+    int w3 = (int)(w * 0.13);
+    int w4 = w - w0 - w1 - w2 - w3 - S(4);
+    if (w4 < S(70)) { w4 = S(70); w1 = w - w0 - w2 - w3 - w4 - S(4); if (w1 < S(90)) w1 = S(90); }
+    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 0, (LPARAM)w0);
+    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 1, (LPARAM)w1);
+    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 2, (LPARAM)w2);
+    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 3, (LPARAM)w3);
+    SendMessageW(g_hList, LVM_SETCOLUMNWIDTH, 4, (LPARAM)w4);
 }
 
-void AddThreatRow(const ThreatItem& t)
+static int CALLBACK ThreatSortProc(LPARAM l1, LPARAM l2, LPARAM)
+{
+    int i1 = (int)l1, i2 = (int)l2;
+    if (i1 < 0 || i1 >= (int)g_threats.size()) return 0;
+    if (i2 < 0 || i2 >= (int)g_threats.size()) return 0;
+    const ThreatItem& a = g_threats[i1];
+    const ThreatItem& b = g_threats[i2];
+    const std::wstring* pa = &a.file;
+    const std::wstring* pb = &b.file;
+    if (g_sortCol == 1)      { pa = &a.name;    pb = &b.name; }
+    else if (g_sortCol == 2) { pa = &a.src;     pb = &b.src; }
+    else if (g_sortCol == 3) { pa = &a.foundAt; pb = &b.foundAt; }
+    else if (g_sortCol == 4) { pa = &a.action;  pb = &b.action; }
+    int c = _wcsicmp(pa->c_str(), pb->c_str());
+    if (c == 0) c = (i1 < i2) ? -1 : ((i1 > i2) ? 1 : 0);   /* 同值按下标定序，避免抖动 */
+    return g_sortAsc ? c : -c;
+}
+
+static void ApplyThreatSort()
+{
+    if (!g_hList || g_sortCol < 0) return;
+    SendMessageW(g_hList, LVM_SORTITEMSEX, 0, (LPARAM)ThreatSortProc);
+}
+
+void AddThreatRow(const ThreatItem& t, int dataIndex)
 {
     if (!g_hList) return;
+    if (!ThreatMatchFilter(t)) { RefreshThreatSummary(); return; }   /* 当前筛选下不显示 */
     LVITEMW it;
     ZeroMemory(&it, sizeof(it));
-    it.mask = LVIF_TEXT;
+    it.mask = LVIF_TEXT | LVIF_PARAM;
     it.iItem = GetThreatRowCount();
     it.iSubItem = 0;
     it.pszText = (LPWSTR)t.file.c_str();
+    it.lParam = (LPARAM)dataIndex;              /* 数据身份，不是行号 */
     int row = (int)SendMessageW(g_hList, LVM_INSERTITEMW, 0, (LPARAM)&it);
+    if (row < 0) return;
     ListView_SetItemText(g_hList, row, 1, (LPWSTR)t.name.c_str());
     std::wstring src = t.src.empty() ? std::wstring(LS(L"扫描", L"Scan")) : t.src;
     ListView_SetItemText(g_hList, row, 2, (LPWSTR)src.c_str());
-    ListView_SetItemText(g_hList, row, 3, (LPWSTR)LS(L"待处理", L"Pending"));
-    SendMessageW(g_hList, LVM_ENSUREVISIBLE, (WPARAM)row, FALSE);
+    ListView_SetItemText(g_hList, row, 3, (LPWSTR)t.foundAt.c_str());
+    ListView_SetItemText(g_hList, row, 4, (LPWSTR)(t.action.empty()
+        ? LS(L"待处理", L"Pending") : t.action.c_str()));
+    if (g_sortCol >= 0) ApplyThreatSort();
+    else if (!g_threatBatch) SendMessageW(g_hList, LVM_ENSUREVISIBLE, (WPARAM)row, FALSE);
+    RefreshThreatSummary();
 }
 
-void UpdateThreatAction(int row, const std::wstring& action)
+void UpdateThreatAction(int dataIndex, const std::wstring& action)
 {
     if (!g_hList) return;
-    ListView_SetItemText(g_hList, row, 3, (LPWSTR)action.c_str());
+    if (g_threatBatch) return;                  /* 批量：最后统一重建，别逐条刷 */
+    int r = ListRowOfThreat(dataIndex);
+    if (r >= 0)
+    {
+        ListView_SetItemText(g_hList, r, 4, (LPWSTR)action.c_str());
+        /* 正在按"只看待处理"看的人，处理完这一条就应该让它消失 */
+        if (g_threatFilter != 0)
+        {
+            int idx = ThreatDataIndex(r);
+            if (idx >= 0 && !ThreatMatchFilter(g_threats[idx]))
+                SendMessageW(g_hList, LVM_DELETEITEM, (WPARAM)r, 0);
+        }
+        RefreshThreatSummary();
+    }
+    else RebuildThreatListInt();
 }
 
 /* 6.5：静默启动期间实时监控已经抓到的威胁只进了 g_threats，没有列表可写；
-   主界面一建好就把它们按原顺序补进查杀列表（来源列仍然是"实时监控"）。 */
-static void RebuildThreatList()
+   主界面一建好就把它们按原顺序补进查杀列表（来源列仍然是"实时监控"）。
+   7.5：同时作为筛选/排序变化后的统一重建入口。 */
+static void RebuildThreatListInt()
 {
     if (!g_hList) return;
     SendMessageW(g_hList, LVM_DELETEALLITEMS, 0, 0);
     size_t i;
     for (i = 0; i < g_threats.size(); i++)
+        AddThreatRow(g_threats[i], (int)i);
+    RefreshThreatSummary();
+}
+
+void RebuildThreatList() { RebuildThreatListInt(); }
+
+/* 汇总条 + 空态提示（7.5） */
+void RefreshThreatSummary()
+{
+    int total = (int)g_threats.size();
+    int pending = 0;
+    size_t i;
+    for (i = 0; i < g_threats.size(); i++)
+        if (ThreatPending(g_threats[i])) pending++;
+
+    std::wstring s;
+    if (g_scan.running && g_scan.mode != 5)
+        s = LS(L"扫描中 · 已扫描 ", L"Scanning - files ")
+            + WInt(g_scan.scannedFiles) + LS(L" 个 · 命中 ", L" - found ") + WInt(total);
+    else
+        s = LSW(L"共 ", L"Total ") + WInt(total) + LSW(L" 项 · 待处理 ", L" - pending ") + WInt(pending);
+
+    /* 汇总：底图模式看不到状态栏，所以同时写一个标签控件；状态栏那一段给非底图模式留着 */
+    std::wstring sum = LSW(L"共 ", L"Total ") + WInt(total) +
+                       LSW(L" 项 · 待处理 ", L" - pending ") + WInt(pending);
+    if (g_threatFilter != 0)
+        sum += LSW(L" · 已隐藏 ", L" - hidden ") +
+               WInt(total - (int)SendMessageW(g_hList, LVM_GETITEMCOUNT, 0, 0));
+    if (g_hSumInfo) SetWindowTextW(g_hSumInfo, sum.c_str());
+
+    const wchar_t* fl[3] = { LS(L"全部", L"All"), LS(L"待处理", L"Pending"), LS(L"已处理", L"Handled") };
+    if (g_threatFilter < 0 || g_threatFilter > 2) g_threatFilter = 0;
+    s += LSW(L" · 筛选：", L" - filter: ") + fl[g_threatFilter];
+    if (g_sortCol >= 0 && g_sortCol <= 4)
     {
-        g_threats[i].row = (int)i;
-        AddThreatRow(g_threats[i]);
-        if (!g_threats[i].action.empty())
-            ListView_SetItemText(g_hList, (int)i, 3, (LPWSTR)g_threats[i].action.c_str());
+        const wchar_t* cn[5] = { LS(L"文件", L"File"), LS(L"威胁", L"Threat"), LS(L"来源", L"Source"),
+                                 LS(L"时间", L"Time"), LS(L"处理", L"Action") };
+        s += LSW(L" · 排序：", L" - sort: ") + cn[g_sortCol] + (g_sortAsc ? L" ↑" : L" ↓");
+    }
+    SetStatusPart(1, s);
+
+    if (g_hFltBtn)
+        SetWindowTextW(g_hFltBtn, (LSW(L"筛选：", L"Filter: ") + fl[g_threatFilter]).c_str());
+    if (g_hTreatBtn)
+    {
+        std::wstring tb = LSW(L"一键隔离待处理", L"Quarantine pending");
+        if (pending > 0) tb += L" (" + WInt(pending) + L")";
+        SetWindowTextW(g_hTreatBtn, tb.c_str());
+        EnableWindow(g_hTreatBtn, pending > 0);
+    }
+    if (g_hEmpty)
+    {
+        /* 只看"有没有可显示项"：子页签状态由 EmptyHintAllowed() 另外管 */
+        bool show = (GetThreatRowCount() == 0) && !g_scan.running && EmptyHintAllowed();
+        if (show)
+        {
+            /* 两种空态用不同文案：真没结果 vs 被筛选挡住了 */
+            SetWindowTextW(g_hEmpty, g_threats.empty()
+                ? LS(L"还没有查杀结果 · 点上方「我的电脑」开始全盘扫描",
+                     L"No results yet - click \"My Computer\" to start a full scan")
+                : LS(L"当前筛选下没有可显示项 · 把「筛选」切回「全部」即可看到所有结果",
+                     L"Nothing matches the current filter - switch the filter back to All"));
+        }
+        /* 位置直接跟着列表控件的实际矩形走，不再依赖两套布局函数的推算 */
+        if (show && g_hList && IsWindowVisible(g_hList))
+        {
+            RECT lr;
+            GetWindowRect(g_hList, &lr);
+            MapWindowPoints(NULL, GetParent(g_hEmpty), (POINT*)&lr, 2);
+            int hh = S(40);
+            int top = lr.top + ((lr.bottom - lr.top) / 2) - (hh / 2);
+            MoveWindow(g_hEmpty, lr.left + S(2), top, (lr.right - lr.left) - S(4), hh, TRUE);
+        }
+        ShowWindow(g_hEmpty, show ? SW_SHOW : SW_HIDE);
+        if (show)
+        {
+            SetWindowPos(g_hEmpty, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            InvalidateRect(g_hEmpty, NULL, TRUE);
+            UpdateWindow(g_hEmpty);
+        }
     }
 }
 
-/* 处理单条威胁：1 = 隔离，2 = 删除 */
-static void ApplyOneThreat(HWND h, int row, int act)
+/* 处理单条威胁：1 = 隔离，2 = 删除，3 = 排除。参数是 g_threats 的数据下标，
+   不是列表行号（7.5 起两者不再相等）。 */
+static void ApplyOneThreat(HWND h, int idx, int act)
 {
-    if (row < 0 || row >= (int)g_threats.size()) return;
-    std::wstring f = g_threats[row].file;
+    if (idx < 0 || idx >= (int)g_threats.size()) return;
+    std::wstring f = g_threats[idx].file;
     std::wstring out;
     if (act == 1)
     {
         std::wstring err;
-        if (QuarantineFile(f, g_threats[row].name, err)) out = LS(L"已隔离", L"Quarantined");
+        if (QuarantineFile(f, g_threats[idx].name, err)) out = LS(L"已隔离", L"Quarantined");
         else out = LSW(L"隔离失败：", L"Quarantine failed: ") + err;
     }
     else if (act == 2)
@@ -904,31 +1127,172 @@ static void ApplyOneThreat(HWND h, int row, int act)
     }
     else out = LS(L"未处理", L"Ignored");
 
-    g_threats[row].action = out;
-    UpdateThreatAction(row, out);
+    g_threats[idx].action = out;
+    UpdateThreatAction(idx, out);
     LogLine(LS(L"[处理] ", L"[Action] ") +
-            (g_threats[row].src.empty() ? std::wstring(LS(L"扫描 ", L"Scan ")) : (g_threats[row].src + L" ")) +
+            (g_threats[idx].src.empty() ? std::wstring(LS(L"扫描 ", L"Scan ")) : (g_threats[idx].src + L" ")) +
             f + L" -> " + out);
-    if (g_hStatus) SetStatusPart(1, LSW(L"已完成 ", L"Done: ") + out);
+    if (g_threatBatch) return;                /* 批量：最后统一刷新一次，别逐条重画 */
+    if (g_hStatus) SetStatusTransient(LSW(L"已完成 ", L"Done: ") + out);
     InvalidateRect(h, NULL, FALSE);
     TrayApplyState(false);      /* 7.3：处置完一条，若已无待处理项就回到绿色 */
 }
 
-/* 点清单某一条 -> 弹出该文件的处理对话框（隔离 / 删除 / 忽略 / 排除此文件） */
-static void ShowThreatDialogForRow(HWND h, int row)
+/* 收集列表里所有选中项的数据下标（7.5：多选批量） */
+static void CollectSelectedThreats(std::vector<int>& out)
 {
+    out.clear();
+    if (!g_hList) return;
+    int r = -1;
+    for (;;)
+    {
+        r = (int)SendMessageW(g_hList, LVM_GETNEXTITEM, (WPARAM)r, LVNI_SELECTED);
+        if (r < 0) break;
+        int idx = ThreatDataIndex(r);
+        if (idx >= 0) out.push_back(idx);
+    }
+}
+
+/* 批量处置：按数据下标逐条走同一条处理路径，最后统一重建列表 */
+static void ApplyBatchThreats(HWND h, const std::vector<int>& idxs, int act)
+{
+    if (idxs.empty()) return;
+    g_threatBatch = true;
+    size_t i;
+    for (i = 0; i < idxs.size(); i++)
+        ApplyOneThreat(h, idxs[i], act);
+    g_threatBatch = false;
+    RebuildThreatListInt();
+    std::wstring what = (act == 1) ? LS(L"隔离", L"quarantine")
+                     : ((act == 2) ? LS(L"删除", L"delete") : LS(L"忽略", L"ignore"));
+    LogLine(LS(L"[批量] 已对 ", L"[Batch] ") + WInt((int)idxs.size()) + LS(L" 项执行：", L" items: ") + what);
+    SetStatusTransient(LSW(L"批量完成 ", L"Batch: ") + what + L" " + WInt((int)idxs.size()));
+    InvalidateRect(h, NULL, FALSE);
+    RefreshInfoPanel();
+    TrayApplyState(false);
+}
+
+/* 一键处置：把所有待处理项一次性隔离（7.5 汇总条右侧的按钮） */
+static void TreatAllPending(HWND h)
+{
+    std::vector<int> idxs;
+    size_t i;
+    for (i = 0; i < g_threats.size(); i++)
+        if (ThreatPending(g_threats[i])) idxs.push_back((int)i);
+    if (idxs.empty())
+    {
+        ShowNotice(h, LS(L"没有待处理项", L"Nothing pending"),
+                   LS(L"查杀结果里已经没有待处理的威胁了。", L"No pending threats left in the results."), false);
+        return;
+    }
+    std::wstring body = LSW(L"将隔离 ", L"Quarantine ") + WInt((int)idxs.size()) +
+                        LS(L" 个待处理文件。\r\n\r\n", L" pending files.\r\n\r\n")
+                        + LS(L"· 文件会被移动到隔离区，可以随时还原\r\n"
+                             L"· 正在被占用的文件会隔离失败并保留在列表里\r\n"
+                             L"· 病毒库、排除清单都不受影响",
+                             L"· files are moved to quarantine and can be restored\r\n"
+                             L"· locked files fail and stay in the list\r\n"
+                             L"· the database and exclusions are untouched");
+    if (!ShowConfirm(h, LS(L"一键处置", L"Handle all pending"), body,
+                     LS(L"全部隔离", L"Quarantine all"), LS(L"取消", L"Cancel")))
+        return;
+    ApplyBatchThreats(h, idxs, 1);
+}
+
+/* 点清单某一条 -> 弹出该文件的处理对话框（隔离 / 删除 / 忽略 / 排除此文件） */
+static void ShowThreatDialogForIndex(HWND h, int idx)
+{
+    int row = idx;
     if (row < 0 || row >= (int)g_threats.size()) return;
     std::wstring body = LS(L"威胁名称：", L"Threat: ") + g_threats[row].name +
                         LS(L"\n特征家族：", L"\nFamily: ") + ThreatFamily(g_threats[row].name) +
                         LS(L"\n病毒类型：", L"\nType: ") + ThreatKindCn(g_threats[row].name) +
                         LS(L"\n发现来源：", L"\nSource: ") +
                         (g_threats[row].src.empty() ? std::wstring(LS(L"扫描", L"Scan")) : g_threats[row].src) +
+                        LS(L"\n发现时间：", L"\nFound: ") +
+                        (g_threats[row].foundAt.empty() ? std::wstring(LS(L"未知", L"unknown")) : g_threats[row].foundAt) +
                         LS(L"\n\n文件路径：", L"\n\nFile: ") + g_threats[row].file +
                         LS(L"\n\n当前状态：", L"\n\nStatus: ") +
                         (g_threats[row].action.empty() ? LSW(L"待处理", L"Pending")
                                                        : g_threats[row].action);
     int act = AskThreatAction(h, body);
     if (act == 1 || act == 2 || act == 3) ApplyOneThreat(h, row, act);
+}
+
+/* CSV 导出（7.5）：UTF-8 带 BOM，Excel 直接双击不乱码 */
+void ExportThreatsCsv(HWND owner)
+{
+    if (g_threats.empty())
+    {
+        ShowNotice(owner, LS(L"没有可导出的结果", L"Nothing to export"),
+                   LS(L"查杀结果为空，先跑一次扫描。", L"The result list is empty. Run a scan first."), false);
+        return;
+    }
+    wchar_t path[MAX_PATH];
+    ZeroMemory(path, sizeof(path));
+    wsprintfW(path, L"ClamAVGuard-结果-%s.csv", NowString(L"%Y%m%d-%H%M%S").c_str());
+
+    /* 调试开关：CLAMV_CSV_TEST=<全路径> 直接写这个文件，跳过另存为对话框（离屏核对 CSV 用） */
+    bool csvAuto = false;
+    {
+        wchar_t dbg[MAX_PATH];
+        DWORD n = GetEnvironmentVariableW(L"CLAMV_CSV_TEST", dbg, MAX_PATH);
+        if (n > 0 && n < MAX_PATH) { lstrcpynW(path, dbg, MAX_PATH); csvAuto = true; }
+    }
+
+    if (!csvAuto)
+    {
+        OPENFILENAMEW ofn;
+        ZeroMemory(&ofn, sizeof(ofn));
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = owner;
+        ofn.lpstrFilter = L"CSV (逗号分隔)(*.csv)\0*.csv\0所有文件(*.*)\0*.*\0";
+        ofn.lpstrFile = path;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrDefExt = L"csv";
+        ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if (!GetSaveFileNameW(&ofn)) return;
+    }
+
+    std::wstring csv;
+    csv += LS(L"文件,威胁名称,来源,发现时间,处理\r\n", L"File,Threat name,Source,Found,Action\r\n");
+    size_t i;
+    for (i = 0; i < g_threats.size(); i++)
+    {
+        const ThreatItem& t = g_threats[i];
+        std::wstring a = ThreatPending(t) ? std::wstring(LS(L"待处理", L"Pending")) : t.action;
+        std::wstring src = t.src.empty() ? std::wstring(LS(L"扫描", L"Scan")) : t.src;
+        const std::wstring* cells[5] = { &t.file, &t.name, &src, &t.foundAt, &a };
+        for (int c = 0; c < 5; c++)
+        {
+            std::wstring v = *cells[c];
+            /* 逗号/引号/换行一律放进引号里，内部引号翻倍，换行换成空格 */
+            std::wstring q;
+            for (size_t k = 0; k < v.size(); k++)
+            {
+                wchar_t ch = v[k];
+                if (ch == L'\r' || ch == L'\n' || ch == L'\t') ch = L' ';
+                if (ch == L'"') { q += L'"'; q += L'"'; }
+                else q += ch;
+            }
+            csv += L"\"";
+            csv += q;
+            csv += L"\"";
+            if (c < 4) csv += L",";
+        }
+        csv += L"\r\n";
+    }
+    if (WriteTextFileW(path, csv))
+    {
+        LogLine(LS(L"[导出] 查杀结果已导出 ", L"[Export] results exported to ") + std::wstring(path));
+        SetStatusTransient(LSW(L"已导出 ", L"Exported ") + WInt((int)g_threats.size()) + LS(L" 项", L" items"));
+        ShowNotice(owner, LS(L"导出完成", L"Export finished"),
+                   LSW(L"已导出 ", L"Exported ") + WInt((int)g_threats.size()) + LS(L" 项到：\r\n", L" items to:\r\n") + std::wstring(path),
+                   false);
+    }
+    else
+        ShowNotice(owner, LS(L"导出失败", L"Export failed"),
+                   LSW(L"无法写入：", L"Cannot write: ") + path + L"\r\n" + Win32ErrText(GetLastError()), true);
 }
 
 /* ==================================================================
@@ -940,9 +1304,15 @@ static void BuildMenu(HWND h)
 
     HMENU mFile = CreatePopupMenu();
     AppendMenuW(mFile, MF_STRING, IDM_SCAN_FILE, LS(L"扫描文件(&F)…\tCtrl+O", L"&Scan File...\tCtrl+O"));
+    AppendMenuW(mFile, MF_STRING, IDM_EXPORT_CSV, LS(L"导出查杀结果为 CSV(&E)…", L"&Export results to CSV..."));
     AppendMenuW(mFile, MF_SEPARATOR, 0, NULL);
     AppendMenuW(mFile, MF_STRING, IDM_EXIT, LS(L"退出(&X)", L"E&xit"));
     AppendMenuW(mb, MF_POPUP | MF_STRING, (UINT_PTR)mFile, LS(L"文件(&F)", L"&File"));
+
+    HMENU mFilter = CreatePopupMenu();
+    AppendMenuW(mFilter, MF_STRING, IDM_FLT_ALL, LS(L"全部结果", L"All results"));
+    AppendMenuW(mFilter, MF_STRING, IDM_FLT_PENDING, LS(L"只看待处理", L"Pending only"));
+    AppendMenuW(mFilter, MF_STRING, IDM_FLT_DONE, LS(L"只看已处理", L"Handled only"));
 
     HMENU mScan = CreatePopupMenu();
     AppendMenuW(mScan, MF_STRING, IDM_SCAN_QUICK, LS(L"快速扫描(&Q)\tF5", L"&Quick Scan\tF5"));
@@ -960,32 +1330,45 @@ static void BuildMenu(HWND h)
     AppendMenuW(mUpd, MF_STRING, IDM_UPD_OPENDB, LS(L"打开病毒库目录", L"Open database folder"));
     AppendMenuW(mb, MF_POPUP | MF_STRING, (UINT_PTR)mUpd, LS(L"更新(&U)", L"&Update"));
 
-    HMENU mQ = CreatePopupMenu();
-    AppendMenuW(mQ, MF_STRING, IDM_QUAR_OPEN, LS(L"打开隔离区(&Q)…", L"&Open Quarantine..."));
-    AppendMenuW(mQ, MF_STRING, IDM_QUAR_CLEAR, LS(L"清空隔离区", L"&Clear Quarantine"));
-    AppendMenuW(mb, MF_POPUP | MF_STRING, (UINT_PTR)mQ, LS(L"隔离区(&Q)", L"&Quarantine"));
-
+    /* 7.5.2：顶级菜单 6 → 5，隔离区并入「工具」，页签收起后它的入口只剩这里 */
     HMENU mTool = CreatePopupMenu();
+    /* 7.6.4：选项设置紧跟在引擎管理器下面 —— 两者都是"改程序/改引擎本身"的入口，
+       放在一起比散在菜单中段更好找 */
     AppendMenuW(mTool, MF_STRING, IDM_ENGINE_MGR, LS(L"引擎管理器(&E)…", L"&Engine manager..."));
-    AppendMenuW(mTool, MF_SEPARATOR, 0, NULL);
     AppendMenuW(mTool, MF_STRING, IDM_TOOL_SETTINGS, LS(L"选项设置(&O)…", L"&Options..."));
+    AppendMenuW(mTool, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(mTool, MF_STRING, IDM_QUAR_OPEN, LS(L"打开隔离区(&Q)…", L"Open &Quarantine..."));
+    AppendMenuW(mTool, MF_STRING, IDM_QUAR_CLEAR, LS(L"清空隔离区", L"Clear Quarantine"));
+    AppendMenuW(mTool, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(mTool, MF_POPUP | MF_STRING, (UINT_PTR)mFilter, LS(L"查杀结果筛选(&F)", L"&Result filter"));
+    AppendMenuW(mTool, MF_STRING, IDM_EXPORT_CSV, LS(L"导出查杀结果(&X)…", L"E&xport results..."));
+    AppendMenuW(mTool, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(mTool, MF_STRING, IDM_TOOL_VIEWLOG, LS(L"查看今日日志(&L)", L"View &today's log"));
     AppendMenuW(mTool, MF_STRING, IDM_TOOL_OPENLOG, LS(L"打开日志目录", L"Open log folder"));
-    AppendMenuW(mTool, MF_STRING, IDM_TOOL_CLEARLOG, LS(L"清空日志窗口", L"Clear log window"));
     AppendMenuW(mb, MF_POPUP | MF_STRING, (UINT_PTR)mTool, LS(L"工具(&T)", L"&Tools"));
 
     HMENU mHelp = CreatePopupMenu();
     AppendMenuW(mHelp, MF_STRING, IDM_HELP_ABOUT, LS(L"关于(&A)", L"&About"));
     AppendMenuW(mb, MF_POPUP | MF_STRING, (UINT_PTR)mHelp, LS(L"帮助(&H)", L"&Help"));
 
+    /* 7.6.2：底图模式不要系统菜单条（菜单本来就画在底图上），这里也绝不能 SetMenu。
+       实测：对这个 WS_POPUP 窗口调 SetMenu，会让窗口在 WM_CREATE 里就提前显示 ——
+       首帧还没合成，屏幕上先出现一块空窗，正是"启动白屏/拖影"的根源。
+       菜单对象照样建好挂在 g_hMenuBar 上，自绘菜单条弹出下拉用的还是它。 */
+    if (g_uiBmp)
+    {
+        g_hMenuBar = mb;
+        return;
+    }
+
     SetMenu(h, mb);
     g_hMenuBar = mb;
-    if (g_uiBmp) SetMenu(h, NULL);
 }
 
 /* 底图模式：自绘菜单条点击后弹出对应下拉菜单 */
 static void PopupMenuAt(HWND h, int idx, int cx, int cy)
 {
-    if (!g_hMenuBar || idx < 0 || idx > 5) return;
+    if (!g_hMenuBar || idx < 0 || idx > 4) return;
     HMENU sub = GetSubMenu(g_hMenuBar, idx);
     if (!sub) return;
     POINT pt;
@@ -1096,8 +1479,13 @@ static int  TrayCalcState();
 static HICON TrayIconForState(int st);
 static std::wstring TrayTipForState(int st);
 static DWORD g_trayRtfail = 0;   /* 实时防护启动失败的 tick（>0 表示确实起不来，别显示绿） */
+static DWORD g_trayWantTick = 0; /* 什么时候发现"已开启但还没起来"，用来判断启动超时 */
+static int   g_trayPrevEnabled = -1;
+static DWORD g_trayVerifyAt = 0; /* 状态刚变过，稍后再刷一次，防资源管理器把图标缓存住 */
+static int   g_trayRetry = 0;    /* 已开启却迟迟没起来时，自己补救的次数（最多 2 次） */
 static HWND g_trayHwnd = NULL;
 static int  g_trayState = -1;            /* 0=原色 1=绿 2=红 */
+static int  g_trayTipActive = -1;        /* 7.4：上次 tooltip 里"是否真在跑"的记录 */
 static DWORD g_trayAlertUntil = 0;       /* 命中后至少保持红色到这个 tick */
 
 static void TrayAdd(HWND h)
@@ -1162,6 +1550,8 @@ static int TrayPendingThreats()
     int n = 0;
     for (size_t i = 0; i < g_threats.size(); i++)
         if (g_threats[i].action.empty()) n++;
+    /* 联调：CLAMV_TRAY_FAKE=1 假装有一条待处理威胁，用来验证红色（不必真放毒） */
+    if (GetEnvironmentVariableW(L"CLAMV_TRAY_FAKE", NULL, 0) > 0) n++;
     return n;
 }
 
@@ -1172,15 +1562,40 @@ static int TrayCalcState()
     DWORD fn = GetEnvironmentVariableW(L"CLAMV_TRAY_FORCE", fb, 8);
     if (fn > 0 && fn < 8) return (int)wcstol(fb, NULL, 10);
 
+    /* 频繁开关时最容易出错的地方：上一轮"启动失败"的标记如果不随开关一起清，
+       用户再点一次开启就会一直是蓝的。所以只要开关状态变了，标记一律清掉重来 */
+    int en = g_cfg.rtEnabled ? 1 : 0;
+    if (en != g_trayPrevEnabled)
+    {
+        g_trayPrevEnabled = en;
+        g_trayRtfail = 0;
+        g_trayWantTick = 0;
+        g_trayRetry = 0;
+    }
+
+    /* 红色优先于一切：不管是实时命中还是手工扫描，只要清单里还有没处理的项，
+       图标就必须是红的——否则用户扫出一堆病毒，抬头却看到"一切正常"的绿盾。 */
+    if (TrayPendingThreats() > 0) return 2;
+    if (g_trayAlertUntil && (long)(GetTickCount() - g_trayAlertUntil) < 0) return 2;
+
     if (!RtIsActive())
     {
         /* 用户把实时防护打开了，但 clamd 载库要十几秒 —— 这段"启动中"按已开启算绿色，
            否则点了开启图标不动，看着就像没生效；真起不来（收到启动失败）才回蓝 */
-        if (g_cfg.rtEnabled && !g_trayRtfail) return 1;
-        return 0;
+        if (!en || g_trayRtfail) return 0;
+        if (!g_trayWantTick)
+        {
+            g_trayWantTick = GetTickCount();
+            if (!g_trayWantTick) g_trayWantTick = 1;
+        }
+        /* 90 秒还没起来又没报错（线程卡住 / 被别的进程抢了端口），按失败处理，
+           免得一直绿着骗人 */
+        if ((DWORD)(GetTickCount() - g_trayWantTick) > 90000) return 0;
+        return 1;
     }
-    if (TrayPendingThreats() > 0) return 2;           /* 还有没处理的 → 红 */
-    if (g_trayAlertUntil && (long)(GetTickCount() - g_trayAlertUntil) < 0) return 2;
+
+    g_trayWantTick = 0;
+    g_trayRtfail = 0;
     return 1;                                         /* 正常防护 → 绿 */
 }
 
@@ -1213,7 +1628,11 @@ static std::wstring TrayTipForState(int st)
 static void TrayApplyState(bool force)
 {
     int st = TrayCalcState();
-    if (!force && st == g_trayState) return;
+    /* 7.4：状态没变但"防护从启动中变成了真在跑"，tooltip 也要跟着改，
+       否则鼠标悬停一直显示"正在启动…"，用户会以为卡住了 */
+    int act = RtIsActive() ? 1 : 0;
+    bool tipDirty = (st == 1 && act != g_trayTipActive);
+    if (!force && st == g_trayState && !tipDirty) return;
     if (st != g_trayState)
         LogLine(LSW(L"[托盘] 状态 ", L"[Tray] state ") + WInt(g_trayState) + L" -> " + WInt(st) +
                 LSW(L"（防护=", L" (rt=") + WInt(RtIsActive() ? 1 : 0) +
@@ -1231,7 +1650,24 @@ static void TrayApplyState(bool force)
     nid.hIcon = TrayIconForState(st);
     if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
     lstrcpynW(nid.szTip, TrayTipForState(st).c_str(), 127);
-    Shell_NotifyIconW(NIM_MODIFY, &nid);
+    if (!Shell_NotifyIconW(NIM_MODIFY, &nid))
+    {
+        /* 资源管理器忙 / 托盘被重建过：MODIFY 会失败，图标就停在旧的那张。
+           这里删掉重加一次，保证最终看到的一定是当前状态 */
+        LogLine(LSW(L"[托盘] NIM_MODIFY 失败，改为重建图标（状态=", L"[Tray] NIM_MODIFY failed, re-adding (state=") +
+                WInt(st) + L")");
+        NOTIFYICONDATAW del;
+        ZeroMemory(&del, sizeof(del));
+        del.cbSize = sizeof(del);
+        del.hWnd = g_trayHwnd;
+        del.uID = 1;
+        Shell_NotifyIconW(NIM_DELETE, &del);
+        nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        nid.uCallbackMessage = WM_APP_TRAY;
+        g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &nid) != 0);
+    }
+    g_trayTipActive = act;
+    if (!force) g_trayVerifyAt = GetTickCount() + 2000;   /* 2 秒后再刷一次，压掉图标缓存 */
 }
 
 /* 实时防护命中：立刻转红，自动处置的情况下也保持 3 分钟，避免一闪而过 */
@@ -1244,10 +1680,15 @@ static void TrayNotifyThreat()
 static HDC     g_preDC = NULL;static HBITMAP g_preBmp = NULL;
 static int     g_preW = 0, g_preH = 0;
 
+/* 7.6.2 首帧可观测：g_bootTick 在 WinMain 入口取，首帧真正画完时算差值写日志。
+   有了这条数字，"启动快不快"就不用靠肉眼猜，版本之间也能直接对比。 */
+static DWORD   g_bootTick = 0;
+static bool    g_firstFrameDone = false;
+
 static void PrewarmUI(HWND h);   /* 先声明：唤出前先把完整首帧画出 */
 static void RepaintAll(HWND h);  /* 先声明：唤出后统一做"整窗真重绘" */
+static void BlitPreFrame(HWND h);/* 先声明：把首帧快照贴到窗口表面（隐藏态执行） */
 static void FlushLogRing(HWND h);/* 先声明：把静默期攒下的日志灌进日志框 */
-static void RebuildThreatList(); /* 先声明：把静默期攒下的威胁条目补进列表 */
 
 /* ------------------------------------------------------------------
    6.5：主界面按需创建
@@ -1266,40 +1707,99 @@ static void ShowMainWindow()
     g_userShown = true;
     HWND h = g_hMain;
 
-    /* 首帧预热：底图 + 全部子控件（文字/表头/状态栏）一次合成 */
-    if (g_uiBmp && !g_preDC) PrewarmUI(h);
-    ShowWindow(h, SW_SHOW);
-    ShowWindow(h, SW_RESTORE);
-    SetForegroundWindow(h);
+    /* 第一次显示与之后的"从托盘再叫出来"是两件事，这里用自己记的标记区分，
+       不去问 IsWindowVisible —— 建窗过程中系统/接口可能已经把这个窗口标成可见
+       （实测 SetMenu、SetWindowRgn 这类调用都可能提前触发），
+       拿它做判断会让"先画后显"整段被跳过。 */
+    static bool s_firstShow = true;
+    bool firstShow = s_firstShow;
+    s_firstShow = false;
+
+    if (firstShow)
+    {
+        /* 兜底：不管前面谁把它弄显示了，这里先收回去，保证接下来是"藏着重画" */
+        if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
+
+        /* 首帧预热：底图 + 全部子控件（文字/表头/状态栏）一次合成到内存位图 */
+        if (g_uiBmp && !g_preDC) PrewarmUI(h);
+
+        /* 7.6.2 的关键顺序：窗口还藏着的时候，把首帧快照直接贴到窗口表面。
+           先画、后显示，而不是"先显示、等 WM_PAINT"：
+           - 不会出现一块白底（窗口已显示、WM_PAINT 还没到的那一两帧）；
+           - 也不会带出窗口原来位置上的桌面内容（拖影/残影）。
+           SetWindowRgn 同时改成不立即重绘（见 ApplyMainRoundRgn）。 */
+        if (g_preDC) BlitPreFrame(h);
+
+        ShowWindow(h, SW_SHOW);
+        SetForegroundWindow(h);
+        UpdateWindow(h);          /* 同步把这一帧刷出去，不等消息循环 */
+
+        if (g_bootTick)
+            LogLine(LSW(L"[窗口] 首次显示完成 ", L"[Window] first show done ")
+                    + WInt((int)(GetTickCount() - g_bootTick)) + L" ms");
+    }
+    else
+    {
+        /* 再次唤出：最小化了才 RESTORE。对普通窗口调 SW_RESTORE 会多触发一次
+           位置/尺寸校正，正是"从托盘回来闪一下"的常见来源。 */
+        if (IsIconic(h)) ShowWindow(h, SW_RESTORE);
+        ShowWindow(h, SW_SHOW);
+        SetForegroundWindow(h);
+    }
+
     g_shownTick = GetTickCount();
     HoverForceRescan();      /* 窗口刚显示：控件矩形重新问一遍 */
-    /* 唤出就是"真重绘"的时刻：父窗与全部子控件一起作废重画，快照不完整也会被纠正 */
-    RepaintAll(h);
-    /* 一次性自愈：900ms 后再整窗校一次，补偿首帧快照可能的缺项 */
-    SetTimer(h, 13, 900, NULL);
-    LogLine(LS(L"[启动] 显示主界面（按需创建 + 整窗重绘）", L"[Startup] main window created on demand and fully repainted"));
+
+    /* 7.6.2：不再在显示后立刻整窗重绘（那等于把刚贴好的首帧再擦一遍重画，
+       重绘过程中就会露出底色）。只保留一次 900ms 后的轻量校正（不擦背景），
+       兜住极少数"快照与真实状态不一致"的情况。 */
+    if (firstShow) SetTimer(h, 13, 900, NULL);
+    LogLine(LS(L"[启动] 显示主界面（按需创建 + 首帧先画后显）", L"[Startup] main window shown (prewarmed before visible)"));
     /* 若还没有库信息，补探一次 */
     if (g_scan.engine.empty()) RefreshVersionInfoAsync();
+}
+
+/* 首帧快照 → 窗口表面。窗口此时还是隐藏的，GDI 照样能画；
+   等 ShowWindow/DWM 第一次合成时，客户区里已经是完整画面。 */
+static void BlitPreFrame(HWND h)
+{
+    if (!h || !g_preDC || !IsWindow(h)) return;
+    HDC wdc = GetDC(h);
+    if (!wdc) return;
+    BitBlt(wdc, 0, 0, g_preW, g_preH, g_preDC, 0, 0, SRCCOPY);
+    ReleaseDC(h, wdc);
+}
+
+/* 首帧成图的那一刻记一笔：从 WinMain 入口算起的总耗时写进日志。
+   "启动高效"从此是一个可比较的数字，而不是感觉。 */
+static void MarkFirstFrame()
+{
+    if (g_firstFrameDone) return;
+    g_firstFrameDone = true;
+    if (!g_bootTick) return;
+    DWORD dt = GetTickCount() - g_bootTick;
+    LogLine(LSW(L"[启动] 首帧合成完成 ", L"[Startup] first frame composed ") + WInt((int)dt) + L" ms");
 }
 
 /* ------------------------------------------------------------------ */
 static BOOL CALLBACK InvalidateChildProc(HWND c, LPARAM lp)
 {
     (void)lp;
-    InvalidateRect(c, NULL, TRUE);
+    InvalidateRect(c, NULL, FALSE);   /* 7.6.2：不擦背景，避免重绘时先露白再回填 */
     return TRUE;
 }
 
 /* 强制整窗真重绘：父窗 + 全部子控件一起作废，再同步刷出来。
    首帧快照只要有一处不对（尺寸不符、子控件当时还没就位），这一步都会纠正，
-   不会留下"窗口在、字没有"的僵死画面。 */
+   不会留下"窗口在、字没有"的僵死画面。
+   7.6.2：去掉 RDW_ERASE —— 底图会整幅覆盖客户区，先擦一遍反而会在重绘途中露底色。 */
 static void RepaintAll(HWND h)
 {
     if (!h || !IsWindow(h)) return;
-    InvalidateRect(h, NULL, TRUE);
+    InvalidateRect(h, NULL, FALSE);
     EnumChildWindows(h, InvalidateChildProc, 0);
     RedrawWindow(h, NULL, NULL,
-        RDW_INVALIDATE | RDW_ERASE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+        RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
 }
 
 /* ==================================================================
@@ -1627,6 +2127,9 @@ static RECT g_p1, g_p2, g_p3;          /* 三块白色面板 */
 static int  g_tabSel = 0;
 static int  g_subSel = 0;          /* 0=查杀结果 1=运行日志 */
 static HWND g_hSubTab[2];          /* 面板内两个子页签 */
+
+/* 空态提示只在"查杀结果"页签且没有可显示项时出现（定义位置要晚于 g_subSel） */
+static bool EmptyHintAllowed() { return g_subSel == 0; }
 
 /* 顶部页签悬停：文字由白渐变成黑，同时一道柔光从左向右掠过页签表面（循环） */
 static int   g_tabHover = -1;                  /* 当前悬停的页签下标，-1 = 没有 */
@@ -2362,6 +2865,74 @@ static void DrawSubTab(const DRAWITEMSTRUCT* d)
     SelectObject(hdc, of);
 }
 
+/* 7.5：结果区的小扁平按钮（筛选 / 一键隔离）。
+   不能复用 DrawRowButton —— 它走 CacheBlit 贴底图，位置对不上会糊。 */
+static void DrawFlatButton(const DRAWITEMSTRUCT* d)
+{
+    HDC hdc = d->hDC;
+    RECT rc = d->rcItem;
+    bool dis  = (d->itemState & ODS_DISABLED) != 0;
+    bool down = (d->itemState & ODS_SELECTED) != 0;
+    bool treat = (d->CtlID == IDC_TREAT_BTN);
+
+    /* 白底（和卡片同色），避免露出底图像素 */
+    HBRUSH wb = CreateSolidBrush(RGB(255, 255, 255));
+    FillRect(hdc, &rc, wb);
+    DeleteObject(wb);
+
+    RECT r = rc;
+    InflateRect(&r, -S(1), -S(1));
+
+    COLORREF bd, fg;
+    if (dis)
+    {
+        bd = RGB(214, 222, 232); fg = RGB(168, 178, 190);
+        HBRUSH br = CreateSolidBrush(RGB(246, 248, 251));
+        FillRect(hdc, &r, br);
+        DeleteObject(br);
+    }
+    else if (treat)
+    {
+        /* 处置类按钮：淡蓝实底，hover 加深一点 */
+        bd = RGB(150, 188, 228);
+        fg = RGB(18, 82, 152);
+        HBRUSH br = CreateSolidBrush(down ? RGB(206, 228, 248) : RGB(232, 243, 253));
+        FillRect(hdc, &r, br);
+        DeleteObject(br);
+    }
+    else
+    {
+        bd = RGB(198, 216, 235);
+        fg = RGB(60, 96, 136);
+        HBRUSH br = CreateSolidBrush(down ? RGB(236, 244, 252) : RGB(255, 255, 255));
+        FillRect(hdc, &r, br);
+        DeleteObject(br);
+    }
+
+    /* 圆角描边 */
+    {
+        int rad = S(8);
+        HPEN pen = CreatePen(PS_SOLID, 1, bd);
+        HGDIOBJ op = SelectObject(hdc, pen);
+        HGDIOBJ ob = SelectObject(hdc, GetStockObject(NULL_BRUSH));
+        RoundRect(hdc, r.left, r.top, r.right, r.bottom, rad, rad);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(pen);
+    }
+
+    wchar_t text[128];
+    GetWindowTextW(d->hwndItem, text, 128);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, fg);
+    HGDIOBJ of = SelectObject(hdc, g_fUI);
+    RECT tr = r;
+    tr.left += S(6); tr.right -= S(6);
+    DrawTextW(hdc, text, -1, &tr,
+              DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+    SelectObject(hdc, of);
+}
+
 /* 顶部页签悬停：只把文字刷成黑色，不做扫光动画（原 DrawSheenBand 已移除） */
 
 /* 标题栏两个窗口按钮的客户区矩形（与 WM_LBUTTONDOWN 里判定的热区一致） */
@@ -2726,6 +3297,19 @@ static void PaintChrome3(HDC hdc, int W, int H)
     RECT rt;
     rt.left = 0; rt.right = W; rt.top = hdrH + S(2); rt.bottom = hdrH + tabH;
     GradRect(hdc, rt, RGB(232, 244, 254), RGB(214, 234, 251));
+
+    /* 7.5.3：页签取消，这条带子只放一行"当前页"文字（与底图模式的卡片标题同一口径） */
+    {
+        HGDIOBJ ofT = SelectObject(hdc, g_fBold);
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, RGB(20, 74, 126));
+        RECT tt;
+        tt.left = S(30); tt.right = W - S(30);
+        tt.top = rt.top; tt.bottom = rt.bottom;
+        DrawTextW(hdc, LS(L"安全中心", L"Security Center"), -1, &tt,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, ofT);
+    }
 
     /* 内容区背景：加深的天蓝，让白色面板浮起来（贴近效果图） */
     RECT rc;
@@ -3401,16 +3985,17 @@ static void CacheBlit(HWND ctl, HDC hdc, const RECT& rc)
     BitBlt(hdc, rc.left, rc.top, w, h, g_cacheDC, p.x + rc.left, p.y + rc.top, SRCCOPY);
 }
 
-static const wchar_t* kMenuText[6] = { L"文件", L"扫描", L"更新", L"隔离区", L"工具", L"帮助" };
-static const wchar_t* kMenuTextEn[6] = { L"File", L"Scan", L"Update", L"Quarantine", L"Tools", L"Help" };
+static const wchar_t* kMenuText[5] = { L"文件", L"扫描", L"更新", L"工具", L"帮助" };
+static const wchar_t* kMenuTextEn[5] = { L"File", L"Scan", L"Update", L"Tools", L"Help" };
 static const wchar_t* MT(int i) { return (g_lang == LANG_EN) ? kMenuTextEn[i] : kMenuText[i]; }
-static int g_menuHitL[6] = { 0,0,0,0,0,0 };
-static int g_menuHitR[6] = { 0,0,0,0,0,0 };
+static int g_menuHitL[5] = { 0,0,0,0,0 };
+static int g_menuHitR[5] = { 0,0,0,0,0 };
 static int g_menuHot = -1;   /* 悬停中的菜单项下标，-1 = 没有 */
 
-/* 右侧插画里那枚圆形徽章（底图原本画的绿对勾）：合并成「开机自动启动 + 实时防护」的
-   双开关。两个都开 = 绿对勾；只要有一个没开 = 红叉（细节看悬停提示）。
-   点一下两个一起翻：没全开就全开，全开就全关。悬停时左侧浮出三行提示。 */
+/* 右侧插画里那枚圆形徽章（底图原本画的绿对勾）：只看「开机自动启动 + 实时防护」的合计状态。
+   两个都开 = 绿对勾；只要有一个没开 = 红叉（细节看悬停提示）。
+   7.5.2 起它只做状态指示，点击不再切换开关——开关统一收口到「设置」与托盘菜单，
+   同一个开关散落在三处最容易出现"点了没反应/状态对不上"。悬停浮出三行提示。 */
 static bool g_badgeHover = false;
 
 /* 两个联动开关是否都在开启状态（徽章外观按它取） */
@@ -3505,16 +4090,14 @@ static void DrawAutoBadge(HDC hdc)
         SkinDrawStretch(hdc, BadgeAllOn() ? SKIN_LIFT_BADGE_ON : SKIN_LIFT_BADGE_OFF, er);
     }
 
-    /* 悬停提示：徽章同时管两个开关，所以分三行——状态两行 + 点击后果一行 */
+    /* 悬停提示：7.5.2 起徽章只做状态指示，不再点击切换，第三行改成指路 */
     const wchar_t* l1 = g_cfg.autoStart
         ? LS(L"开机自启：已开启", L"Start with Windows: ON")
         : LS(L"开机自启：已关闭", L"Start with Windows: OFF");
     const wchar_t* l2 = g_cfg.rtEnabled
         ? LS(L"实时防护：已开启", L"Real-time protection: ON")
         : LS(L"实时防护：已关闭", L"Real-time protection: OFF");
-    const wchar_t* l3 = BadgeAllOn()
-        ? LS(L"点击：两个都关闭", L"Click: turn both OFF")
-        : LS(L"点击：两个都开启", L"Click: turn both ON");
+    const wchar_t* l3 = LS(L"开关：设置 → 自动化 / 实时防护", L"Switches: Settings > Automation / RT");
     const wchar_t* lines[3] = { l1, l2, l3 };
 
     /* 气泡只占右侧插画区：右边贴住徽章，左边不越过查杀清单的右边界，
@@ -3603,7 +4186,7 @@ static void DrawMenuText(HDC hdc)
     int y2 = DKY(142);
     int x = DK(70);
     int i;
-    for (i = 0; i < 6; i++)
+    for (i = 0; i < 5; i++)
     {
         const wchar_t* mt = MT(i);
         SIZE sz;
@@ -3637,6 +4220,11 @@ static void DrawMenuText(HDC hdc)
     }
     SelectObject(hdc, of);
 }
+
+/* 7.5.3：页签彻底取消。7.5.2 曾用 PatchTabBand 在运行时把底图上的第 2、3 个页签
+   抹掉，但"抹像素"本身就有接缝——取样带不是同一横向位置的渐变，页签右边缘的深蓝
+   描边又正好落在补丁起刀处，于是留下一条硬竖线和一片发平的色块。
+   现在改成把页签从底图里彻底重画掉（一次性、离线），运行时不再做任何像素修补。 */
 
 /* 底图模式下的整窗绘制：整幅效果图当背景，代码只写字 */
 static void PaintBitmapUI(HDC hdc, int W, int H)
@@ -3673,6 +4261,12 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
     /* 产品名 + 版本号（盾牌在底图里） */
     UIText(hdc, APP_NAME, 262, 152, 900, 252, DK(66), RGB(15, 58, 112), true, DT_LEFT);
     UIText(hdc, APP_VER, 765, 152, 1030, 252, DK(66), RGB(146, 192, 236), true, DT_LEFT);
+
+    /* 7.5.3：页签取消后，"当前在哪"由卡片内的一行标题承担。
+       底图上卡片顶边在 320、入口面板在 380，中间 60px 正好放一行 30px 的标题。
+       本函数只在底图模式（g_uiBmp）下调用，无底图时走 PaintChrome3 的极简界面。 */
+    UIText(hdc, LS(L"安全中心", L"Security Center"),
+           96, 355, 600, 399, DK(36), RGB(16, 62, 124), true, DT_LEFT);
 
     /* 右侧库信息 */
     {
@@ -3773,6 +4367,8 @@ static void PrewarmUI(HWND h)
     g_preBmp = bmp;
     g_preW = W;
     g_preH = H;
+
+    MarkFirstFrame();
 }
 
 /* 主窗圆角区域：底图四角是白的，裁掉才不露白三角。尺寸没变就不重建。
@@ -3793,7 +4389,9 @@ static void ApplyMainRoundRgn(HWND h)
     int dia = DK(36);
     if (dia < 10) dia = 10;
     HRGN rgn = CreateRoundRectRgn(0, 0, W + 1, H + 1, dia, dia);
-    if (rgn && !SetWindowRgn(h, rgn, TRUE)) DeleteObject(rgn);
+    /* 7.6.2：bRedraw 传 FALSE。原来传 TRUE，窗口还在隐藏态就触发一次重绘，
+       画的是"上一份内容/空底"，等真正显示时就会闪一下。 */
+    if (rgn && !SetWindowRgn(h, rgn, FALSE)) DeleteObject(rgn);
 }
 
 /* 底图模式下的控件布局 */
@@ -3817,41 +4415,63 @@ static void LayoutBitmap(HWND h, int W, int H)
     if (g_hLblAction) ShowWindow(g_hLblAction, SW_HIDE);
     if (g_hLblPath) ShowWindow(g_hLblPath, SW_HIDE);
 
-    /* 顶部三个标签热区，压在底图的标签形状上 */
+    /* 顶部标签热区：7.5.2 只剩第一个（安全中心） */
     {
         const int tx[3] = { 76, 347, 645 };
         const int tw[3] = { 271, 284, 284 };
         int i;
         for (i = 0; i < 3; i++)
+        {
+            if (!g_hTab[i]) continue;
             MoveWindow(g_hTab[i], DK(tx[i]), DKY(334), DK(tw[i]), DKY(90), TRUE);
+        }
     }
 
     /* 四个扫描目标：两行两列，与底图左列四个图标对齐。
-       热区比底图行大一圈（上行顶 429、下行顶 535；第一列左 134、第三列左 863）：
-       悬停时图标放大 1.1 倍需要这点余量，否则放大后的图标会被控件自身裁出平边。
+       7.5.3：页签取消后卡片顶边上提、入口面板整体上移 63（底图同步重画），
+       所以下列坐标比 7.5.2 统一减 63；入口面板与卡片的相对关系保持不变。
+       热区比底图行大一圈：悬停时图标放大 1.1 倍需要这点余量，
+       否则放大后的图标会被控件自身裁出平边。
        文字位置由 DrawRowButton 内的 ROW_TEXT_DY / ROW_TEXT_DX 补回，与底图行完全对齐。 */
-    MoveWindow(g_hBtn[1], DK(124), DKY(435), DK(376), DKY(127), TRUE);  /* 我的电脑 */
-    MoveWindow(g_hBtn[0], DK(124), DKY(541), DK(376), DKY(133), TRUE);  /* 我的文档 */
-    MoveWindow(g_hBtn[3], DK(505), DKY(435), DK(360), DKY(127), TRUE);  /* 我的内存 */
-    MoveWindow(g_hBtn[2], DK(505), DKY(541), DK(360), DKY(133), TRUE);  /* 自定义扫描 */
+    MoveWindow(g_hBtn[1], DK(124), DKY(410), DK(376), DKY(127), TRUE);  /* 我的电脑 */
+    MoveWindow(g_hBtn[0], DK(124), DKY(516), DK(376), DKY(133), TRUE);  /* 我的文档 */
+    MoveWindow(g_hBtn[3], DK(505), DKY(410), DK(360), DKY(127), TRUE);  /* 我的内存 */
+    MoveWindow(g_hBtn[2], DK(505), DKY(516), DK(360), DKY(133), TRUE);  /* 自定义扫描 */
 
     /* 大按钮：文字贴在底图玻璃按钮上 */
-    MoveWindow(g_hBig, DK(1248), DKY(490), DK(548), DKY(166), TRUE);
+    MoveWindow(g_hBig, DK(1248), DKY(465), DK(548), DKY(166), TRUE);
 
-    /* 白面板下部：子页签 + 复选框 + 列表 + 底部功能按钮 */
+    /* 白面板下部：子页签 + 复选框 + 列表 + 底部功能按钮
+       7.5.3：整行上移 63（637 起），列表顶也上移 63，高度同步增加 63，
+       底部与进度条（1092）保持不动——省下来的行高全部给了查杀结果表。 */
     {
-        MoveWindow(g_hSubTab[0], DK(62), DKY(700), DK(160), DKY(44), TRUE);
-        MoveWindow(g_hSubTab[1], DK(230), DKY(700), DK(160), DKY(44), TRUE);
+        MoveWindow(g_hSubTab[0], DK(62), DKY(675), DK(160), DKY(44), TRUE);
+
+        /* 7.5：子页签这一行右端放「汇总 + 筛选 + 一键隔离待处理」（与列表右边缘对齐） */
+        MoveWindow(g_hSumInfo,  DK(398), DKY(675), DK(346), DKY(44), TRUE);
+        MoveWindow(g_hFltBtn,   DK(756), DKY(675), DK(196), DKY(44), TRUE);
+        MoveWindow(g_hTreatBtn, DK(968), DKY(675), DK(274), DKY(44), TRUE);
 
         int cx = DK(62);
-        int cy = DKY(752);
+        int cy = DKY(727);
         int cw = DK(1180);
-        int ch = DKY(336);
+        int ch = DKY(361);
         if (ch < DK(80)) ch = DK(80);
         MoveWindow(g_hList, cx, cy, cw, ch, TRUE);
         MoveWindow(g_hLog, cx, cy, cw, ch, TRUE);
-        ShowWindow(g_hList, g_subSel == 0 ? SW_SHOW : SW_HIDE);
-        ShowWindow(g_hLog, g_subSel == 1 ? SW_SHOW : SW_HIDE);
+        ShowWindow(g_hList, SW_SHOW);
+        ShowWindow(g_hLog, SW_HIDE);
+        /* 7.5 空态提示：贴在列表上部三分之一处 */
+        if (g_hEmpty)
+        {
+            MoveWindow(g_hEmpty, cx + DK(2), cy + ch / 3, cw - DK(4), DK(44), TRUE);
+            /* 列表是自绘控件，会把重叠的兄弟窗口盖掉：每次布局都把提示重新顶到最上层 */
+            SetWindowPos(g_hEmpty, HWND_TOP, 0, 0, 0, 0,
+                         SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            ShowWindow(g_hEmpty, (GetThreatRowCount() == 0 && g_subSel == 0 && !g_scan.running)
+                                 ? SW_SHOW : SW_HIDE);
+            InvalidateRect(g_hEmpty, NULL, TRUE);
+        }
         /* 刚显示出来的控件必须自己重画一遍，否则那块会一直留着底图像素 */
         {
             HWND shown = (g_subSel == 0) ? g_hList : g_hLog;
@@ -3859,15 +4479,15 @@ static void LayoutBitmap(HWND h, int W, int H)
             UpdateWindow(shown);
         }
 
-        MoveWindow(g_hBtn[4], DK(852), DKY(435), DK(378), DKY(127), TRUE);  /* 在线升级 */
-        MoveWindow(g_hBtn[5], DK(852), DKY(541), DK(378), DKY(133), TRUE);  /* 停止 */
+        MoveWindow(g_hBtn[4], DK(852), DKY(410), DK(378), DKY(127), TRUE);  /* 在线升级 */
+        MoveWindow(g_hBtn[5], DK(852), DKY(516), DK(378), DKY(133), TRUE);  /* 停止 */
 
         MoveWindow(g_hProgress, cx, DKY(1092), cw, DKY(8), TRUE);   /* 与查杀结果列表等宽 */
     }
 
     g_cardRect = g_p1 = g_p2 = g_p3;
     g_p1.left = DK(44); g_p1.right = W - DK(44);
-    g_p1.top = DKY(400); g_p1.bottom = DKY(1105);
+    g_p1.top = DKY(331); g_p1.bottom = DKY(1105);
     g_p2 = g_p3 = g_p1;
     SetColumnWidths();
     SendMessageW(h, WM_SETREDRAW, TRUE, 0);
@@ -3902,12 +4522,15 @@ static void Layout(HWND h)
     int tabH = S(34);
     int contentTop = hdrH + tabH;
 
-    /* ---- 标签条：3 个标签 ---- */
+    /* ---- 标签条：7.5.2 起只有一个「安全中心」标签 ---- */
     int tabW = S(112);
     int tabY = hdrH + S(2);
     int ti;
     for (ti = 0; ti < 3; ti++)
+    {
+        if (!g_hTab[ti]) continue;
         MoveWindow(g_hTab[ti], m + S(6) + ti * (tabW + S(2)), tabY, tabW, tabH - S(2), TRUE);
+    }
 
     /* ---- 三块面板 ---- */
     int pad = S(14);
@@ -3966,7 +4589,15 @@ static void Layout(HWND h)
         int stY = g_p2.top + S(6);
         int stX = g_p2.left + S(10);
         MoveWindow(g_hSubTab[0], stX, stY, stW, stH, TRUE);
-        MoveWindow(g_hSubTab[1], stX + stW + S(2), stY, stW, stH, TRUE);
+
+        /* 7.5：这一行右侧放「汇总 + 筛选 + 一键隔离待处理」，汇总文字在状态栏 */
+        int right = g_p2.right - S(10);
+        int bw2 = S(150), bw1 = S(112), bgap = S(8);
+        if (g_hTreatBtn) MoveWindow(g_hTreatBtn, right - bw2, stY, bw2, stH, TRUE);
+        if (g_hFltBtn)   MoveWindow(g_hFltBtn, right - bw2 - bgap - bw1, stY, bw1, stH, TRUE);
+        if (g_hSumInfo)  MoveWindow(g_hSumInfo,
+                                    stX + stW * 2 + S(16), stY,
+                                    right - bw2 - bgap - bw1 - S(10) - (stX + stW * 2 + S(16)), stH, TRUE);
     }
 
     /* ---- 共用一个内容区：列表 / 日志按当前页签显示 ---- */
@@ -3978,8 +4609,15 @@ static void Layout(HWND h)
         if (ch < S(60)) ch = S(60);
         MoveWindow(g_hList, cx, cy, cw, ch, TRUE);
         MoveWindow(g_hLog, cx, cy, cw, ch, TRUE);
-        ShowWindow(g_hList, g_subSel == 0 ? SW_SHOW : SW_HIDE);
-        ShowWindow(g_hLog, g_subSel == 1 ? SW_SHOW : SW_HIDE);
+        ShowWindow(g_hList, SW_SHOW);
+        ShowWindow(g_hLog, SW_HIDE);
+        /* 7.5 空态提示：盖在列表上，只在"没有可显示项"时露出来 */
+        if (g_hEmpty)
+        {
+            MoveWindow(g_hEmpty, cx + S(1), cy + ch / 3, cw - S(2), S(64), TRUE);
+            ShowWindow(g_hEmpty, (GetThreatRowCount() == 0 && g_subSel == 0 && !g_scan.running)
+                                 ? SW_SHOW : SW_HIDE);
+        }
         /* 刚显示出来的控件必须自己重画一遍，否则那块会一直留着底图像素 */
         {
             HWND shown = (g_subSel == 0) ? g_hList : g_hLog;
@@ -3990,6 +4628,8 @@ static void Layout(HWND h)
 
     g_cardRect = g_p1;
     SetColumnWidths();
+    /* 7.5.2：回退模式的状态栏是三段拼出来的，布局完成后补一次，避免首帧第 0/2 段空着 */
+    if (!g_uiBmp && g_hStatus) RefreshInfoPanel();
     InvalidateRect(h, NULL, TRUE);
 }
 
@@ -4047,19 +4687,24 @@ static void CreateControls(HWND h)
     /* 主查杀大按钮 */
     g_hBig = MkButton(h, LS(L"查杀病毒木马", L"Scan Now"), IDC_BTN_BIG);
 
-    /* 开机自动启动：不再放复选框，改成点右下角插画里的徽章（见 DrawAutoBadge） */
+    /* 开机自动启动：右下角徽章只显示状态，开关在「设置 → 自动化」（见 DrawAutoBadge） */
 
-    /* 顶部标签页 */
-    const wchar_t* tabText[3] = {
-        LS(L"安全中心", L"Security Center"),
-        LS(L"升级配置", L"Update settings"),
-        LS(L"隔离区", L"Quarantine")
-    };
-    for (i = 0; i < 3; i++) g_hTab[i] = MkButton(h, tabText[i], IDC_TAB_MAIN + i);
+    /* 顶部标签页：7.5.3 起彻底取消。单页界面没有"还有别的页"的暗示，
+   卡片内的一行标题「安全中心」承担当前页标识（见 PaintBitmapUI），
+   升级配置 / 隔离区 由「工具」菜单进入。g_hTab 全部留空。 */
+    g_hTab[0] = NULL;
+    g_hTab[1] = NULL;
+    g_hTab[2] = NULL;
 
-    /* 面板内的两个子页签 */
+    /* 面板内的子页签：7.5.2 起只剩「查杀结果」一个标题，运行日志挪到「工具 → 查看今日日志」 */
     g_hSubTab[0] = MkButton(h, LS(L"查杀结果", L"Results"), IDC_SUBTAB_LIST);
-    g_hSubTab[1] = MkButton(h, LS(L"运行日志", L"Scan Log"), IDC_SUBTAB_LOG);
+    g_hSubTab[1] = NULL;
+
+    /* 7.5：结果区右侧的「筛选」与「一键隔离待处理」，自绘扁平按钮 */
+    g_hFltBtn   = MkButton(h, LS(L"筛选：全部", L"Filter: All"), IDC_FLT_BTN);
+    g_hTreatBtn = MkButton(h, LS(L"一键隔离待处理", L"Quarantine pending"), IDC_TREAT_BTN);
+    /* 汇总标签：底图模式没有状态栏，项数/待处理数放这里 */
+    g_hSumInfo  = MkStatic(h, L"", IDC_SUM_INFO, g_fUI, SS_RIGHT | SS_NOPREFIX | SS_CENTERIMAGE);
 
     /* 面板二、三的标题由自绘完成（不建静态控件） */
 
@@ -4067,8 +4712,10 @@ static void CreateControls(HWND h)
         WS_CHILD | PBS_MARQUEE, 0, 0, 10, 10, h,
         (HMENU)(INT_PTR)IDC_PROGRESS, g_hInst, NULL);
 
+    /* 7.5：去掉 LVS_SINGLESEL，改多选，支持批量处置。
+       WS_CLIPSIBLINGS 是为了让空态提示（兄弟窗口）盖在列表上时不被列表重绘糊掉。 */
     g_hList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-        WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+        WS_CHILD | WS_VISIBLE | WS_TABSTOP | WS_CLIPSIBLINGS | LVS_REPORT | LVS_SHOWSELALWAYS,
         0, 0, 10, 10, h, (HMENU)(INT_PTR)IDC_LIST, g_hInst, NULL);
     SendMessageW(g_hList, WM_SETFONT, (WPARAM)g_fUI, TRUE);
     SendMessageW(g_hList, LVM_SETEXTENDEDLISTVIEWSTYLE,
@@ -4076,14 +4723,16 @@ static void CreateControls(HWND h)
                  LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
 
     LVCOLUMNW col;
-    const wchar_t* heads[4] = {
+    /* 5 列：文件 / 威胁名称 / 来源 / 发现时间 / 处理（7.5 新增"发现时间"） */
+    const wchar_t* heads[5] = {
         LS(L"文件", L"File"),
         LS(L"威胁名称", L"Threat name"),
         LS(L"来源", L"Source"),
+        LS(L"发现时间", L"Found"),
         LS(L"处理", L"Action")
     };
-    int widths[4] = { 400, 240, 120, 120 };
-    for (i = 0; i < 4; i++)
+    int widths[5] = { 340, 210, 100, 130, 120 };
+    for (i = 0; i < 5; i++)
     {
         ZeroMemory(&col, sizeof(col));
         col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
@@ -4099,13 +4748,23 @@ static void CreateControls(HWND h)
     SendMessageW(g_hLog, WM_SETFONT, (WPARAM)g_fMono, TRUE);
     SendMessageW(g_hLog, EM_SETLIMITTEXT, (WPARAM)0x7FFFFFE0, 0);
 
+    /* 7.5 空态引导：盖在列表上的一行提示，列表有内容就藏起来 */
+    g_hEmpty = MkStatic(h,
+        LS(L"还没有查杀结果 · 点上方「我的电脑」开始全盘扫描",
+           L"No results yet - click \"My Computer\" to start a full scan"),
+        IDC_EMPTY_HINT, g_fUI, SS_CENTER | SS_NOPREFIX | SS_CENTERIMAGE | WS_CLIPSIBLINGS);
+    ShowWindow(g_hEmpty, SW_HIDE);
+
     g_hStatus = CreateWindowExW(0, STATUSCLASSNAMEW, L"",
         WS_CHILD | WS_VISIBLE | SBARS_SIZEGRIP, 0, 0, 0, 0, h,
         (HMENU)(INT_PTR)IDC_STATUS, g_hInst, NULL);
     SendMessageW(g_hStatus, WM_SETFONT, (WPARAM)g_fUI, TRUE);
+    /* 7.5.2：状态栏收敛成 3 段 —— 状态+进度 / 查杀结果汇总 / 路径。
+       4 段时"进度"和"已完成/已导出"这类一闪而过的消息各占一段，读起来更碎；
+       合到第 0 段后，一条状态线就能从头读到尾。 */
     int parts[3];
-    parts[0] = S(160);
-    parts[1] = S(360);
+    parts[0] = S(360);
+    parts[1] = S(700);
     parts[2] = -1;
     SendMessageW(g_hStatus, SB_SETPARTS, 3, (LPARAM)parts);
 }
@@ -4186,6 +4845,28 @@ static void OpenInExplorer(const std::wstring& path)
     ShellExecuteW(g_hUi, L"open", path.c_str(), NULL, NULL, SW_SHOWNORMAL);
 }
 
+/* 7.5.2：主界面不再嵌日志窗口，改由菜单直接打开当日日志文件 */
+static void OpenTodayLog(HWND h)
+{
+    if (g_cfg.logDir.empty())
+    {
+        MessageBoxW(h, LS(L"还没有设置日志目录。", L"Log folder is not set."), APP_NAME, MB_ICONINFORMATION);
+        return;
+    }
+    LogRotateByDay();          /* 跨零点时先切到新文件，避免打开昨天那份 */
+    std::wstring f = g_logFile;
+    if (f.empty()) f = JoinPath(g_cfg.logDir, NowString(L"%Y-%m-%d") + L".log");
+    if (!FileExistsW(f))
+    {
+        MessageBoxW(h, (LS(L"今天的日志还没有内容。\n", L"No log content for today yet.\n") + f).c_str(),
+                    APP_NAME, MB_ICONINFORMATION);
+        return;
+    }
+    HINSTANCE r = ShellExecuteW(h, L"open", f.c_str(), NULL, NULL, SW_SHOWNORMAL);
+    if ((INT_PTR)r <= 32)
+        ShellExecuteW(h, L"open", L"notepad.exe", f.c_str(), NULL, SW_SHOWNORMAL);
+}
+
 static void ClearQuarantineWithConfirm(HWND h)
 {
     std::vector<QuarEntry> v = LoadQuarantine();
@@ -4225,61 +4906,14 @@ static void OnCommand(HWND h, int id, int code)
          id == IDM_TOOL_SETTINGS || id == IDM_UPD_CONF || id == IDM_QUAR_OPEN || id == IDM_ENGINE_MGR))
         return;
 
-    /* 面板内子页签：查杀结果 / 运行日志 */
-    if (id == IDC_SUBTAB_LIST || id == IDC_SUBTAB_LOG)
-    {
-        int idx = (id == IDC_SUBTAB_LOG) ? 1 : 0;
-        if (idx != g_subSel)
-        {
-            g_subSel = idx;
-            ShowWindow(g_hList, idx == 0 ? SW_SHOW : SW_HIDE);
-            ShowWindow(g_hLog,  idx == 1 ? SW_SHOW : SW_HIDE);
-            HoverForceRescan();          /* 控件显隐变了，悬停矩形必须重算 */
-            /* 让其立刻自绘，避免被底图覆盖后一直不刷新（运行日志看起来“空白”） */
-            {
-                HWND shown = (idx == 0) ? g_hList : g_hLog;
-                InvalidateRect(shown, NULL, TRUE);
-                UpdateWindow(shown);
-            }
-            InvalidateRect(g_hSubTab[0], NULL, FALSE);
-            InvalidateRect(g_hSubTab[1], NULL, FALSE);
-            /* 只失效列表所在的那块区域、并且不擦背景，避免整窗重绘时闪一下 */
-            {
-                RECT lr;
-                GetWindowRect(g_hList, &lr);
-                MapWindowPoints(NULL, h, (POINT*)&lr, 2);
-                InflateRect(&lr, S(6), S(6));
-                InvalidateRect(h, &lr, FALSE);
-                if (g_hProgress)
-                {
-                    RECT pr;
-                    GetWindowRect(g_hProgress, &pr);
-                    MapWindowPoints(NULL, h, (POINT*)&pr, 2);
-                    InflateRect(&pr, S(6), S(6));
-                    InvalidateRect(h, &pr, FALSE);
-                }
-            }
-        }
-        return;
-    }
+    /* 面板内只剩「查杀结果」一个标题，点它没有任何页可切 */
+    if (id == IDC_SUBTAB_LIST || id == IDC_SUBTAB_LOG) return;
 
-    /* 顶部标签页 */
+    /* 顶部标签页：7.5.2 起只有一个「安全中心」，点它不再切页 */
     if (id >= IDC_TAB_MAIN && id <= IDC_TAB_QUAR)
     {
-        int idx = id - IDC_TAB_MAIN;
-        int old = g_tabSel;
-        g_tabSel = idx;
-        HoverForceRescan();
-        /* 页签自己会整块重画（底图 + 文字），不需要擦背景，避免闪一下白 */
-        InvalidateRect(g_hTab[old], NULL, FALSE);
-        InvalidateRect(g_hTab[idx], NULL, FALSE);
-        UpdateWindow(g_hTab[idx]);
-
-        int i;
-        if (idx == 1) ShowFreshclamDialog(h);        /* 升级配置（freshclam.conf）窗口 */
-        else if (idx == 2) ShowQuarantineDialog(h);  /* 隔离区 */
         g_tabSel = 0;
-        for (i = 0; i < 3; i++) if (g_hTab[i]) InvalidateRect(g_hTab[i], NULL, FALSE);
+        if (g_hTab[0]) InvalidateRect(g_hTab[0], NULL, FALSE);
         return;
     }
 
@@ -4330,6 +4964,21 @@ static void OnCommand(HWND h, int id, int code)
     case IDC_BTN_UPDATE:   UpdateDatabase(); break;
     case IDC_BTN_STOP:     StopScan(); break;
 
+    /* 7.5：查杀结果区 —— 筛选 / 一键处置 */
+    case IDC_FLT_BTN:
+        g_threatFilter = (g_threatFilter + 1) % 3;
+        RebuildThreatList();
+        LogLine(LSW(L"[筛选] 当前视图：", L"[Filter] view: ") +
+                ((g_threatFilter == 0) ? LS(L"全部结果", L"all")
+                 : ((g_threatFilter == 1) ? LS(L"只看待处理", L"pending only")
+                                          : LS(L"只看已处理", L"handled only"))));
+        break;
+    case IDC_TREAT_BTN:    TreatAllPending(h); break;
+    case IDM_FLT_ALL:      g_threatFilter = 0; RebuildThreatList(); break;
+    case IDM_FLT_PENDING:  g_threatFilter = 1; RebuildThreatList(); break;
+    case IDM_FLT_DONE:     g_threatFilter = 2; RebuildThreatList(); break;
+    case IDM_EXPORT_CSV:   ExportThreatsCsv(h); break;
+
     case IDM_SCAN_QUICK:   ScanQuick(); break;
     case IDM_SCAN_MEM:     ScanMemory(); break;
     case IDM_SCAN_FULL:    ScanFull(); break;
@@ -4348,6 +4997,7 @@ static void OnCommand(HWND h, int id, int code)
     case IDM_TOOL_SETTINGS: ShowSettingsDialog(h); break;
     case IDM_TOOL_OPENLOG:  OpenInExplorer(g_cfg.logDir); break;
     case IDM_TOOL_CLEARLOG: LogClear(); break;
+    case IDM_TOOL_VIEWLOG:  OpenTodayLog(h); break;
 
     case IDM_HELP_ABOUT:   ShowAboutDialog(h); break;
 
@@ -4375,6 +5025,49 @@ static void OnCommand(HWND h, int id, int code)
    再压一份扫描上去。采样放在后台线程里做，主界面不会被 400ms 的采样卡住。
    ================================================================== */
 static LONG g_memCpuBusy = 0;   /* 1 = 已有采样线程在跑，防重入 */
+
+/* 7.6.5：非阻塞的整机 CPU 取样 —— 取"距上次调用"这段窗口的占用率。
+   第一次调用只登记基准并返回 -1（窗口太短，算出来没意义）。
+   与下面 SampleCpuPercent 的分工：那个要 Sleep(400) 才出结果，只能放后台线程；
+   这个只读前后两次 GetSystemTimes，零等待，可以在定时器里直接问。 */
+/* 7.6.5：让其它模块能问"是不是正在退出"（g_exiting 只在 main.cpp 里） */
+bool AppExiting()
+{
+    return g_exiting;
+}
+
+int CpuPercentWindow()
+{
+    static FILETIME s_i, s_k, s_u;
+    static bool s_has = false;
+
+    FILETIME i, k, u;
+    if (!GetSystemTimes(&i, &k, &u)) return -1;
+    if (!s_has)
+    {
+        s_i = i; s_k = k; s_u = u; s_has = true;
+        return -1;
+    }
+
+    ULONGLONG i1 = ((ULONGLONG)s_i.dwHighDateTime << 32) | s_i.dwLowDateTime;
+    ULONGLONG k1 = ((ULONGLONG)s_k.dwHighDateTime << 32) | s_k.dwLowDateTime;
+    ULONGLONG u1 = ((ULONGLONG)s_u.dwHighDateTime << 32) | s_u.dwLowDateTime;
+    ULONGLONG i2 = ((ULONGLONG)i.dwHighDateTime << 32) | i.dwLowDateTime;
+    ULONGLONG k2 = ((ULONGLONG)k.dwHighDateTime << 32) | k.dwLowDateTime;
+    ULONGLONG u2 = ((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime;
+
+    s_i = i; s_k = k; s_u = u;      /* 基准始终前移：每次量到的都是刚过去的那段 */
+
+    if (i2 <= i1 || k2 < k1 || u2 < u1) return -1;   /* 计数回绕/异常，这轮不算数 */
+    ULONGLONG idle  = i2 - i1;
+    ULONGLONG total = (k2 - k1) + (u2 - u1);          /* kernel 里已含 idle */
+    if (total == 0) return -1;
+
+    int busy = (int)((total - idle) * 100 / total);
+    if (busy < 0) busy = 0;
+    if (busy > 100) busy = 100;
+    return busy;
+}
 
 /* 取两次 GetSystemTimes 的差值算整机 CPU 占用（kernel 时间含 idle，要减掉） */
 static int SampleCpuPercent()
@@ -4478,20 +5171,23 @@ static void FocusThreatRow(int row)
 {
     if (!EnsureMainWindow()) return;
 
-    /* 先切回「查杀结果」子页签：面板可能正停在「运行日志」上 */
-    if (g_subSel != 0 && g_hList && g_hLog)
-    {
-        g_subSel = 0;
-        ShowWindow(g_hList, SW_SHOW);
-        ShowWindow(g_hLog, SW_HIDE);
-        HoverForceRescan();      /* 控件显隐变了，悬停矩形必须重算 */
-        if (g_hSubTab[0]) InvalidateRect(g_hSubTab[0], NULL, FALSE);
-        if (g_hSubTab[1]) InvalidateRect(g_hSubTab[1], NULL, FALSE);
-    }
+    /* 7.5.2：面板下方固定就是查杀结果，不用再切页签 */
+    g_subSel = 0;
 
     ShowMainWindow();            /* 建窗 + 预热首帧 + 整窗重绘（已存在则只唤出） */
     if (!g_hList) return;
     if (row < 0 || row >= (int)g_threats.size()) return;
+
+    /* 7.5：气泡带来的是数据下标，列表可能已排序/过滤，先换算成实际列表行 */
+    int lvRow = ListRowOfThreat(row);
+    if (lvRow < 0)
+    {
+        /* 当前筛选把它挡住了：切回"全部"再找一次 */
+        g_threatFilter = 0;
+        RebuildThreatList();
+        lvRow = ListRowOfThreat(row);
+    }
+    if (lvRow < 0) return;
 
     /* 清掉原有选中/焦点，再点中目标行并滚到可见处 */
     LVITEMW it;
@@ -4500,12 +5196,12 @@ static void FocusThreatRow(int row)
     it.state = 0;
     SendMessageW(g_hList, LVM_SETITEMSTATE, (WPARAM)(INT_PTR)-1, (LPARAM)&it);
     it.state = LVIS_SELECTED | LVIS_FOCUSED;
-    SendMessageW(g_hList, LVM_SETITEMSTATE, (WPARAM)row, (LPARAM)&it);
-    ListView_EnsureVisible(g_hList, row, FALSE);
+    SendMessageW(g_hList, LVM_SETITEMSTATE, (WPARAM)lvRow, (LPARAM)&it);
+    ListView_EnsureVisible(g_hList, lvRow, FALSE);
     SetFocus(g_hList);
 
     LogLine(LS(L"[实时] 已从气泡跳转到查杀记录第 ", L"[RT] jumped from balloon to result row ")
-            + WInt(row + 1) + LS(L" 行", L""));
+            + WInt(lvRow + 1) + LS(L" 行", L""));
 }
 
 /* ==================================================================
@@ -4551,6 +5247,10 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         acc[4].fVirt = FVIRTKEY | FCONTROL;   acc[4].key = 'S';   acc[4].cmd = IDM_TOOL_SETTINGS;
         acc[5].fVirt = FVIRTKEY | FCONTROL;   acc[5].key = 'M';   acc[5].cmd = IDM_SCAN_MEM;
         g_hAccel = CreateAcceleratorTableW(acc, 6);
+        /* 7.6.2 兜底：主界面必须是"藏着的"，等 ShowMainWindow 预热首帧后再显出来。
+           建窗过程中任何一步（SetMenu、系统内部重排等）把它弄显示了，这里立刻收回去，
+           保证"先画后显"这条顺序不被破坏。 */
+        if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
         return 0;
     }
 
@@ -4604,30 +5304,13 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (my >= DKY(88) && my < DKY(146))
         {
             int i;
-            for (i = 0; i < 6; i++)
+            for (i = 0; i < 5; i++)
                 if (mx >= g_menuHitL[i] && mx <= g_menuHitR[i])
                 { PopupMenuAt(h, i, mx, my); return 0; }
         }
-        /* 右下角徽章 = 开机自动启动 + 实时防护 双开关（没全开就全开，全开就全关） */
-        if (HitBadge(mx, my))
-        {
-            bool turnOn = !BadgeAllOn();
-            g_cfg.autoStart = turnOn;
-            ApplyAutoStart(turnOn);
-            g_cfg.rtEnabled = turnOn;
-            SaveSettings();
-            RtRestartAsync();      /* 后台重启实时防护，不卡界面 */
-            ArmMemSchedTimer();    /* 实时防护开关变了，内存巡检定时器跟着重排 */
-            LogLine(turnOn ? LS(L"[设置] 徽章点击：开机自启与实时防护已开启",
-                                L"[Settings] badge: autostart and real-time protection ON")
-                           : LS(L"[设置] 徽章点击：开机自启与实时防护已关闭",
-                                L"[Settings] badge: autostart and real-time protection OFF"));
-            RECT u;
-            BadgeDirtyRect(&u);
-            InvalidateRect(h, &u, FALSE);
-            RefreshInfoPanel();
-            return 0;
-        }
+        /* 右下角徽章：7.5.2 起只做状态指示，点击不再联动开关。
+           开关统一收口到「设置 → 自动化」与托盘右键菜单，避免同一开关散落三处。 */
+        if (HitBadge(mx, my)) return 0;
         break;
     }
 
@@ -4660,7 +5343,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             {
                 int i;
                 if (my >= DKY(88) && my < DKY(146))
-                    for (i = 0; i < 6; i++)
+                    for (i = 0; i < 5; i++)
                         if (mx >= g_menuHitL[i] && mx <= g_menuHitR[i]) { mi = i; break; }
             }
             if (mi != g_menuHot)
@@ -4726,17 +5409,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_SETCURSOR:
     {
-        if (g_uiBmp && LOWORD(lp) == HTCLIENT)
-        {
-            POINT p;
-            GetCursorPos(&p);
-            ScreenToClient(h, &p);
-            if (HitBadge(p.x, p.y))
-            {
-                SetCursor(LoadCursorW(NULL, IDC_HAND));
-                return TRUE;
-            }
-        }
+        /* 徽章 7.5.2 起不可点击，光标保持默认箭头，不再给"能点"的暗示 */
         break;
     }
 
@@ -4808,6 +5481,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 g_preBmp = NULL;
                 g_preW = 0;
                 g_preH = 0;
+                MarkFirstFrame();
                 EndPaint(h, &ps);
                 return 0;
             }
@@ -4837,6 +5511,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             DrawCapGlyph(hdc);
         }
         else PaintChrome3(hdc, rcAll.right, rcAll.bottom);
+        MarkFirstFrame();
         EndPaint(h, &ps);
         return 0;
     }
@@ -4849,6 +5524,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             DrawTabButton(d);
         else if (id == IDC_SUBTAB_LIST || id == IDC_SUBTAB_LOG)
             DrawSubTab(d);
+        else if (id == IDC_FLT_BTN || id == IDC_TREAT_BTN)
+            DrawFlatButton(d);
         else if (id == IDC_BTN_BIG)
             DrawBigButton(d);
         else
@@ -4876,6 +5553,27 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
         if (ctl == g_hLblState)
             SetTextColor(hdc, g_scan.running ? RGB(214, 122, 0) : RGB(20, 120, 60));
+        if (ctl == g_hEmpty)
+        {
+            SetTextColor(hdc, RGB(140, 154, 172));
+            SelectObject(hdc, g_fUI);
+            return (LRESULT)g_cardBrush;
+        }
+        if (ctl == g_hSumInfo)
+        {
+            SetTextColor(hdc, RGB(96, 116, 140));
+            /* 7.6.2：这个静态框比文字宽得多，右对齐后左边留出一大片。
+               底图模式下它压着的不是白色，而是卡片那条浅底（采样 248,249,251）——
+               原来返回纯白刷子，就等于在"查杀结果"右边糊了一块白矩形，
+               看着像旧「运行日志」页签留下的空框。这里按底图颜色给刷子。 */
+            if (g_uiBmp)
+            {
+                static HBRUSH s_sumBg = NULL;
+                if (!s_sumBg) s_sumBg = CreateSolidBrush(RGB(248, 249, 251));
+                return (LRESULT)s_sumBg;
+            }
+            return (LRESULT)g_cardBrush;
+        }
         bool onCard = (ctl == g_hCardTitle || ctl == g_hLblState || ctl == g_hLblDb ||
                        ctl == g_hLblEng || ctl == g_hLblSig || ctl == g_hLblAction ||
                        ctl == g_hLblPath);
@@ -4889,51 +5587,95 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_NOTIFY:
     {
         LPNMHDR nh = (LPNMHDR)lp;
+        if (nh->idFrom == IDC_LIST && nh->code == LVN_COLUMNCLICK)
+        {
+            /* 7.5：点表头排序，同一列再点一次切升降序 */
+            LPNMLISTVIEW nv = (LPNMLISTVIEW)lp;
+            int col = nv->iSubItem;
+            if (col == g_sortCol) g_sortAsc = !g_sortAsc;
+            else { g_sortCol = col; g_sortAsc = true; }
+            ApplyThreatSort();
+            RefreshThreatSummary();
+            return 0;
+        }
         if (nh->idFrom == IDC_LIST && nh->code == NM_RCLICK)
         {
+            /* 7.5：右键菜单按"当前选中项"批量执行，没选中就只留筛选/导出 */
+            std::vector<int> sel;
+            CollectSelectedThreats(sel);
             POINT pt;
             GetCursorPos(&pt);
             HMENU pm = CreatePopupMenu();
-            AppendMenuW(pm, MF_STRING, 1, LS(L"隔离选中文件", L"Quarantine selected"));
-            AppendMenuW(pm, MF_STRING, 2, LS(L"删除选中文件", L"Delete selected"));
-            AppendMenuW(pm, MF_STRING, 3, LS(L"复制文件路径", L"Copy file path"));
+            const UINT fDis = sel.empty() ? (UINT)(MF_STRING | MF_GRAYED) : (UINT)MF_STRING;
+            std::wstring n = WInt((int)sel.size());
+            std::wstring m1 = LSW(L"隔离所选 (", L"Quarantine selected (") + n + L")";
+            std::wstring m2 = LSW(L"删除所选 (", L"Delete selected (") + n + L")";
+            std::wstring m3 = LSW(L"忽略所选 (", L"Ignore selected (") + n + L")";
+            AppendMenuW(pm, fDis, 1, m1.c_str());
+            AppendMenuW(pm, fDis, 2, m2.c_str());
+            AppendMenuW(pm, fDis, 3, m3.c_str());
+            AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+            AppendMenuW(pm, MF_STRING, 4, LS(L"复制文件路径", L"Copy file path"));
+            AppendMenuW(pm, MF_STRING, 7, LS(L"导出查杀结果为 CSV…", L"Export results to CSV..."));
+            AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+            HMENU fs = CreatePopupMenu();
+            AppendMenuW(fs, MF_STRING | (g_threatFilter == 0 ? MF_CHECKED : 0), 11, LS(L"全部结果", L"All"));
+            AppendMenuW(fs, MF_STRING | (g_threatFilter == 1 ? MF_CHECKED : 0), 12, LS(L"只看待处理", L"Pending only"));
+            AppendMenuW(fs, MF_STRING | (g_threatFilter == 2 ? MF_CHECKED : 0), 13, LS(L"只看已处理", L"Handled only"));
+            AppendMenuW(pm, MF_POPUP, (UINT_PTR)fs, LS(L"筛选", L"Filter"));
+            int pend = 0;
+            {
+                size_t i;
+                for (i = 0; i < g_threats.size(); i++) if (ThreatPending(g_threats[i])) pend++;
+            }
+            AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
+            std::wstring mAll = LSW(L"一键隔离全部待处理", L"Quarantine all pending");
+            if (pend > 0) mAll += L" (" + WInt(pend) + L")";
+            AppendMenuW(pm, (UINT)(MF_STRING | (pend > 0 ? 0 : MF_GRAYED)), 5, mAll.c_str());
+
             int cmd = (int)TrackPopupMenu(pm, TPM_RETURNCMD | TPM_RIGHTBUTTON,
                                           pt.x, pt.y, 0, h, NULL);
             DestroyMenu(pm);
-            if (cmd > 0)
+            if (cmd >= 1 && cmd <= 3)
             {
-                int row = (int)SendMessageW(g_hList, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
-                if (row >= 0 && row < (int)g_threats.size())
+                if (!sel.empty()) ApplyBatchThreats(h, sel, cmd);
+            }
+            else if (cmd == 4)
+            {
+                std::wstring all;
+                size_t i;
+                for (i = 0; i < sel.size(); i++)
                 {
-                    std::wstring f = g_threats[row].file;
-                    if (cmd == 1 || cmd == 2)
-                    {
-                        ApplyOneThreat(h, row, cmd);
-                    }
-                    else if (cmd == 3)
-                    {
-                        if (OpenClipboard(h))
-                        {
-                            EmptyClipboard();
-                            size_t sz = (f.size() + 1) * sizeof(wchar_t);
-                            HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, sz);
-                            if (g)
-                            {
-                                void* dst = GlobalLock(g);
-                                memcpy(dst, f.c_str(), sz);
-                                GlobalUnlock(g);
-                                SetClipboardData(CF_UNICODETEXT, g);
-                            }
-                            CloseClipboard();
-                        }
-                    }
+                    if (i) all += L"\r\n";
+                    all += g_threats[sel[i]].file;
                 }
+                if (!all.empty() && OpenClipboard(h))
+                {
+                    EmptyClipboard();
+                    size_t sz = (all.size() + 1) * sizeof(wchar_t);
+                    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, sz);
+                    if (g)
+                    {
+                        void* dst = GlobalLock(g);
+                        memcpy(dst, all.c_str(), sz);
+                        GlobalUnlock(g);
+                        SetClipboardData(CF_UNICODETEXT, g);
+                    }
+                    CloseClipboard();
+                }
+            }
+            else if (cmd == 5) TreatAllPending(h);
+            else if (cmd == 7) ExportThreatsCsv(h);
+            else if (cmd == 11 || cmd == 12 || cmd == 13)
+            {
+                g_threatFilter = cmd - 11;
+                RebuildThreatList();
             }
             return 0;
         }
         if (nh->idFrom == IDC_LIST && nh->code == NM_CLICK)
         {
-            /* 点清单里某一条 -> 弹出该文件的处理对话框（隔离 / 删除 / 忽略） */
+            /* 7.5：只有单选时才弹处置对话框；多选是为了批量操作，别打断 */
             POINT pt;
             GetCursorPos(&pt);
             ScreenToClient(g_hList, &pt);
@@ -4941,17 +5683,21 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             ZeroMemory(&hti, sizeof(hti));
             hti.pt = pt;
             int hit = (int)SendMessageW(g_hList, LVM_SUBITEMHITTEST, 0, (LPARAM)&hti);
-            if (hit < 0) hit = (int)SendMessageW(g_hList, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
-            if (hit >= 0 && hit < (int)g_threats.size())
-                ShowThreatDialogForRow(h, hit);
+            int selCount = (int)SendMessageW(g_hList, LVM_GETSELECTEDCOUNT, 0, 0);
+            if (hit >= 0 && selCount == 1)
+            {
+                int idx = ThreatDataIndex(hit);
+                if (idx >= 0) ShowThreatDialogForIndex(h, idx);
+            }
             return 0;
         }
         if (nh->idFrom == IDC_LIST && nh->code == NM_DBLCLK)
         {
             int row = (int)SendMessageW(g_hList, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
-            if (row >= 0 && row < (int)g_threats.size())
+            int idx = (row >= 0) ? ThreatDataIndex(row) : -1;
+            if (idx >= 0)
             {
-                std::wstring dir = DirNameOf(g_threats[row].file);
+                std::wstring dir = DirNameOf(g_threats[idx].file);
                 if (DirExistsW(dir)) OpenInExplorer(dir);
             }
             return 0;
@@ -5066,10 +5812,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             it.name = ev->name;
             it.src = LS(L"实时监控", L"Real-time");
             it.action = L"";
-            /* 行号以数据模型为准：无界面期间列表还不存在，GetThreatRowCount() 恒为 0 */
-            it.row = (int)g_threats.size();
+            it.foundAt = NowString(L"%H:%M:%S");   /* 7.5：发现时间列 */
             g_threats.push_back(it);
-            AddThreatRow(g_threats[g_threats.size() - 1]);
+            AddThreatRow(g_threats[g_threats.size() - 1], (int)g_threats.size() - 1);
             LogLine(LS(L"[实时][威胁] ", L"[RT][Threat] ") + ev->name + L"  " + ev->file);
             /* 设置里选了"自动隔离/自动删除"才动手；默认"只提示"，等用户自己点 */
             if (g_cfg.rtAction == 1 || g_cfg.rtAction == 2)
@@ -5157,7 +5902,31 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_TIMER:
         /* 7.3：每秒校正一次托盘图标。实时防护被停掉、威胁处理完、命中保持期满，
            都靠这里回到正确的颜色，不依赖事件是否齐全 */
-        if (wp == 1) TrayApplyState(false);
+        if (wp == 1)
+        {
+            TrayApplyState(false);
+            RtKickDeferred();      /* 7.4：扫描结束就补上先前被推迟的"开启实时防护" */
+            /* 频繁开关时 RtRestart 内部会撞竞态（BOOT 线程还在收尾，新的开启请求被折叠），
+               结果是"配置里开着、线程却没跑"。这里每 20 秒补一枪，最多补两次。
+               7.4：启动线程还在跑（正在载库）时不补，扫描进行中也不补 —— 载库和扫描同时
+               抢盘会把两边都拖慢，等扫描结束由 RtKickDeferred 接上 */
+            if (g_cfg.rtEnabled && !RtIsActive() && !RtStarting() && !g_scan.running &&
+                !g_trayRtfail && g_trayRetry < 2 &&
+                g_trayWantTick && (DWORD)(GetTickCount() - g_trayWantTick) > 45000)
+            {
+                g_trayRetry++;
+                g_trayWantTick = GetTickCount();
+                LogLine(LSW(L"[托盘] 实时防护迟迟未起来，第 ", L"[Tray] RT not running, retry ") +
+                        WInt(g_trayRetry) + LSW(L" 次重启", L" restart"));
+                RtRestartAsync();
+            }
+            if (RtIsActive() || !g_cfg.rtEnabled) g_trayRetry = 0;
+            if (g_trayVerifyAt && (long)(GetTickCount() - g_trayVerifyAt) >= 0)
+            {
+                g_trayVerifyAt = 0;
+                TrayApplyState(true);          /* 状态已定，再刷一遍图标 */
+            }
+        }
         if (wp == 3)
         {
             if (s_spinOn)
@@ -5192,7 +5961,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 else
                 {
                     LogLine(L"[调试] 自动打开威胁处置对话框（CLAMV_THREAT_DLG）");
-                    ShowThreatDialogForRow(h, 0);
+                    ShowThreatDialogForIndex(h, 0);
                 }
             }
             return 0;
@@ -5216,6 +5985,14 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             /* 调试开关：CLAMV_OPEN_CONF=1 启动后自动打开升级配置（离屏核对用） */
             KillTimer(h, 16);
             SendMessageW(h, WM_COMMAND, IDM_UPD_CONF, 0);
+            return 0;
+        }
+        if (wp == 17)
+        {
+            /* 调试开关：CLAMV_CSV_TEST 已指定导出路径，这里自动导一次 */
+            KillTimer(h, 17);
+            LogLine(L"[调试] 自动导出查杀结果 CSV（CLAMV_CSV_TEST）");
+            ExportThreatsCsv(h);
             return 0;
         }
         if (wp == 2)
@@ -5262,7 +6039,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         {
             if (g_scan.running)
             {
-                SetStatusPart(1, LSW(L"已用时 ", L"Elapsed ") + FormatDuration((GetTickCount() - g_scan.startTick) / 1000));
+                if (!StatusHoldActive())
+                {
+                    SetStatusPart(0, std::wstring(LS(L"运行中", L"Working")) + L" · " + LSW(L"已用时 ", L"Elapsed ") +
+                                     FormatDuration((GetTickCount() - g_scan.startTick) / 1000));
+                }
             }
             CheckScheduled();
         }
@@ -5417,9 +6198,11 @@ bool EnsureMainWindow()
     if (px < wa.left) px = wa.left;
     if (py < wa.top) py = wa.top;
 
+    DWORD stStyle = g_uiBmp ? (DWORD)(WS_POPUP | WS_CLIPCHILDREN)
+                            : (DWORD)(WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN);
     HWND h = CreateWindowExW(g_uiBmp ? WS_EX_APPWINDOW : 0,
         g_clsMain.c_str(), LS(APP_TITLE, APP_TITLE_EN),
-        g_uiBmp ? (WS_POPUP | WS_CLIPCHILDREN) : (WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN),
+        stStyle,
         px, py, winW, winH, NULL, NULL, g_hInst, NULL);
     if (!h) return false;
 
@@ -5484,6 +6267,8 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
 {
     (void)hPrev; (void)cmdLine;
     g_hInst = hInst;
+    g_bootTick = GetTickCount();      /* 7.6.2：首帧耗时的计时起点 */
+    CpuPercentWindow();               /* 7.6.5：先登记 CPU 取样基准（首次返回 -1） */
     /* 注册"请把主界面叫出来"的消息号：必须在单实例判断之前，
        否则运行中的实例没登记这个消息号，新进程广播过来会对不上 */
     g_wmShowMain = RegisterWindowMessageW(L"ClamAVGuardShowMain");
@@ -5586,7 +6371,15 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     wc.hIcon = g_hIconBig ? g_hIconBig : LoadIconW(NULL, IDI_APPLICATION);
     wc.hIconSm = g_hIconSmall ? g_hIconSmall : LoadIconW(NULL, IDI_APPLICATION);
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = NULL;
+    /* 7.6.2：类背景刷给底图边缘的浅蓝，不再留 NULL。
+       平时 WM_ERASEBKGND 自己返回 1（底图整幅覆盖，不需要系统擦），
+       但"窗口刚创建、DWM 还没拿到首帧"这类边缘时刻，系统的默认擦除会露白底——
+       给它一个和底图同色的刷子，最坏情况也只是浅蓝，不会白。 */
+    {
+        static HBRUSH s_clsBrush = NULL;
+        if (!s_clsBrush) s_clsBrush = CreateSolidBrush(RGB(176, 226, 252));
+        wc.hbrBackground = s_clsBrush;
+    }
     wc.lpszClassName = g_clsMain.c_str();
     if (!RegisterClassExW(&wc))
     {
@@ -5664,14 +6457,50 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
         it.file = L"D:\\Tools\\Clamav\\ClamAVGuard\\quarantine\\eicar-test.txt";
         it.name = L"Eicar-Test-Signature";
         it.src = LS(L"实时监控", L"Real-time");
-        it.row = 0;
+        it.foundAt = NowString(L"%H:%M:%S");
         g_threats.push_back(it);
         g_balloonThreat = 0;
         LogLine(L"[调试] 已注入 1 条假的实时命中记录（CLAMV_FAKE_THREAT）");
     }
 
+    /* 调试开关：CLAMV_FAKE_LIST=N 造 N 条假结果（名称/来源/时间各不相同，部分已处理），
+       用于离屏核对 7.5 的排序、筛选、多选批量、汇总条与 CSV 导出。 */
+    {
+        wchar_t buf[32];
+        DWORD n = GetEnvironmentVariableW(L"CLAMV_FAKE_LIST", buf, 32);
+        int cnt = (n > 0) ? _wtoi(buf) : 0;
+        if (cnt > 0)
+        {
+            const wchar_t* fams[6] = {
+                L"Win.Virus.Expiro-1001592-0", L"Win.Trojan.Emotet-9874110-0",
+                L"Eicar-Test-Signature",       L"Win.Malware.Agent-7045677-0",
+                L"Win.PUA.Optional-6698442-0", L"Unix.Trojan.Mirai-6882361-0"
+            };
+            const wchar_t* dirs[3] = { L"D:\\Temp", L"C:\\Users\\sshqy\\Downloads", L"C:\\Users\\sshqy\\桌面" };
+            int k;
+            for (k = 0; k < cnt; k++)
+            {
+                ThreatItem it;
+                wchar_t fn[128];
+                wsprintfW(fn, L"\\sample-%02d.exe", k + 1);
+                it.file = std::wstring(dirs[k % 3]) + fn;
+                it.name = fams[k % 6];
+                it.src = (k % 4 == 0) ? LS(L"实时监控", L"Real-time") : LS(L"扫描", L"Scan");
+                it.foundAt = NowString(L"%H:%M:%S");
+                if (k % 5 == 4) it.action = LS(L"已隔离", L"Quarantined");   /* 造几条"已处理"给筛选看 */
+                g_threats.push_back(it);
+            }
+            LogLine(LSW(L"[调试] 已注入 ", L"[Debug] injected ") + WInt(cnt) +
+                    LS(L" 条假查杀结果（CLAMV_FAKE_LIST）", L" fake result rows (CLAMV_FAKE_LIST)"));
+        }
+    }
+
     /* 只有显式 /main（或 /show）才在启动时把主界面亮出来 */
     if (CmdLineWantsMain()) ShowMainWindow();
+
+    /* 调试开关：CLAMV_CSV_TEST=<路径> 时，界面就绪后自动导一次 CSV（离屏核对内容/编码） */
+    if (g_hMain && GetEnvironmentVariableW(L"CLAMV_CSV_TEST", NULL, 0) > 0)
+        SetTimer(g_hMain, 17, 1200, NULL);
 
     /* 调试开关：CLAMV_THREAT_DLG=1 启动后自动弹出第一条记录的处置对话框（离屏核对按钮布局）。
        走定时器而不是直接调用：等主消息循环跑起来再弹，和真实点击的时序一致。 */

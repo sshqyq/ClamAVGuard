@@ -1,8 +1,9 @@
 ﻿# =====================================================================
-#  ClamAV Guard - PowerShell 编译脚本（推荐）
+#  ClamAV Guard 7.1 - PowerShell 编译脚本（推荐，产物 bin\ClamAVGuard.exe）
 #  适用于 Dev-C++ 4.9.9.2 / GCC 3.4.2 这类老工具链：
 #  其 g++ 驱动与 collect2 在新版 Windows 上会崩溃，
 #  这里绕过 g++/collect2，直接用 gcc -c 与 ld 完成编译链接。
+#  编译单元含 src\engine.cpp（7.0 起多引擎切换）。
 #
 #  用法： 右键“使用 PowerShell 运行”，或在 PowerShell 中执行
 #         powershell -ExecutionPolicy Bypass -File build.ps1

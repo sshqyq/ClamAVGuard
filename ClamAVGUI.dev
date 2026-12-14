@@ -1,6 +1,6 @@
 [Project]
 FileName=ClamAVGUI.dev
-Name=ClamAVGuard
+Name=ClamAVGuard 7.1
 Type=0
 Ver=2
 ObjFiles=
@@ -104,6 +104,15 @@ OverrideBuildCmd=0
 BuildCmd=
 [Unit9]
 FileName=src\skin.cpp
+CompileCpp=1
+Folder=
+Compile=1
+Link=1
+Priority=1000
+OverrideBuildCmd=0
+BuildCmd=
+[Unit10]
+FileName=src\engine.cpp
 CompileCpp=1
 Folder=
 Compile=1

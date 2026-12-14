@@ -331,7 +331,12 @@ void LoadSettings()
     }
 
     DetectClamAV(g_cfg);
-    /* 未配置时默认放在 exe 同级目录；用户自定义过就尊重配置 */
+
+    /* 7.0：目录自建 + 读引擎状态缓存（都只碰文件，不启动进程）+ 路径单点化。
+       applyEnginePaths 必须放在 DetectClamAV 之后，保证 engine\ 优先于外部探测结果 */
+    EnsureEngineDirs();
+    LoadEngineState();
+    ApplyEnginePaths(g_cfg);    /* 未配置时默认放在 exe 同级目录；用户自定义过就尊重配置 */
     {
         std::wstring root = AppRootDir();
         if (g_cfg.logDir.empty())        g_cfg.logDir        = JoinPath(root, L"logs");
@@ -490,6 +495,20 @@ std::wstring BuildFreshclamConf(const Settings& s)
 
     c += L"# 病毒库目录\r\n";
     c += L"DatabaseDirectory \"" + ToConfPath(s.dbDir) + L"\"\r\n\r\n";
+
+    /* 7.0：证书目录是 1.5 才有的配置项，1.4.x 写了会直接
+       "ERROR: Parse error ... Unknown option CVDCertsDirectory" 并以退出码 2 结束，
+       所以按在用引擎的能力表决定写不写 */
+    if (EngineSupports(L"CVDCertsDirectory"))
+    {
+        std::wstring certs = CertsDirPath();
+        c += L"# CVD 验签证书目录（1.5 及以上引擎）\r\n";
+        c += L"CVDCertsDirectory \"" + ToConfPath(certs) + L"\"\r\n\r\n";
+    }
+    else
+    {
+        c += L"# 当前引擎 " + g_eng.ver + L" 不支持 CVDCertsDirectory，已跳过该项\r\n\r\n";
+    }
 
     c += L"# 升级日志\r\n";
     c += L"UpdateLogFile \"" + ToConfPath(JoinPath(s.logDir, L"freshclam.log")) + L"\"\r\n\r\n";

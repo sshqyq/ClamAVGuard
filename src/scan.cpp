@@ -192,6 +192,11 @@ static std::wstring BuildScanArgs(const std::vector<std::wstring>& targets)
 {
     std::wstring a;
     a += L"--database=\"" + g_cfg.dbDir + L"\"";
+    /* 7.0 关键项：1.5+ 的引擎在加载带签名的 CVD 时必须能找到根证书，
+       否则库会被静默丢弃（Known viruses: 0、扫描 0 个文件、退出码 2），
+       表现为"扫了但什么都没发现"，比报错更危险 */
+    if (EngineSupports(L"CVDCertsDirectory"))
+        a += L" --cvdcertsdir=\"" + CertsDirPath() + L"\"";
     /* 不再加 --infected：需要把引擎逐个扫描的文件结果都写进运行日志 */
     if (g_cfg.recursive) a += L" -r";
     if (g_cfg.heuristic) a += L" --heuristic-alerts";
@@ -1029,7 +1034,14 @@ static DWORD WINAPI VersionProbeThread(LPVOID)
     {
         if (attempt > 0) Sleep(1200);
         out.clear();
-        ran = RunCapture(g_cfg.clamscanPath, L"--version", out, 20000, &code);
+        /* 7.0：带上库与证书目录，--version 才会输出 "1.5.5/28210/时间"；
+           否则引擎找不到库只回一行 "ClamAV 1.5.5"，签名数与库时间全空 */
+        std::wstring vargs;
+        if (!g_cfg.dbDir.empty()) vargs += L"--database=\"" + g_cfg.dbDir + L"\" ";
+        if (EngineSupports(L"CVDCertsDirectory"))
+            vargs += L"--cvdcertsdir=\"" + CertsDirPath() + L"\" ";
+        vargs += L"--version";
+        ran = RunCapture(g_cfg.clamscanPath, vargs, out, 20000, &code);
         if (!ran)
         {
             /* 退而求其次：用 freshclam 读取库版本 */

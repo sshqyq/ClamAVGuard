@@ -316,8 +316,10 @@ static bool RtScanFile(const std::wstring& path, std::wstring& verdict, std::wst
 
 static void RtWriteConf()
 {
-    EnsureDirW(g_cfg.logDir);
-    g_rtClamdConf = JoinPath(g_cfg.logDir, L"clamd-rt.conf");
+    /* 7.0：实时防护配置从 logs\ 挪到 config\（日志目录被误清不该等于配置丢失） */
+    std::wstring cfgDir = ConfigDirPath();
+    EnsureDirW(cfgDir);
+    g_rtClamdConf = JoinPath(cfgDir, L"clamd-rt.conf");
 
     /* clamd 的配置解析器不认 UTF-8 BOM（会把首行读成 "﻿XX" 然后报 Unknown option），
        所以这里一律写成纯 ASCII 无 BOM，注释也用英文 */
@@ -326,6 +328,11 @@ static void RtWriteConf()
     /* Windows 版 clamd 只认 TCPSocket，写 TCPServer 会直接报 Unknown option */
     c += "TCPSocket 3310\r\n";
     c += "DatabaseDirectory " + NarrowW(g_cfg.dbDir) + "\r\n";
+    /* 7.0：1.5+ 的 clamd 加载签名 CVD 时需要根证书目录，缺了会直接
+       "Failed to create a new code-signature verifier ... 系统找不到指定的文件" 然后退出(1)。
+       1.4.x 不接受这个键，所以按能力表决定写不写 */
+    if (EngineSupports(L"CVDCertsDirectory"))
+        c += "CVDCertsDirectory " + NarrowW(CertsDirPath()) + "\r\n";
     c += "MaxThreads 4\r\n";
     /* 压缩包不展开：实时防护只看"这个文件本身"，展开会成倍放大 CPU 与内存占用 */
     /* 压缩包：默认不展开（ScanArchive no）。开启后 clamd 会把 zip/rar/7z 解包再扫，

@@ -56,7 +56,7 @@ if ($LASTEXITCODE -ne 0) { Pop-Location; throw "windres 失败" }
 Pop-Location
 
 Write-Host "[2/3] 编译源文件 ..."
-$units = @("main", "scan", "dialogs", "settings", "proc", "util", "skin", "rtprotect")
+$units = @("main", "scan", "dialogs", "settings", "proc", "util", "skin", "rtprotect", "engine")
 $objs = @()
 foreach ($u in $units) {
     Write-Host "    src\$u.cpp"

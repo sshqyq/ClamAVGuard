@@ -2495,7 +2495,7 @@ static void PaintChrome3(HDC hdc, int W, int H)
     RECT vr;
     vr.left = S(70) + szName.cx + szSpace.cx;
     vr.right = vr.left + S(70); vr.top = S(4); vr.bottom = hdrH - S(18);
-    DrawTextW(hdc, L"6.6", -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, APP_VER, -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
 
     SelectObject(hdc, g_fSmall);
     SetTextColor(hdc, RGB(84, 122, 162));
@@ -3479,7 +3479,7 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
 
     /* 产品名 + 版本号（盾牌在底图里） */
     UIText(hdc, APP_NAME, 262, 152, 900, 252, DK(66), RGB(15, 58, 112), true, DT_LEFT);
-    UIText(hdc, L"6.6", 765, 152, 1030, 252, DK(66), RGB(146, 192, 236), true, DT_LEFT);
+    UIText(hdc, APP_VER, 765, 152, 1030, 252, DK(66), RGB(146, 192, 236), true, DT_LEFT);
 
     /* 右侧库信息 */
     {
@@ -3859,7 +3859,7 @@ static void CreateControls(HWND h)
     /* 顶部标签页 */
     const wchar_t* tabText[3] = {
         LS(L"安全中心", L"Security Center"),
-        LS(L"病毒库升级", L"Update"),
+        LS(L"升级配置", L"Update settings"),
         LS(L"隔离区", L"Quarantine")
     };
     for (i = 0; i < 3; i++) g_hTab[i] = MkButton(h, tabText[i], IDC_TAB_MAIN + i);
@@ -4083,7 +4083,7 @@ static void OnCommand(HWND h, int id, int code)
         UpdateWindow(g_hTab[idx]);
 
         int i;
-        if (idx == 1) ShowFreshclamDialog(h);        /* 病毒库升级：升级配置 + 立即升级 */
+        if (idx == 1) ShowFreshclamDialog(h);        /* 升级配置（freshclam.conf）窗口 */
         else if (idx == 2) ShowQuarantineDialog(h);  /* 隔离区 */
         g_tabSel = 0;
         for (i = 0; i < 3; i++) if (g_hTab[i]) InvalidateRect(g_hTab[i], NULL, FALSE);
@@ -4790,6 +4790,22 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 g_scan.engine = vi->engine;
                 if (!vi->sigs.empty()) g_scan.sigs = vi->sigs;
                 if (!vi->sigDate.empty()) g_scan.sigDate = vi->sigDate;
+                /* 7.0：探测结果写进 config\engine-state.ini（启动只读它，不再整份重写 settings.ini） */
+                if (!vi->engine.empty())
+                {
+                    bool needSave = (g_eng.ver != vi->engine ||
+                                     g_eng.sigs != g_scan.sigs ||
+                                     g_eng.sigDate != g_scan.sigDate ||
+                                     g_eng.arch != LocalArch() ||
+                                     g_eng.capsHash != EngineCapsHash());
+                    g_eng.ver      = vi->engine;
+                    g_eng.sigs     = g_scan.sigs;
+                    g_eng.sigDate  = g_scan.sigDate;
+                    g_eng.arch     = LocalArch();
+                    g_eng.dir      = EngineDirPath();
+                    g_eng.capsHash = EngineCapsHash();
+                    if (needSave) SaveEngineState();
+                }
                 /* 缓存到 settings.ini：下次启动立刻就能显示 */
                 if (g_cfg.cacheEngine != g_scan.engine || g_cfg.cacheSigs != g_scan.sigs ||
                     g_cfg.cacheSigDate != g_scan.sigDate)
@@ -4978,6 +4994,20 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             /* 调试开关：CLAMV_OPEN_SETTINGS=1 启动后自动打开设置窗口（离屏核对用） */
             KillTimer(h, 10);
             SendMessageW(h, WM_COMMAND, IDM_TOOL_SETTINGS, 0);
+        return 0;
+    }
+    if (wp == 15)
+    {
+        /* 调试开关：CLAMV_OPEN_QUAR=1 启动后自动打开隔离区（离屏核对用） */
+        KillTimer(h, 15);
+        SendMessageW(h, WM_COMMAND, IDM_QUAR_OPEN, 0);
+            return 0;
+        }
+        if (wp == 16)
+        {
+            /* 调试开关：CLAMV_OPEN_CONF=1 启动后自动打开升级配置（离屏核对用） */
+            KillTimer(h, 16);
+            SendMessageW(h, WM_COMMAND, IDM_UPD_CONF, 0);
             return 0;
         }
         if (wp == 2)
@@ -5399,6 +5429,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
         LogLine(std::wstring(L"[启动] 程序=") + self
             + (CmdLineWantsMain() ? L" ；模式=显示主界面(/main)"
                                   : L" ；模式=静默（不创建任何窗口，仅托盘驻留）"));
+        /* 7.0：引擎标识写进会话头，排障时一眼看出"这次是哪个引擎出的问题" */
+        LogLine(std::wstring(L"[引擎] ") + EngineSummaryLine()
+            + L" ；clamscan=" + g_cfg.clamscanPath
+            + L" ；库=" + g_cfg.dbDir);
     }
 
     RefreshVersionInfoAsync();
@@ -5437,6 +5471,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     /* 调试开关：CLAMV_OPEN_SETTINGS=1 启动后自动打开选项设置（离屏核对用） */
     if (g_hMain && GetEnvironmentVariableW(L"CLAMV_OPEN_SETTINGS", NULL, 0) > 0)
         SetTimer(g_hMain, 10, 900, NULL);
+    if (g_hMain && GetEnvironmentVariableW(L"CLAMV_OPEN_QUAR", NULL, 0) > 0)
+        SetTimer(g_hMain, 15, 900, NULL);
+    if (g_hMain && GetEnvironmentVariableW(L"CLAMV_OPEN_CONF", NULL, 0) > 0)
+        SetTimer(g_hMain, 16, 900, NULL);
 
     /* 支持命令行直接扫描： ClamAVGuard.exe /scan "D:\某目录"  或  ClamAVGuard.exe "D:\某文件" */
     {

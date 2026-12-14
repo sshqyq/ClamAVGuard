@@ -138,7 +138,10 @@ enum {
     IDS_RT_ENABLE, IDS_RT_DIRS, IDS_RT_ACTION, IDS_RT_DEVICE, IDS_RT_ARCHIVE,
     IDS_MEM_SCHED, IDS_MEM_MIN, IDS_MEM_CPU,
     IDS_TAB,
-    IDS_OK, IDS_CANCEL
+    IDS_OK, IDS_CANCEL,
+    /* 7.0 引擎页 */
+    IDS_ENG_LIST = 4300, IDS_ENG_INSTALL, IDS_ENG_OPENPKG, IDS_ENG_REFRESH,
+    IDS_ENG_CHECK, IDS_ENG_HIST, IDS_ENG_L1, IDS_ENG_L2, IDS_ENG_L3, IDS_ENG_WARN, IDS_ENG_HINT
 };
 
 struct SetUi {
@@ -149,11 +152,14 @@ struct SetUi {
     HWND memSched, memMin, memCpu, memL1, memL2, memL3, memL4;
     HWND rtEnable, rtDirs, rtAction, rtDevice, rtArchive;
     HWND tab;
+    /* 7.0 引擎页 */
+    HWND engList, engInstall, engOpenPkg, engRefresh, engCheck, engHist;
+    HWND engL1, engL2, engL3, engWarn, engHint;
 };
 static SetUi* g_su = NULL;
 
-/* ---- 选项设置分成 4 个页签：0=程序与目录 1=扫描设置 2=自动化 3=实时防护 ---- */
-#define SET_PAGES 5
+/* ---- 选项设置分成 6 个页签：0=程序与目录 1=扫描设置 2=自动化 3=实时防护 4=排除文件 5=引擎 ---- */
+#define SET_PAGES 6
 static std::vector<HWND> g_pgCtl[SET_PAGES];
 static int  g_pgCur = 0;
 
@@ -224,6 +230,212 @@ static void ExListAdd(HWND lb, const std::wstring& path)
     SendMessageW(lb, LB_ADDSTRING, 0, (LPARAM)p.c_str());
 }
 
+/* ==================================================================
+   7.0 引擎页：在用引擎状态 / 包列表 / 安装切换进度
+   ================================================================== */
+static std::vector<EnginePkg> g_engPkgs;
+static EngineSwitchResult*    g_engRes = NULL;
+static HWND g_engBar = NULL, g_engLbl = NULL;
+
+static void LvSetText(HWND lv, int row, int col, const std::wstring& s)
+{
+    LVITEMW it;
+    ZeroMemory(&it, sizeof(it));
+    it.iSubItem = col;
+    it.pszText = (LPWSTR)s.c_str();
+    SendMessageW(lv, LVM_SETITEMTEXTW, (WPARAM)row, (LPARAM)&it);
+}
+
+static bool EngIsCurrent(const EnginePkg& p)
+{
+    return !g_eng.ver.empty() && p.ver == g_eng.ver && p.arch == g_eng.arch;
+}
+
+static void LvSelectRow(HWND lv, int row)
+{
+    LVITEMW it;
+    ZeroMemory(&it, sizeof(it));
+    it.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+    it.state = LVIS_SELECTED | LVIS_FOCUSED;
+    SendMessageW(lv, LVM_SETITEMSTATE, (WPARAM)row, (LPARAM)&it);
+    SendMessageW(lv, LVM_ENSUREVISIBLE, (WPARAM)row, FALSE);
+}
+
+static void EngReloadList(HWND lv)
+{
+    if (!lv) return;
+    SendMessageW(lv, LVM_DELETEALLITEMS, 0, 0);
+    g_engPkgs = EngineListPackages();
+    for (size_t i = 0; i < g_engPkgs.size(); i++)
+    {
+        const EnginePkg& p = g_engPkgs[i];
+        std::wstring st = p.note;
+        if (EngIsCurrent(p)) st = LS(L"当前使用", L"in use");
+        LVITEMW it;
+        ZeroMemory(&it, sizeof(it));
+        it.mask = LVIF_TEXT;
+        it.iItem = (int)i;
+        it.iSubItem = 0;
+        it.pszText = (LPWSTR)p.ver.c_str();
+        int row = (int)SendMessageW(lv, LVM_INSERTITEMW, 0, (LPARAM)&it);
+        if (row < 0) continue;
+        LvSetText(lv, row, 1, p.arch);
+        LvSetText(lv, row, 2, p.line);
+        LvSetText(lv, row, 3, HumanSize(p.size));
+        LvSetText(lv, row, 4, st);
+    }
+}
+
+static void EngFillState(SetUi* u)
+{
+    if (!u) return;
+    std::wstring v = g_eng.ver.empty() ? LS(L"未知（还没探测到）", L"unknown") : g_eng.ver;
+    std::wstring a = g_eng.arch.empty() ? LocalArch() : g_eng.arch;
+    std::wstring where = EngineInUseDir() ? L"engine\\" : LS(L"外部路径", L"external path");
+    std::wstring l1 = LS(L"当前引擎：", L"Engine: ") + v + L"  ·  " + a + L"  ·  " + where;
+    if (!g_eng.pkg.empty()) l1 += L"  ·  " + g_eng.pkg;
+    SetTxt(u->engL1, l1);
+
+    std::wstring lib = g_eng.sigs.empty() ? LS(L"未探测", L"unknown") : g_eng.sigs;
+    if (!g_eng.sigDate.empty()) lib += L"  ·  " + g_eng.sigDate;
+    if (!g_eng.known.empty())
+        lib += L"  ·  " + std::wstring(LS(L"特征 ", L"sigs ")) + FormatThousands(_wtoi(g_eng.known.c_str()));
+    SetTxt(u->engL2, LS(L"病毒库：", L"Database: ") + lib);
+
+    std::wstring noCap = EngineCapList(true);
+    std::wstring l3 = LS(L"安装时间：", L"Installed: ") +
+                      (g_eng.installedAt.empty() ? std::wstring(L"-") : g_eng.installedAt);
+    l3 += LS(L"      不适用：", L"      unavailable: ");
+    l3 += noCap.empty() ? LS(L"无", L"none") : noCap;
+    SetTxt(u->engL3, l3);
+
+    std::wstring warn;
+    if (!noCap.empty())
+        warn = LS(L"！引擎 ", L"! engine ") + g_eng.ver + LS(L" 不支持：", L" lacks: ") + noCap +
+               LS(L"（相关开关已置灰）", L" (greyed out)");
+    SetTxt(u->engWarn, warn);
+
+    std::wstring hint = EngineUpdateCacheRead();
+    if (hint.empty())
+        hint = LS(L"包来源：engine-packages\\ —— 官网下载 clamav-<版本>.win.<架构>.zip 放进去即可",
+                  L"Packages: engine-packages\\ — drop clamav-<ver>.win.<arch>.zip there");
+    SetTxt(u->engHint, hint);
+}
+
+/* 按在用引擎的能力置灰：低版本不支持的功能点直接不给点，
+   避免"界面能点、一用就 Unknown option 退出" */
+static void EngApplyGate(SetUi* u)
+{
+    if (!u) return;
+    if (u->rtArchive)
+    {
+        BOOL ok = EngineSupports(L"ScanArchive") ? TRUE : FALSE;
+        EnableWindow(u->rtArchive, ok);
+        if (!ok) SendMessageW(u->rtArchive, BM_SETCHECK, BST_UNCHECKED, 0);
+    }
+}
+
+static LRESULT CALLBACK EngProgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_CREATE:
+        g_engLbl = DlgCtl(h, L"STATIC", LS(L"准备…", L"Preparing..."), SS_LEFT | SS_NOPREFIX,
+                          20, 16, 440, 44, -1, g_fUI);
+        g_engBar = DlgCtl(h, L"msctls_progress32", L"", PBS_SMOOTH, 20, 68, 440, 18, -1, NULL);
+        SendMessageW(g_engBar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
+        SendMessageW(g_engBar, PBM_SETPOS, 0, 0);
+        DlgCtl(h, L"STATIC", LS(L"切换前会先停止扫描与实时防护；校验不通过会自动回滚到原引擎。",
+                               L"Scan and real-time protection are stopped first; on failure it rolls back."),
+               SS_LEFT, 20, 94, 440, 20, -1, g_fUI);
+        return 0;
+
+    case WM_APP_ENGPROG:
+    {
+        std::wstring* s = (std::wstring*)lp;
+        if (s)
+        {
+            SetWindowTextW(g_engLbl, s->c_str());
+            delete s;
+        }
+        SendMessageW(g_engBar, PBM_SETPOS, (WPARAM)wp, 0);
+        return 0;
+    }
+
+    case WM_APP_ENGDONE:
+        g_engRes = (EngineSwitchResult*)lp;
+        DestroyWindow(h);
+        return 0;
+
+    case WM_CLOSE:
+        return 0;   /* 切换过程中不允许关窗，避免"以为取消了其实还在写文件" */
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+static void EngDoInstall(HWND h, const EnginePkg& pkg)
+{
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = EngProgProc;
+    wc.hInstance = g_hInst;
+    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.lpszClassName = L"ClamAVGuardEngProg";
+    RegisterClassExW(&wc);
+
+    g_engRes = NULL;
+    g_engBar = NULL;
+    g_engLbl = NULL;
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardEngProg",
+        LS(L"切换引擎", L"Switch engine"),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(480), S(140), h, NULL, g_hInst, NULL);
+    if (!dlg) return;
+    CenterDialogClient(dlg, h, 480, 140);
+    ShowWindow(dlg, SW_SHOW);
+
+    EngineInstallAsync(dlg, JoinPath(EnginePkgDirPath(), pkg.file), pkg.file);
+    RunModal(dlg, h);
+
+    if (g_engRes)
+    {
+        EngineSwitchResult* r = g_engRes;
+        g_engRes = NULL;
+        if (r->ok)
+        {
+            EngineApplySwitchResult(*r);
+            LogLine(LSW(L"[引擎] 已切换到 ", L"[ENGINE] switched to ") + r->ver + L" (" + r->arch +
+                    LSW(L")，包 ", L"), package ") + r->pkg + LSW(L"，耗时 ", L", cost ") + r->cost);
+            std::wstring body = LS(L"引擎已切换到 ", L"Engine switched to ") + r->ver +
+                                L" (" + r->arch + L")\r\n" +
+                                LS(L"病毒库：", L"Database: ") + r->sigs +
+                                (r->sigDate.empty() ? std::wstring() : L" · " + r->sigDate) + L"\r\n" +
+                                LS(L"耗时：", L"Cost: ") + r->cost;
+            ShowNotice(h, LS(L"引擎切换完成", L"Engine switched"), body, false);
+            RtRestartAsync();
+            RefreshVersionInfoAsync();
+        }
+        else
+        {
+            EngineHistoryAppend(LS(L"切换", L"switch"), r->fromVer,
+                                std::wstring(), pkg.file, r->cost,
+                                LS(L"失败", L"failed"), r->msg);
+            LogLine(LSW(L"[引擎] 切换失败：", L"[ENGINE] switch failed: ") + r->msg);
+            MessageBoxW(h, r->msg.c_str(), LS(L"引擎切换失败", L"Engine switch failed"), MB_ICONERROR);
+        }
+        delete r;
+    }
+
+    if (h && IsWindow(h))
+    {
+        SetUi* u = g_su;
+        EngReloadList(u ? u->engList : NULL);
+        EngFillState(u);
+        EngApplyGate(u);
+    }
+}
+
 static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
@@ -243,7 +455,8 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 LS(L"扫描设置", L"Scan settings"),
                 LS(L"自动化", L"Automation"),
                 LS(L"实时防护", L"Real-time protection"),
-                LS(L"排除文件", L"Exclusions")
+                LS(L"排除文件", L"Exclusions"),
+                LS(L"引擎", L"Engine")
             };
             for (int p = 0; p < SET_PAGES; p++)
             {
@@ -385,8 +598,65 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 ExListAdd(u->exList, g_cfg.excludeFiles[i]);
         }
 
+        /* ---------- 页 5：引擎（多引擎切换 + 官方版本检查） ---------- */
+        {
+            int P = 5;
+            PCtl(P, h, L"BUTTON", LS(L" 在用引擎 ", L" Engine in use "), BS_GROUPBOX,
+                 10, 42, W - 20, 74, -1, g_fUI);
+            u->engL1 = PCtl(P, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 24, 58, W - 48, 18, IDS_ENG_L1, g_fUI);
+            u->engL2 = PCtl(P, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 24, 78, W - 48, 18, IDS_ENG_L2, g_fUI);
+            u->engL3 = PCtl(P, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 24, 96, W - 48, 18, IDS_ENG_L3, g_fUI);
+
+            PCtl(P, h, L"BUTTON", LS(L" 可选引擎包（engine-packages） ", L" Available packages "),
+                 BS_GROUPBOX, 10, 118, W - 20, 112, -1, g_fUI);
+            u->engList = PCtl(P, h, L"SysListView32", L"",
+                WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                22, 136, 468, 82, IDS_ENG_LIST, g_fUI);
+            {
+                struct { const wchar_t* t; int w; } cols[] = {
+                    { LS(L"版本", L"Version"), 92 },
+                    { LS(L"架构", L"Arch"),    58 },
+                    { LS(L"线路", L"Line"),    66 },
+                    { LS(L"大小", L"Size"),    72 },
+                    { LS(L"状态", L"Status"), 160 }
+                };
+                LVCOLUMNW lc;
+                for (int c = 0; c < 5; c++)
+                {
+                    ZeroMemory(&lc, sizeof(lc));
+                    lc.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+                    lc.pszText = (LPWSTR)cols[c].t;
+                    lc.cx = S(cols[c].w);
+                    lc.iSubItem = c;
+                    SendMessageW(u->engList, LVM_INSERTCOLUMNW, (WPARAM)c, (LPARAM)&lc);
+                }
+                SendMessageW(u->engList, LVM_SETEXTENDEDLISTVIEWSTYLE, 0,
+                             LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES);
+            }
+            u->engInstall = PCtl(P, h, L"BUTTON", LS(L"安装并切换", L"Install && switch"),
+                WS_TABSTOP | BS_PUSHBUTTON, 500, 136, 148, 28, IDS_ENG_INSTALL, g_fUI);
+            u->engOpenPkg = PCtl(P, h, L"BUTTON", LS(L"打开包目录", L"Open package folder"),
+                WS_TABSTOP | BS_PUSHBUTTON, 500, 170, 148, 26, IDS_ENG_OPENPKG, g_fUI);
+            u->engRefresh = PCtl(P, h, L"BUTTON", LS(L"重新扫描包", L"Rescan packages"),
+                WS_TABSTOP | BS_PUSHBUTTON, 500, 200, 148, 26, IDS_ENG_REFRESH, g_fUI);
+
+            u->engCheck = PCtl(P, h, L"BUTTON", LS(L"检查官方版本", L"Check official version"),
+                WS_TABSTOP | BS_PUSHBUTTON, 26, 238, 128, 28, IDS_ENG_CHECK, g_fUI);
+            u->engHist = PCtl(P, h, L"BUTTON", LS(L"切换历史", L"Switch history"),
+                WS_TABSTOP | BS_PUSHBUTTON, 162, 238, 104, 28, IDS_ENG_HIST, g_fUI);
+            u->engWarn = PCtl(P, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX,
+                              274, 243, W - 288, 20, IDS_ENG_WARN, g_fUI);
+            u->engHint = PCtl(P, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX,
+                              26, 270, W - 52, 20, IDS_ENG_HINT, g_fUI);
+        }
+
         DlgCtl(h, L"BUTTON", LS(L"保存", L"Save"), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 226, 310, 96, 30, IDS_OK, g_fUI);
         DlgCtl(h, L"BUTTON", LS(L"取消", L"Cancel"), WS_TABSTOP | BS_PUSHBUTTON, W - 120, 310, 96, 30, IDS_CANCEL, g_fUI);
+
+        /* 引擎页初始内容：只读目录 + 读状态缓存，不启动任何进程 */
+        EngReloadList(u->engList);
+        EngFillState(u);
+        EngApplyGate(u);
         SettingsShowPage(0);
         /* 调试/截图辅助：环境变量 CLAMV_SETTINGS_PAGE=0..3 可直接打开指定页签 */
         {
@@ -439,6 +709,74 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         }
 
         if (id == IDS_CANCEL) { DestroyWindow(h); return 0; }
+
+        /* ---------- 引擎页：打开包目录 / 重扫 / 历史 / 检查官方 / 安装切换 ---------- */
+        if (id == IDS_ENG_OPENPKG)
+        {
+            EnsureDirW(EnginePkgDirPath());
+            ShellExecuteW(h, L"open", EnginePkgDirPath().c_str(), NULL, NULL, SW_SHOWNORMAL);
+            return 0;
+        }
+        if (id == IDS_ENG_REFRESH)
+        {
+            EngReloadList(u->engList);
+            EngFillState(u);
+            EngApplyGate(u);
+            return 0;
+        }
+        if (id == IDS_ENG_HIST)
+        {
+            MessageBoxW(h, EngineHistoryText(12).c_str(),
+                        LS(L"引擎切换历史（最近 12 条）", L"Engine switch history (last 12)"),
+                        MB_ICONINFORMATION);
+            return 0;
+        }
+        if (id == IDS_ENG_CHECK)
+        {
+            EnableWindow(u->engCheck, FALSE);
+            SetTxt(u->engCheck, LS(L"检查中…", L"Checking..."));
+            EngineOfficialCheckAsync(h);
+            return 0;
+        }
+        if (id == IDS_ENG_INSTALL)
+        {
+            int sel = (int)SendMessageW(u->engList, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
+            if (sel < 0 || sel >= (int)g_engPkgs.size())
+            {
+                MessageBoxW(h, LS(L"请先在列表里选中一个引擎包。", L"Select a package first."),
+                            APP_NAME, MB_ICONINFORMATION);
+                return 0;
+            }
+            EnginePkg pkg = g_engPkgs[sel];
+            if (EngIsCurrent(pkg))
+            {
+                MessageBoxW(h, LS(L"这个包就是当前在用的引擎，不需要重复安装。",
+                                  L"This package is already the engine in use."),
+                            APP_NAME, MB_ICONINFORMATION);
+                return 0;
+            }
+            if (!pkg.usable)
+            {
+                MessageBoxW(h, (LS(L"这个包不能装在这台机器上：", L"This package cannot run here: ") + pkg.note).c_str(),
+                            APP_NAME, MB_ICONWARNING);
+                return 0;
+            }
+            std::wstring body = LS(L"将把引擎切换到 ", L"Switch engine to ") + pkg.ver + L" (" + pkg.arch + L")？\r\n\r\n"
+                + LS(L"· 会先停止正在进行的扫描与实时防护\r\n"
+                     L"· 新引擎会做四道校验，不通过自动回滚\r\n"
+                     L"· 病毒库、排除清单、隔离区都不受影响",
+                     L"· running scan and real-time protection will be stopped\r\n"
+                     L"· the new engine gets 4 checks and rolls back on failure\r\n"
+                     L"· database, exclusions and quarantine are untouched");
+            if (!ShowConfirm(h, LS(L"切换引擎", L"Switch engine"), body,
+                             LS(L"开始切换", L"Switch"), LS(L"取消", L"Cancel")))
+                return 0;
+
+            if (g_scan.running) StopScan();
+            RtStop();          /* clamd 握着 libclamav.dll，不先停掉换不动文件 */
+            EngDoInstall(h, pkg);
+            return 0;
+        }
 
         /* ---- 排除文件列表：添加 / 删除选中 / 清空 ---- */
         if (id == IDS_EXADD)
@@ -607,6 +945,23 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         break;
     }
 
+    case WM_APP_ENGCHK:
+    {
+        std::wstring* s = (std::wstring*)lp;
+        if (s)
+        {
+            if (g_su)
+            {
+                EnableWindow(g_su->engCheck, TRUE);
+                SetTxt(g_su->engCheck, LS(L"检查官方版本", L"Check official version"));
+                EngFillState(g_su);
+            }
+            MessageBoxW(h, s->c_str(), LS(L"官方引擎版本", L"Official engine version"), MB_ICONINFORMATION);
+            delete s;
+        }
+        return 0;
+    }
+
     case WM_CLOSE:
         DestroyWindow(h);
         return 0;
@@ -718,8 +1073,31 @@ enum {
 struct ConfUi {
     HWND db, log, mirror, checks, attempts, proxy, port, puser, ppass;
     HWND chkTime, chkVerbose, text;
+    /* 6.6：页签（第 1 页在线升级配置 / 第 2 页离线更新） */
+    HWND tab, dlg;
+    HWND offDir, offBr, offChk, offApply, offResult, offState, offHint, offClose;
+    HWND p1[48]; int n1;
+    HWND p2[16]; int n2;
+    int  page;
 };
 static ConfUi* g_cu = NULL;
+
+/* ---- 离线更新：校验结果 ---- */
+#define IDC_CONF_TAB  4229
+#define IDF_OFF_BASE  4230
+enum {
+    IDF_OFF_DIR = IDF_OFF_BASE, IDF_OFF_BR, IDF_OFF_CHK, IDF_OFF_APPLY,
+    IDF_OFF_RESULT, IDF_OFF_STATE, IDF_OFF_CLOSE, IDF_OFF_HINT, IDF_OFF_LABEL
+};
+
+struct OffItem {
+    std::wstring name, path, when, msg;
+    int  ver, sigs;
+    bool ok;
+};
+static std::vector<OffItem> g_offItems;
+static bool g_offReady = false;
+static std::wstring g_offDir;
 
 static std::wstring ConfValue(const std::wstring& text, const wchar_t* key)
 {
@@ -814,6 +1192,238 @@ static std::wstring ConfBuildFromUi()
     return c;
 }
 
+/* ---------------- 离线更新：校验与安装 ---------------- */
+static std::wstring OffTool(const wchar_t* exe)
+{
+    std::wstring d = g_cfg.clamavDir;
+    if (d.empty() && !g_cfg.clamscanPath.empty()) d = DirNameOf(g_cfg.clamscanPath);
+    return JoinPath(d, exe);
+}
+
+/* 解析 sigtool --info 的输出：Version / Signatures / Build time / Verification */
+static void OffParse(const std::wstring& out, OffItem& it)
+{
+    bool verified = false;
+    std::vector<std::wstring> lines = SplitLines(out);
+    for (size_t i = 0; i < lines.size(); i++)
+    {
+        std::wstring l = TrimW(lines[i]);
+        if (StartsWithW(l, L"Version: ")) it.ver = _wtoi(TrimW(l.substr(9)).c_str());
+        else if (StartsWithW(l, L"Signatures: ")) it.sigs = _wtoi(TrimW(l.substr(12)).c_str());
+        else if (StartsWithW(l, L"Build time: ")) it.when = TrimW(l.substr(12));
+        else if (ContainsW(l, L"Verification OK")) verified = true;
+        else if ((ContainsW(l, L"ERROR") || ContainsW(l, L"Corrupted") || ContainsW(l, L"Not a CVD")) && it.msg.empty())
+            it.msg = l;
+    }
+    if (verified) { it.ok = true; it.msg = LS(L"签名校验通过", L"signature verified"); }
+    else
+    {
+        it.ok = false;
+        if (it.msg.empty()) it.msg = LS(L"未通过签名校验（可能下载不完整）", L"signature check failed");
+    }
+}
+
+/* 校验单个库文件：名字必须是 main / daily / bytecode，再交给 sigtool 验签 */
+static void OffCheckOne(const std::wstring& path, OffItem& it)
+{
+    it.name = FileNameOf(path);
+    it.path = path;
+    it.ver = 0;
+    it.sigs = 0;
+    it.ok = false;
+    it.when.clear();
+    it.msg.clear();
+
+    std::wstring ext = ExtOf(it.name);
+    std::wstring stem = ext.empty() ? it.name : it.name.substr(0, it.name.size() - ext.size() - 1);
+    if (_wcsicmp(ext.c_str(), L"cvd") != 0 && _wcsicmp(ext.c_str(), L"cld") != 0)
+    { it.msg = LS(L"不是 .cvd / .cld 库文件", L"not a .cvd / .cld database"); return; }
+    if (_wcsicmp(stem.c_str(), L"main") != 0 && _wcsicmp(stem.c_str(), L"daily") != 0 &&
+        _wcsicmp(stem.c_str(), L"bytecode") != 0)
+    { it.msg = LS(L"文件名必须是 main / daily / bytecode", L"file name must be main / daily / bytecode"); return; }
+
+    std::wstring out;
+    DWORD ec = 0;
+    if (!RunCapture(OffTool(L"sigtool.exe"), L"--info \"" + path + L"\"", out, 120000, &ec))
+    { it.msg = LS(L"无法运行 sigtool.exe（检查 ClamAV 目录设置）", L"cannot run sigtool.exe"); return; }
+    OffParse(out, it);
+}
+
+static void OffScanDir(const std::wstring& dir)
+{
+    g_offItems.clear();
+    g_offReady = false;
+    g_offDir = dir;
+    if (dir.empty() || !DirExistsW(dir)) return;
+
+    WIN32_FIND_DATAW fd;
+    HANDLE fh = FindFirstFileW(JoinPath(dir, L"*").c_str(), &fd);
+    if (fh == INVALID_HANDLE_VALUE) return;
+    do
+    {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring n = fd.cFileName;
+        std::wstring ext = ExtOf(n);
+        if (_wcsicmp(ext.c_str(), L"cvd") != 0 && _wcsicmp(ext.c_str(), L"cld") != 0) continue;
+        OffItem it;
+        OffCheckOne(JoinPath(dir, n), it);
+        g_offItems.push_back(it);
+    } while (FindNextFileW(fh, &fd));
+    FindClose(fh);
+
+    g_offReady = !g_offItems.empty();
+    for (size_t i = 0; i < g_offItems.size(); i++)
+        if (!g_offItems[i].ok) g_offReady = false;
+}
+
+static std::wstring OffReport()
+{
+    std::wstring s;
+    if (g_offDir.empty())
+        return LS(L"还没有选择目录。点“浏览…”挑一个放着 main.cvd / daily.cvd 的文件夹，再点“校验”。\r\n",
+                  L"Choose a folder with main.cvd / daily.cvd first, then click Verify.\r\n");
+    if (g_offItems.empty())
+        return LS(L"该目录下没有 .cvd / .cld 文件：\r\n", L"No .cvd / .cld files in:\r\n") + g_offDir + L"\r\n";
+
+    for (size_t i = 0; i < g_offItems.size(); i++)
+    {
+        const OffItem& it = g_offItems[i];
+        s += it.ok ? L"[通过] " : L"[失败] ";
+        s += it.name;
+        s += L"    ";
+        if (it.ok)
+        {
+            s += LS(L"版本 ", L"version ") + WInt(it.ver);
+            s += L"  ·  " + FormatThousands(it.sigs) + LS(L" 个签名", L" sigs");
+            if (!it.when.empty()) s += L"  ·  " + it.when;
+        }
+        else
+        {
+            s += it.msg;
+        }
+        s += L"\r\n";
+    }
+
+    s += L"\r\n";
+    s += LS(L"本地库：", L"Local database: ");
+    s += g_scan.sigs.empty() ? std::wstring(L"-") : g_scan.sigs;
+    s += LS(L" 个签名", L" sigs");
+    if (!g_scan.sigDate.empty()) s += L"  ·  " + g_scan.sigDate;
+    s += L"\r\n";
+    s += g_offReady ? LS(L"结论：校验通过，可以执行更新。", L"Result: verified, ready to apply.")
+                    : LS(L"结论：有文件没通过校验，先换一份离线包。", L"Result: verification failed.");
+    return s;
+}
+
+/* 覆盖本地库 + 让 clamd 重新加载 */
+static bool OffApply(std::wstring& err)
+{
+    if (!g_offReady) return false;
+    /* 库目录：优先用设置里的病毒库目录，没配置就退回 ClamAV 安装目录下的 database */
+    std::wstring db = g_cfg.dbDir;
+    if (db.empty())
+    {
+        std::wstring cd0 = g_cfg.clamavDir;
+        if (cd0.empty() && !g_cfg.clamscanPath.empty()) cd0 = DirNameOf(g_cfg.clamscanPath);
+        if (!cd0.empty() && DirExistsW(JoinPath(cd0, L"database"))) db = JoinPath(cd0, L"database");
+    }
+    if (db.empty())
+    { err = LS(L"找不到病毒库目录：请在选项设置里填写病毒库目录。", L"Database folder not found: set it in Options."); return false; }
+    EnsureDirW(db);
+
+    for (size_t i = 0; i < g_offItems.size(); i++)
+    {
+        const OffItem& it = g_offItems[i];
+        if (!it.ok) continue;
+        std::wstring dst = JoinPath(db, it.name);
+        std::wstring bak = dst + L".old";
+        if (FileExistsW(bak)) DeleteFileW(bak.c_str());
+        if (FileExistsW(dst) && !MoveFileExW(dst.c_str(), bak.c_str(), MOVEFILE_REPLACE_EXISTING))
+        { err = LS(L"旧库改名失败：", L"Cannot rename the old database: ") + dst; return false; }
+        if (!CopyFileW(it.path.c_str(), dst.c_str(), FALSE))
+        { err = LS(L"复制失败：", L"Copy failed: ") + it.path; return false; }
+    }
+
+    /* 让 clamd 用上新库：实时防护在跑就重启它（clamd 启动时才读库），
+       否则试一下 clamdscan --reload（没有 clamd 在跑时它只会报错，无害） */
+    if (RtIsActive())
+    {
+        LogLine(LS(L"[离线] 实时防护重新启动以加载新库", L"[Offline] restarting realtime protection to load the new database"));
+        RtRestartAsync();
+    }
+    else
+    {
+        std::wstring cd = OffTool(L"clamdscan.exe");
+        if (FileExistsW(cd))
+        {
+            std::wstring out;
+            DWORD ec = 0;
+            std::wstring conf = JoinPath(g_cfg.logDir, L"clamd-rt.conf");
+            std::wstring args = FileExistsW(conf) ? (L"--config=\"" + conf + L"\" --reload") : std::wstring(L"--reload");
+            RunCapture(cd, args, out, 30000, &ec);
+        }
+    }
+    RefreshVersionInfoAsync();
+    return true;
+}
+
+/* 页签初始化：第 2 页控件、第 1 页整体下移、分组 */
+static void ConfBuildPages(ConfUi* u, HWND h)
+{
+    u->n1 = 0;
+    u->n2 = 0;
+
+    /* ---- 第 2 页：离线更新 ---- */
+    u->offHint = DlgCtl(h, L"STATIC",
+        LS(L"离线更新：选一个放着离线库文件的目录（daily.cvd / main.cvd，或 .cld）。程序先用 sigtool 验签与读版本，全部通过后才能覆盖本地库；覆盖后会让 clamd 重新加载，实时防护立即用上新库。",
+           L"Offline update: pick a folder with daily.cvd / main.cvd (or .cld). Files are verified with sigtool first; only a fully verified set can replace the local database, then clamd is reloaded."),
+        SS_LEFT, 16, 46, 748, 40, IDF_OFF_HINT, g_fUI);
+
+    DlgCtl(h, L"STATIC", LS(L"离线库目录", L"Folder"), SS_LEFT, 22, 96, 92, 20, IDF_OFF_LABEL, g_fUI);
+    u->offDir = DlgCtl(h, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 116, 92, 540, 24, IDF_OFF_DIR, g_fUI);
+    u->offBr = DlgCtl(h, L"BUTTON", LS(L"浏览…", L"Browse..."), WS_TABSTOP | BS_PUSHBUTTON, 664, 90, 96, 28, IDF_OFF_BR, g_fUI);
+
+    u->offChk = DlgCtl(h, L"BUTTON", LS(L"校验离线库", L"Verify"), WS_TABSTOP | BS_PUSHBUTTON, 16, 126, 150, 30, IDF_OFF_CHK, g_fUI);
+    u->offApply = DlgCtl(h, L"BUTTON", LS(L"校验并更新", L"Apply update"), WS_TABSTOP | BS_PUSHBUTTON, 176, 126, 150, 30, IDF_OFF_APPLY, g_fUI);
+    EnableWindow(u->offApply, FALSE);
+
+    DlgCtl(h, L"STATIC", LS(L"校验结果", L"Verification result"), SS_LEFT, 16, 168, 300, 20, IDF_OFF_LABEL, g_fUI);
+    u->offResult = DlgCtl(h, L"EDIT", L"",
+        WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
+        16, 190, 748, 410, IDF_OFF_RESULT, g_fMono);
+    u->offState = DlgCtl(h, L"STATIC", LS(L"状态：未校验", L"Status: not verified"), SS_LEFT, 16, 612, 620, 22, IDF_OFF_STATE, g_fUI);
+    u->offClose = DlgCtl(h, L"BUTTON", LS(L"关闭", L"Close"), WS_TABSTOP | BS_PUSHBUTTON, 664, 606, 96, 30, IDF_OFF_CLOSE, g_fUI);
+
+    /* ---- 分组：第 1 页控件整体下移 S(36)，避开页签 ---- */
+    for (HWND c = GetWindow(h, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
+    {
+        int id = GetDlgCtrlID(c);
+        if (id == IDC_CONF_TAB) continue;
+        if (id >= IDF_OFF_BASE)
+        {
+            if (u->n2 < 16) u->p2[u->n2++] = c;
+            continue;
+        }
+        RECT r;
+        GetWindowRect(c, &r);
+        MapWindowPoints(NULL, h, (POINT*)&r, 2);
+        SetWindowPos(c, NULL, r.left, r.top + S(36), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (u->n1 < 48) u->p1[u->n1++] = c;
+    }
+
+    /* 第 1 页的内容框缩短一点，给“关闭”留位置（宽度必须显式给，否则会被设成 0 而看不见） */
+    if (u->text) SetWindowPos(u->text, NULL, 0, 0, S(780 - 32), S(236), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+static void ConfShowPage(ConfUi* u, int page)
+{
+    if (!u) return;
+    u->page = page;
+    TabCtrl_SetCurSel(u->tab, page);
+    for (int i = 0; i < u->n1; i++) ShowWindow(u->p1[i], page == 0 ? SW_SHOW : SW_HIDE);
+    for (int i = 0; i < u->n2; i++) ShowWindow(u->p2[i], page == 1 ? SW_SHOW : SW_HIDE);
+}
+
 static LRESULT CALLBACK ConfProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
@@ -822,6 +1432,23 @@ static LRESULT CALLBACK ConfProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     {
         ConfUi* u = g_cu;
         int W = 780;
+        u->dlg = h;
+        u->page = 0;
+
+        /* 顶部页签：在线升级配置 / 离线更新 */
+        u->tab = DlgCtl(h, WC_TABCONTROLW, L"", WS_TABSTOP | WS_CLIPSIBLINGS,
+                        10, 8, 760, 28, IDC_CONF_TAB, g_fUI);
+        {
+            std::wstring t0 = LS(L"在线升级配置", L"Online update");
+            std::wstring t1 = LS(L"离线更新", L"Offline update");
+            TCITEMW ti;
+            ZeroMemory(&ti, sizeof(ti));
+            ti.mask = TCIF_TEXT;
+            ti.pszText = (LPWSTR)t0.c_str();
+            SendMessageW(u->tab, TCM_INSERTITEMW, 0, (LPARAM)&ti);
+            ti.pszText = (LPWSTR)t1.c_str();
+            SendMessageW(u->tab, TCM_INSERTITEMW, 1, (LPARAM)&ti);
+        }
         DlgCtl(h, L"STATIC", LS(L"修改下表后点击“应用表单到文本”，确认下方配置内容无误再“保存配置”。",
                                  L"Edit the fields, click \"Apply form to text\", then check the text and click \"Save config\"."),
                SS_LEFT, 16, 10, W - 32, 20, -1, g_fUI);
@@ -861,13 +1488,28 @@ static LRESULT CALLBACK ConfProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
         DlgCtl(h, L"BUTTON", LS(L"应用表单到文本", L"Apply form to text"), WS_TABSTOP | BS_PUSHBUTTON, 22, 288, 150, 30, IDF_APPLY, g_fUI);
         DlgCtl(h, L"BUTTON", LS(L"从文件重新载入", L"Reload from file"), WS_TABSTOP | BS_PUSHBUTTON, 180, 288, 140, 30, IDF_RELOAD, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"保存配置", L"Save config"), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 240, 288, 110, 30, IDF_SAVE, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"关闭", L"Close"), WS_TABSTOP | BS_PUSHBUTTON, W - 120, 288, 96, 30, IDF_CLOSE, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"保存配置", L"Save config"), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 252, 288, 120, 30, IDF_SAVE, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"关闭", L"Close"), WS_TABSTOP | BS_PUSHBUTTON, W - 124, 288, 100, 30, IDF_CLOSE, g_fUI);
 
         DlgCtl(h, L"STATIC", LS(L"配置文件内容（可直接编辑）：", L"freshclam.conf content (editable):"), SS_LEFT, 16, 338, 300, 20, -1, g_fUI);
         u->text = DlgCtl(h, L"EDIT", L"",
             WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_HSCROLL | ES_AUTOHSCROLL,
             16, 360, W - 32, 270, IDF_TEXT, g_fMono);
+
+        ConfBuildPages(u, h);
+        ConfShowPage(u, 0);
+        /* 调试开关：CLAMV_CONF_PAGE=1 直接切到离线更新页（离屏核对用） */
+        {
+            wchar_t buf[8];
+            if (GetEnvironmentVariableW(L"CLAMV_CONF_PAGE", buf, 8) > 0 && _wtoi(buf) == 1)
+                ConfShowPage(u, 1);
+            if (GetEnvironmentVariableW(L"CLAMV_CONF_DIR", buf, 0) > 0 && g_offDir.empty() && u->offDir)
+            {
+                wchar_t dir[MAX_PATH * 2];
+                if (GetEnvironmentVariableW(L"CLAMV_CONF_DIR", dir, MAX_PATH * 2) > 0)
+                    SetTxt(u->offDir, dir);
+            }
+        }
         return 0;
     }
 
@@ -876,6 +1518,75 @@ static LRESULT CALLBACK ConfProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         int id = LOWORD(wp);
         ConfUi* u = g_cu;
         if (!u) break;
+
+        /* ---- 离线更新页 ---- */
+        if (id == IDF_OFF_BR)
+        {
+            std::wstring d = PickFolder(h, LS(L"选择离线库目录", L"Select offline database folder"));
+            if (!d.empty())
+            {
+                SetTxt(u->offDir, d);
+                SetTxt(u->offResult, OffReport());
+            }
+            return 0;
+        }
+        if (id == IDF_OFF_CHK)
+        {
+            std::wstring dir = TrimW(GetTxt(u->offDir));
+            if (dir.empty())
+            {
+                MessageBoxW(h, LS(L"请先选择存放离线库文件的目录。", L"Choose the folder with the offline database first."),
+                            APP_NAME, MB_ICONINFORMATION);
+                return 0;
+            }
+            if (!DirExistsW(dir))
+            {
+                MessageBoxW(h, (LS(L"目录不存在：\n", L"Folder not found:\n") + dir).c_str(), APP_NAME, MB_ICONWARNING);
+                return 0;
+            }
+            HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
+            OffScanDir(dir);
+            SetTxt(u->offResult, OffReport());
+            EnableWindow(u->offApply, g_offReady ? TRUE : FALSE);
+            SetTxt(u->offState, g_offReady
+                   ? LS(L"状态：校验通过，可以执行更新", L"Status: verified, ready to apply")
+                   : LS(L"状态：校验未通过，未做任何改动", L"Status: verification failed, nothing changed"));
+            LogLine(LS(L"[离线] 校验目录 ", L"[Offline] verified folder ") + dir +
+                    (g_offReady ? LS(L"：通过", L": OK") : LS(L"：未通过", L": FAILED")));
+            SetCursor(old);
+            return 0;
+        }
+        if (id == IDF_OFF_APPLY)
+        {
+            if (!g_offReady)
+            {
+                MessageBoxW(h, LS(L"先点“校验离线库”，全部通过后才能更新。", L"Verify the files first."), APP_NAME, MB_ICONINFORMATION);
+                return 0;
+            }
+            if (MessageBoxW(h, LS(L"将用校验通过的离线库覆盖本地病毒库，并让 clamd 重新加载。\n继续吗？",
+                                  L"Replace the local database with the verified files and reload clamd?\nContinue?"),
+                            APP_NAME, MB_ICONQUESTION | MB_YESNO | MB_DEFBUTTON1) != IDYES) return 0;
+
+            std::wstring err;
+            HCURSOR old = SetCursor(LoadCursorW(NULL, IDC_WAIT));
+            bool done = OffApply(err);
+            SetCursor(old);
+            if (!done)
+            {
+                MessageBoxW(h, (LS(L"更新失败：", L"Update failed: ") + err).c_str(), APP_NAME, MB_ICONWARNING);
+                LogLine(LS(L"[离线] 更新失败：", L"[Offline] failed: ") + err);
+                return 0;
+            }
+            LogLine(LS(L"[离线] 已用离线库更新：", L"[Offline] applied: ") + g_offDir);
+            SetTxt(u->offResult, OffReport() +
+                   LS(L"\r\n\r\n已更新。旧库留在病毒库目录里，文件名后缀 .old。",
+                      L"\r\n\r\nDone. The previous database is kept as *.old in the database folder."));
+            SetTxt(u->offState, LS(L"状态：已更新，实时防护已换用新库", L"Status: applied, realtime protection reloaded"));
+            MessageBoxW(h, LS(L"离线库已更新，版本信息稍后刷新。", L"Offline database applied; version info will refresh shortly."),
+                        APP_NAME, MB_ICONINFORMATION);
+            return 0;
+        }
+        if (id == IDF_OFF_CLOSE) { DestroyWindow(h); return 0; }
 
         if (id == IDF_BR_DB || id == IDF_BR_LOG)
         {
@@ -916,6 +1627,18 @@ static LRESULT CALLBACK ConfProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         break;
     }
 
+    case WM_NOTIFY:
+    {
+        LPNMHDR nh = (LPNMHDR)lp;
+        if (nh && nh->idFrom == IDC_CONF_TAB && nh->code == TCN_SELCHANGE && g_cu)
+        {
+            int sel = TabCtrl_GetCurSel(g_cu->tab);
+            ConfShowPage(g_cu, sel == 1 ? 1 : 0);
+            return 0;
+        }
+        break;
+    }
+
     case WM_CLOSE:
         DestroyWindow(h);
         return 0;
@@ -946,8 +1669,8 @@ void ShowFreshclamDialog(HWND owner)
     ZeroMemory(&u, sizeof(u));
     g_cu = &u;
 
-    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardFreshclam", LS(L"freshclam.conf 升级配置", L"freshclam.conf - Update settings"),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(780), S(676), owner, NULL, g_hInst, NULL);
+    HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardFreshclam", LS(L"升级配置（freshclam.conf）", L"Update settings (freshclam.conf)"),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(780), S(712), owner, NULL, g_hInst, NULL);
     if (!h) { g_cu = NULL; return; }
 
     std::wstring text = ReadTextFileW(g_cfg.freshclamConf);
@@ -957,7 +1680,7 @@ void ShowFreshclamDialog(HWND owner)
     if (TrimW(GetTxt(u.db)).empty()) SetTxt(u.db, g_cfg.dbDir);
     if (TrimW(GetTxt(u.log)).empty()) SetTxt(u.log, JoinPath(g_cfg.logDir, L"freshclam.log"));
 
-    CenterDialog(h, owner, 780, 676);
+    CenterDialog(h, owner, 780, 712);
     ShowWindow(h, SW_SHOW);
     RunModal(h, owner);
     g_cu = NULL;
@@ -967,7 +1690,7 @@ void ShowFreshclamDialog(HWND owner)
    3. 隔离区
    ================================================================== */
 #define IDQ_BASE 4400
-enum { IDQ_LIST = IDQ_BASE, IDQ_RESTORE, IDQ_DELETE, IDQ_REFRESH, IDQ_OPEN, IDQ_CLEAR, IDQ_CLOSE, IDQ_INFO };
+enum { IDQ_LIST = IDQ_BASE, IDQ_RESTORE, IDQ_DELETE, IDQ_REFRESH, IDQ_OPEN, IDQ_CLEAR, IDQ_CLOSE, IDQ_INFO, IDQ_RESTEXCL };
 
 static HWND g_qList = NULL;
 static HWND g_qInfo = NULL;
@@ -1019,6 +1742,16 @@ static std::wstring QuarSelectedId()
     return std::wstring(buf);
 }
 
+/* 把隔离区里恢复出来的文件加入排除清单（去重，大小写不敏感），返回是否新增 */
+static bool QuarAddExclude(const std::wstring& path)
+{
+    if (path.empty()) return false;
+    for (size_t i = 0; i < g_cfg.excludeFiles.size(); i++)
+        if (_wcsicmp(g_cfg.excludeFiles[i].c_str(), path.c_str()) == 0) return false;
+    g_cfg.excludeFiles.push_back(path);
+    SaveSettings();
+    return true;
+}
 static LRESULT CALLBACK QuarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
     switch (msg)
@@ -1027,7 +1760,7 @@ static LRESULT CALLBACK QuarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     {
         g_qList = DlgCtl(h, WC_LISTVIEWW, L"",
             WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-            16, 16, 788, 330, IDQ_LIST, g_fUI);
+            16, 16, 868, 330, IDQ_LIST, g_fUI);
         SendMessageW(g_qList, LVM_SETEXTENDEDLISTVIEWSTYLE,
                      LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES,
                      LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
@@ -1044,14 +1777,15 @@ static LRESULT CALLBACK QuarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             SendMessageW(g_qList, LVM_INSERTCOLUMNW, (WPARAM)i, (LPARAM)&col);
         }
 
-        g_qInfo = DlgCtl(h, L"STATIC", L"", SS_LEFT, 16, 356, 400, 22, IDQ_INFO, g_fUI);
+        g_qInfo = DlgCtl(h, L"STATIC", L"", SS_LEFT, 16, 356, 560, 22, IDQ_INFO, g_fUI);
 
         DlgCtl(h, L"BUTTON", LS(L"恢复选中文件", L"Restore"), WS_TABSTOP | BS_PUSHBUTTON, 16, 388, 130, 32, IDQ_RESTORE, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"删除选中文件", L"Delete file"), WS_TABSTOP | BS_PUSHBUTTON, 156, 388, 130, 32, IDQ_DELETE, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"刷新", L"Refresh"), WS_TABSTOP | BS_PUSHBUTTON, 296, 388, 80, 32, IDQ_REFRESH, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"打开隔离区目录", L"Open folder"), WS_TABSTOP | BS_PUSHBUTTON, 386, 388, 140, 32, IDQ_OPEN, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"清空隔离区", L"Clear all"), WS_TABSTOP | BS_PUSHBUTTON, 536, 388, 120, 32, IDQ_CLEAR, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"关闭", L"Close"), WS_TABSTOP | BS_DEFPUSHBUTTON, 714, 388, 90, 32, IDQ_CLOSE, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"恢复并排除", L"Restore + exclude"), WS_TABSTOP | BS_PUSHBUTTON, 156, 388, 130, 32, IDQ_RESTEXCL, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"删除选中文件", L"Delete file"), WS_TABSTOP | BS_PUSHBUTTON, 296, 388, 130, 32, IDQ_DELETE, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"刷新", L"Refresh"), WS_TABSTOP | BS_PUSHBUTTON, 436, 388, 80, 32, IDQ_REFRESH, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"打开隔离区目录", L"Open folder"), WS_TABSTOP | BS_PUSHBUTTON, 526, 388, 140, 32, IDQ_OPEN, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"清空隔离区", L"Clear all"), WS_TABSTOP | BS_PUSHBUTTON, 676, 388, 100, 32, IDQ_CLEAR, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"关闭", L"Close"), WS_TABSTOP | BS_DEFPUSHBUTTON, 794, 388, 90, 32, IDQ_CLOSE, g_fUI);
 
         return 0;
     }
@@ -1072,7 +1806,29 @@ static LRESULT CALLBACK QuarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             else MessageBoxW(h, (LS(L"恢复失败：", L"Restore failed: ") + err).c_str(), APP_NAME, MB_ICONWARNING);
             return 0;
         }
-        if (id == IDQ_DELETE)
+        if (id == IDQ_RESTEXCL)
+        {
+            std::wstring id2 = QuarSelectedId();
+            if (id2.empty()) { MessageBoxW(h, LS(L"请先选择一个文件。", L"Select a file first."), APP_NAME, MB_ICONINFORMATION); return 0; }
+            std::wstring orig;
+            {
+                std::vector<QuarEntry> v = LoadQuarantine();
+                for (size_t i = 0; i < v.size(); i++) if (v[i].id == id2) orig = v[i].origPath;
+            }
+            std::wstring err;
+            if (!RestoreQuarantine(id2, err))
+            {
+                MessageBoxW(h, (LS(L"恢复失败：", L"Restore failed: ") + err).c_str(), APP_NAME, MB_ICONWARNING);
+                return 0;
+            }
+            bool added = QuarAddExclude(orig);
+            LogLine(LS(L"[隔离区] 已恢复并排除 ", L"[Quarantine] restored + excluded ") + id2 + L" -> " + orig);
+            QuarReload();
+            std::wstring m = added ? LS(L"已恢复文件，并加入排除清单：\n", L"File restored and added to the exclusion list:\n")
+                                   : LS(L"已恢复文件（该路径本来就在排除清单里）：\n", L"File restored (path was already excluded):\n");
+            MessageBoxW(h, (m + orig).c_str(), APP_NAME, MB_ICONINFORMATION);
+            return 0;
+        }        if (id == IDQ_DELETE)
         {
             std::wstring id2 = QuarSelectedId();
             if (id2.empty()) { MessageBoxW(h, LS(L"请先选择一个文件。", L"Select a file first."), APP_NAME, MB_ICONINFORMATION); return 0; }
@@ -1124,10 +1880,10 @@ void ShowQuarantineDialog(HWND owner)
 
     EnsureDirW(g_cfg.quarantineDir);
     HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardQuarantine", LS(L"隔离区", L"Quarantine"),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(820), S(470), owner, NULL, g_hInst, NULL);
+        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(900), S(470), owner, NULL, g_hInst, NULL);
     if (!h) return;
 
-    CenterDialog(h, owner, 820, 470);
+    CenterDialog(h, owner, 900, 470);
     ShowWindow(h, SW_SHOW);
     QuarReload();
     RunModal(h, owner);

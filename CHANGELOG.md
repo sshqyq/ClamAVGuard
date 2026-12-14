@@ -3,6 +3,65 @@
 本文件记录本项目的所有重要变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [7.0.0] - 2026-12-14
+
+### 新增：多引擎切换的基础设施（第一步）
+- 程序目录确立多引擎结构：`engine\`（在用引擎，含 4 个主程序 + 23 个 DLL）、`engine-packages\`（手工放官方包）、`engine\.staging\`（解压校验区）、`engine-backups\`（回滚备份）、`database\`（病毒库，跨引擎共用）、`certs\`（CVD 验签证书）、`temp\`。
+- 新增 `config\engine-state.ini`：`EngineDir/EngineVer/EngineArch/EngineSigs/SigDate/KnownCount/PkgName/InstalledAt/CapsHash`。启动**只读这份缓存**，不启动任何进程；版本探测结果变化时才回写，不再整份重写 `settings.ini`。
+- 新增 `src\engine.cpp`：本机原生架构识别（`IsWow64Process2` 优先，回退 `GetNativeSystemInfo`，不用 `IsWow64Process`）、包名解析（`clamav-<ver>.win.<arch>.zip`，x64/amd64/win64 等归一）、能力表与版本比较（按数字段，`1.10 > 1.9`）、切换历史 `config\engine-history.tsv`。
+- 路径单点化：`ApplyEnginePaths()` 让 `engine\clamscan.exe` 优先于 `settings.ini` 里的旧路径，避免"界面显示新引擎、实际调老外部路径"。
+- 实时防护配置从 `logs\clamd-rt.conf` 迁到 `config\clamd-rt.conf`（日志目录被误清不应等于配置丢失）。
+
+### 修复：引擎目录独立后病毒库被静默丢弃（重要）
+- 症状：`clamd` 启动即退出(1)；`clamscan` 不报错但 `Known viruses: 0`、`Scanned files: 0`、退出码 2 —— 看起来扫完了，其实一个特征都没加载。
+- 根因：1.5+ 引擎加载带分离签名的 CVD 时必须能找到根证书目录。过去能跑是因为 `certs\` 恰好躺在 exe 旁边；引擎搬进 `engine\` 后这层巧合消失，`clamd` 报 `Invalid certs directory '...\engine\certs'`。
+- 处理：按能力表显式传证书目录 —— `clamscan --cvdcertsdir=<程序目录>\certs`、`clamd` conf 与 `freshclam` conf 写 `CVDCertsDirectory`；1.4.x 判定为不支持时全部跳过（否则 1.4 会 `Unknown option` 直接退出）。
+- `--version` 探测同时带上库与证书目录，否则只回一行 `ClamAV 1.5.5`，签名数与库时间全空。
+
+### 变更
+- 版本号统一 7.0：窗口标题、标题区大号版本号（改为直接取 `APP_VER`）、`FILEVERSION/PRODUCTVERSION 7,0,0,0`。
+- 会话日志新增 `[引擎]` 行：版本 · 架构 · 库版本(时间) · engine\ 还是外部路径 · clamscan 路径 · 库目录。
+- 发布目录改为 `D:\Tools\ClamAVGuard\`（配置文件、病毒库、引擎均在该目录内）。
+
+### 新增：第二步——「引擎」页签与安装切换流水线
+- 「选项设置」页签 5 → 6，末位新增「引擎」页：上半部「在用引擎」（引擎版本 · 架构 · engine\ 还是外部路径 · 包名 / 病毒库版本 · 库时间 · 特征数 / 安装时间 · 不适用能力），下半部「可选引擎包」五列列表（版本 / 架构 / 线路 / 大小 / 状态），按钮：安装并切换 · 打开包目录 · 重新扫描包 · 检查官方版本 · 切换历史。
+- 包列表按 `clamav-<ver>.win.<arch>.zip` 解析，架构归一（x64/amd64/win64 → x64 等）；不适用本机架构的包标「不可用 · 本机 x64」；当前在用的版本标「当前使用」；载入后默认选中第一个可安装且非当前的包，省掉一次点击。
+- 安装切换走完整流水线（后台线程，主窗只收进度消息）：清空 `engine\.staging` → 解压（优先系统 `tar.exe -xf`，退回 PowerShell `Expand-Archive`）→ 定位引擎根目录（官方包常多一层同名目录）→ **四道校验**（核心文件齐全 / PE 架构与本机一致 / 能报出版本 / 特征数非空非 0）→ 备份原 `engine\` 到 `engine-backups\<版本>_<架构>_<时间戳>` → 清空并写入新引擎 → 复验。任一步失败自动回滚到原引擎，`engine\` 不会停在半新半旧状态。
+- 架构判定读解压后 `clamscan.exe` 的 PE 头 Machine 字段，不信包名；与本机原生架构（`IsWow64Process2`，回退 `GetNativeSystemInfo`）比对。
+- 切换前先强制结束扫描与实时防护（`StopScan()` / `RtStop()`），并弹确认框说明会中断当前任务；切换期间显示分阶段进度条（清理暂存 / 解压 / 校验 / 备份 / 替换 / 复验），进度窗禁止中途关闭。
+- 成功后半自动收尾：写 `engine-state.ini` + `settings.ini` 版本缓存 + `engine-history.tsv`、刷新标题区版本信息、按需重启实时防护。
+- 「检查官方版本」：后台拉 GitHub `Cisco-Talos/clamav` 的 releases/latest，写 `config\engine-update.ini`（LastCheck / OfficialVer / LocalVer / Source），引擎页底部常显「上次检查 … · 官方最新 …」。
+- 「切换历史」窗口读 `config\engine-history.tsv`：时间 / 动作 / 从版本 / 到版本 / 架构 / 包名 / 耗时 / sigs / 结果 / 说明。
+- 按能力表置灰：低版本引擎不支持的选项在页签里置灰并强制取消勾选，引擎页底部列出「不适用」项（如 1.4.x 的 `CVDCertsDirectory`）。
+- 证书目录补齐：安装时把 `certs\clamav.crt` 一并放进 `engine\certs\`，兼容只认自己目录证书的 1.4.x。
+
+### 修复：升级配置窗口布局
+- 「校验结果」「离线库目录」两个静态标签用 `-1` 当控件 ID，被页签分组逻辑当成第 1 页控件整体下移后仍然显示 —— 第 1 页出现「校验结果」与「每天检查次数」叠字，第 2 页反而丢了「离线库目录」标签。改为独立 ID，归入离线页。
+- 下方「配置文件内容」多行框缩放时只给了高度、宽度传 0，实际宽度为 0 整块看不见。改为显式给宽度。
+- 修掉 `freshclam.conf` 里 `CVDCertsDirectory` 重复两行的问题（`PatchCertsLine` 追加前先判重，已存在则不再追加）。
+- 第 1 页「保存配置」与「关闭」按钮贴边，拉开间距。
+
+### 实测
+- 引擎切换端到端跑通：1.5.5 → 1.4.7（11 秒）→ 1.5.5（18 秒），两次均记「成功」，`engine-state.ini` 与 `engine-history.tsv` 同步更新，`clamscan --version` 输出 `ClamAV 1.5.5/28210/2026-12-13 14:26`。
+- 启动到打 `[引擎]` 日志约 0.24 秒（只读 `engine-state.ini`，不起进程）。
+
+## [6.8.0] - 2026-12-14
+
+### 新增：升级配置对话框加「离线更新」页签
+- 「升级配置（freshclam.conf）」窗口顶部改为两个页签：**在线升级配置**（原有 freshclam 各项）/ **离线更新**（拷贝离线库文件覆盖本地库）。窗口高度 676 → 712，居中尺寸同步。
+- 离线更新流程：`浏览…` 选目录 → `校验离线库` → 对目录内每个 `.cvd/.cld` 调 `sigtool --info`：先校验文件名必须是 `main` / `daily` / `bytecode`，再读 `Version` / `Signatures` / `Build time`，并以输出里出现 `Verification OK` 作为验签通过判据；任一文件不通过则 `校验并更新` 保持禁用。
+- 校验结果框按 `[通过]/[失败]` 逐条列出（通过项带版本号、签名数、构建时间；失败项带 `sigtool` 的 ERROR 行），末尾附本地库当前签名数与库时间，并给出结论。
+- `校验并更新` 会先二次确认，然后把旧库改名 `*.old`、覆盖新库、重启实时防护（重启 clamd 才会重新读库）让新库立刻生效，再异步刷新界面里的库版本信息；病毒库目录优先取设置里的路径，未配置时回退 `ClamAV 安装目录\database`。
+- 版本号统一为 6.8：窗口标题、标题区大号版本号、`APP_VER`、`FILEVERSION/PRODUCTVERSION 6,8,0,0`。
+
+## [6.6.1] - 2026-12-13
+
+### 变更：「病毒库升级」页签改名为「升级配置」
+- 该页签点开的是 `freshclam.conf` 各项设置，真正的“立即升级”入口在主页按钮 / F6 / 托盘菜单，原名容易误导；页签改为「升级配置」，窗口标题改为「升级配置（freshclam.conf）」。
+
+### 新增：隔离区加「恢复并排除」
+- 隔离区窗口 820×470 → 900×470，按钮由 6 个变 7 个：恢复选中文件 / **恢复并排除** / 删除选中文件 / 刷新 / 打开隔离区目录 / 清空隔离区 / 关闭。
+- 「恢复并排除」= 把文件恢复到原路径 + 把原路径写入 `config\exclusions.ini`（大小写不敏感去重），恢复后不会再被扫出来或实时拦截。
 ## [6.6.0] - 2026-12-13
 
 ### 新增：点击实时防护气泡 → 打开主界面并定位到那条查杀记录

@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 6.6  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 6.6  -  Antivirus Frontend"
-#define APP_VER     L"6.6.0"
+#define APP_TITLE   L"ClamAV Guard 7.0  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 7.0  -  Antivirus Frontend"
+#define APP_VER     L"7.0"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -56,6 +56,9 @@ inline std::wstring LSW(const std::wstring& zh, const std::wstring& en)
 #define WM_APP_RT_DONE  (WM_APP + 6)   /* 实时防护启动/重启线程结束 */
 #define WM_APP_MEMCHK   (WM_APP + 7)   /* WPARAM = 采样到的 CPU 利用率（百分比） */
 #define WM_APP_QUIET_HIDE (WM_APP + 8) /* 隐藏模式下"把主界面收回去"的内部请求 */
+#define WM_APP_ENGPROG (WM_APP + 9)   /* WPARAM = 百分比，LPARAM = new std::wstring 阶段说明 */
+#define WM_APP_ENGDONE (WM_APP + 10)  /* LPARAM = new EngineSwitchResult */
+#define WM_APP_ENGCHK  (WM_APP + 11)  /* LPARAM = new std::wstring 官方版本检查结果 */
 
 /* 老 MinGW（GCC 3.4.2 那套 shellapi.h）没有这几个气泡通知码，自己补 */
 #ifndef NIN_BALLOONUSERCLICK
@@ -254,6 +257,31 @@ struct VerInfo {
     bool ok;
 };
 
+/* ---------------- 引擎状态（7.0：多引擎切换的缓存与能力判定） ---------------- */
+struct EngineState {
+    std::wstring dir;          /* 在用引擎目录（一般就是 <程序目录>\engine） */
+    std::wstring ver;          /* 1.5.5 这种纯版本号，空 = 未知 */
+    std::wstring arch;         /* x64 / win32 / arm64 */
+    std::wstring sigs;         /* 病毒库版本号 */
+    std::wstring sigDate;      /* 病毒库时间 */
+    std::wstring known;        /* 特征总数 */
+    std::wstring pkg;          /* 来源包名或 manual-copy 标记 */
+    std::wstring installedAt;
+    std::wstring capsHash;     /* 生成 prepared 配置时用的能力表哈希 */
+};
+extern EngineState g_eng;      /* 启动只读本缓存，不启动任何进程 */
+
+struct EnginePkg {
+    std::wstring file;         /* 文件名 */
+    std::wstring ver;          /* 解析出的版本 */
+    std::wstring arch;         /* x64 / win32 / arm64 / ? */
+    std::wstring line;         /* LTS / Latest / 预发布 */
+    unsigned __int64 size;     /* 字节 */
+    bool         usable;       /* 架构与本机一致 */
+    bool         osOk;         /* 系统版本满足 1.x 要求 */
+    std::wstring note;         /* 状态说明 */
+};
+
 /* ---------------- 全局 ---------------- */
 extern Settings g_cfg;
 extern bool g_silentJob;   /* 后台静默任务：不弹任何提示窗口 */
@@ -272,6 +300,48 @@ extern HFONT g_fUI;
 extern HFONT g_fBold;
 extern HFONT g_fBig;
 extern HFONT g_fMono;
+
+/* ---------------- engine.cpp（7.0 引擎目录 / 状态 / 能力） ---------------- */
+std::wstring EngineDirPath();        /* <程序目录>\engine            */
+std::wstring EnginePkgDirPath();     /* <程序目录>\engine-packages   */
+std::wstring EngineStagingPath();    /* <程序目录>\engine\.staging   */
+std::wstring EngineBackupDirPath();  /* <程序目录>\engine-backups    */
+std::wstring EngineTempDirPath();    /* <程序目录>\temp              */
+std::wstring CertsDirPath();         /* <程序目录>\certs             */
+std::wstring ConfigDirPath();        /* <程序目录>\config            */
+void EnsureEngineDirs();             /* 幂等建目录，纯 FileExists 级开销 */
+std::wstring EngineStatePath();      /* config\engine-state.ini      */
+std::wstring EngineUpdatePath();     /* config\engine-update.ini     */
+std::wstring EngineHistoryPath();    /* config\engine-history.tsv    */
+void LoadEngineState();              /* 只读文件，不跑进程 */
+bool SaveEngineState();
+std::wstring LocalArch();            /* 本机原生架构 x64 / win32 / arm64 */
+bool  EngineInUseDir();              /* engine\ 下确有 clamscan.exe */
+void  ApplyEnginePaths(Settings& s); /* 路径单点化：engine\ 优先 */
+bool  EngineVerAtLeast(const std::wstring& have, const wchar_t* need);
+bool  EngineSupports(const wchar_t* capKey);   /* 未知版本一律返回 true */
+std::wstring EngineCapsHash();
+std::wstring EngineSummaryLine();    /* 写日志/状态栏用的一行摘要 */
+std::vector<EnginePkg> EngineListPackages();
+void  EngineHistoryAppend(const std::wstring& action, const std::wstring& from,
+                          const std::wstring& to, const std::wstring& pkg,
+                          const std::wstring& cost, const std::wstring& result,
+                          const std::wstring& note);
+
+/* ---- 7.0：安装 / 切换（后台线程 + 进度消息） ---- */
+struct EngineSwitchResult {
+    bool ok;
+    std::wstring ver, arch, sigs, sigDate, pkg, msg, cost;
+    std::wstring fromVer;
+};
+
+void EngineInstallAsync(HWND notify, const std::wstring& pkgPath, const std::wstring& pkgName);
+void EngineApplySwitchResult(const EngineSwitchResult& r);   /* 只在 UI 线程调用 */
+std::wstring EngineHistoryText(int maxLines);
+void EngineOfficialCheckAsync(HWND notify);
+std::wstring EngineUpdateCacheRead();                        /* 读 config\engine-update.ini 摘要 */
+bool EngineCertsFileOk();                                    /* certs\clamav.crt 是否可用 */
+std::wstring EngineCapList(bool onlyUnsupported);            /* 能力表转文字 */
 
 /* ---------------- util.cpp ---------------- */
 std::wstring WidenA(const std::string& s);

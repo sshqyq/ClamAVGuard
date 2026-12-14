@@ -78,6 +78,10 @@ static HACCEL g_hAccel = NULL;
 static HMENU  g_hMenuBar = NULL;   /* 底图模式下自绘菜单条用 */
 static HICON g_hIconBig = NULL;
 static HICON g_hIconSmall = NULL;
+
+/* 7.3 托盘图标三态（原色 / 绿 / 红） */
+static void TrayApplyState(bool force);
+static void TrayNotifyThreat();
 static HBRUSH g_bgBrush = NULL;
 static HBRUSH g_cardBrush = NULL;
 static HPEN   g_borderPen = NULL;
@@ -907,6 +911,7 @@ static void ApplyOneThreat(HWND h, int row, int act)
             f + L" -> " + out);
     if (g_hStatus) SetStatusPart(1, LSW(L"已完成 ", L"Done: ") + out);
     InvalidateRect(h, NULL, FALSE);
+    TrayApplyState(false);      /* 7.3：处置完一条，若已无待处理项就回到绿色 */
 }
 
 /* 点清单某一条 -> 弹出该文件的处理对话框（隔离 / 删除 / 忽略 / 排除此文件） */
@@ -994,10 +999,110 @@ static void PopupMenuAt(HWND h, int idx, int cx, int cy)
 }
 
 /* ==================================================================
+   7.3 托盘图标三态
+        实时防护未开启 → 原色（app.ico 的蓝盾）
+        实时防护开启   → 绿
+        发现威胁       → 红（有未处理项时一直保持；自动处置的也算，至少红 3 分钟）
+
+   做法是把源图标的蓝色系像素换色相：白色对勾、灰色描边、透明边缘都不动，
+   所以不需要额外维护三份 .ico 资源，视觉上与现在完全一致。
+   ================================================================== */
+static HICON g_hIconOn = NULL;      /* 绿：实时防护正常 */
+static HICON g_hIconAlert = NULL;   /* 红：发现威胁 */
+
+static HICON MakeTintedIcon(HICON src, int size, double targetHue)
+{
+    if (!src || size <= 0) return NULL;
+
+    BITMAPINFO bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = size;
+    bi.bmiHeader.biHeight = -size;
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    void* bits = NULL;
+    HDC hdc = GetDC(NULL);
+    HBITMAP dib = CreateDIBSection(hdc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+    ReleaseDC(NULL, hdc);
+    if (!dib || !bits) return NULL;
+    ZeroMemory(bits, (size_t)size * size * 4);
+
+    HDC mem = CreateCompatibleDC(NULL);
+    HGDIOBJ old = SelectObject(mem, dib);
+    DrawIconEx(mem, 0, 0, src, size, size, 0, NULL, DI_NORMAL);
+    SelectObject(mem, old);
+    DeleteDC(mem);
+
+    unsigned char* p = (unsigned char*)bits;
+    for (int i = 0; i < size * size; i++)
+    {
+        unsigned char* q = p + i * 4;          /* BGRA */
+        if (q[3] == 0) continue;
+        double b = q[0] / 255.0, g = q[1] / 255.0, r = q[2] / 255.0;
+        double mx = (r > g) ? ((r > b) ? r : b) : ((g > b) ? g : b);
+        double mn = (r < g) ? ((r < b) ? r : b) : ((g < b) ? g : b);
+        double d = mx - mn;
+        if (d < 0.10) continue;                /* 白色对勾、灰色描边：不换色 */
+
+        double hue;
+        if (mx == r)      hue = 60.0 * fmod((g - b) / d, 6.0);
+        else if (mx == g) hue = 60.0 * ((b - r) / d + 2.0);
+        else              hue = 60.0 * ((r - g) / d + 4.0);
+        if (hue < 0) hue += 360.0;
+        if (hue < 170.0 || hue > 265.0) continue;   /* 只改蓝色系 */
+
+        double l = (mx + mn) / 2.0;
+        double den = 1.0 - fabs(2.0 * l - 1.0);
+        double s = (den > 1e-6) ? (d / den) : 0.0;
+
+        /* HSL -> RGB（只换 H） */
+        double c = (1.0 - fabs(2.0 * l - 1.0)) * s;
+        double hp = targetHue / 60.0;
+        double x = c * (1.0 - fabs(fmod(hp, 2.0) - 1.0));
+        double r1 = 0, g1 = 0, b1 = 0;
+        int seg = ((int)hp) % 6;
+        if (seg == 0)      { r1 = c; g1 = x; }
+        else if (seg == 1) { r1 = x; g1 = c; }
+        else if (seg == 2) { g1 = c; b1 = x; }
+        else if (seg == 3) { g1 = x; b1 = c; }
+        else if (seg == 4) { r1 = x; b1 = c; }
+        else               { r1 = c; b1 = x; }
+        double m = l - c / 2.0;
+        q[2] = (unsigned char)((r1 + m) * 255.0 + 0.5);
+        q[1] = (unsigned char)((g1 + m) * 255.0 + 0.5);
+        q[0] = (unsigned char)((b1 + m) * 255.0 + 0.5);
+    }
+
+    HBITMAP hMask = CreateBitmap(size, size, 1, 1, NULL);
+    ICONINFO ii;
+    ZeroMemory(&ii, sizeof(ii));
+    ii.fIcon = TRUE;
+    ii.hbmMask = hMask;
+    ii.hbmColor = dib;
+    HICON out = CreateIconIndirect(&ii);
+    DeleteObject(dib);
+    DeleteObject(hMask);
+    return out;
+}
+
+/* ==================================================================
    托盘
    ================================================================== */
+static void TrayApplyState(bool force);
+static int  TrayCalcState();
+static HICON TrayIconForState(int st);
+static std::wstring TrayTipForState(int st);
+static HWND g_trayHwnd = NULL;
+static int  g_trayState = -1;            /* 0=原色 1=绿 2=红 */
+static DWORD g_trayAlertUntil = 0;       /* 命中后至少保持红色到这个 tick */
+
 static void TrayAdd(HWND h)
 {
+    g_trayHwnd = h;
+    g_trayState = TrayCalcState();
     NOTIFYICONDATAW nid;
     ZeroMemory(&nid, sizeof(nid));
     nid.cbSize = sizeof(nid);
@@ -1005,8 +1110,9 @@ static void TrayAdd(HWND h)
     nid.uID = 1;
     nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     nid.uCallbackMessage = WM_APP_TRAY;
-    nid.hIcon = g_hIconSmall ? g_hIconSmall : LoadIconW(NULL, IDI_APPLICATION);
-    lstrcpynW(nid.szTip, LS(APP_TITLE, APP_TITLE_EN), 63);
+    nid.hIcon = TrayIconForState(g_trayState);
+    if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    lstrcpynW(nid.szTip, TrayTipForState(g_trayState).c_str(), 127);
     g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &nid) != 0);
 }
 
@@ -1049,8 +1155,76 @@ static void TrayBalloon(const std::wstring& title, const std::wstring& text, DWO
     Shell_NotifyIconW(NIM_MODIFY, &nid);
 }
 
-static HDC     g_preDC = NULL;
-static HBITMAP g_preBmp = NULL;
+/* 未处理的威胁条数（action 为空 = 还没处置） */
+static int TrayPendingThreats()
+{
+    int n = 0;
+    for (size_t i = 0; i < g_threats.size(); i++)
+        if (g_threats[i].action.empty()) n++;
+    return n;
+}
+
+static int TrayCalcState()
+{
+    /* 截图/联调用：CLAMV_TRAY_FORCE=0|1|2 直接指定状态 */
+    wchar_t fb[8];
+    DWORD fn = GetEnvironmentVariableW(L"CLAMV_TRAY_FORCE", fb, 8);
+    if (fn > 0 && fn < 8) return (int)wcstol(fb, NULL, 10);
+
+    if (!RtIsActive()) return 0;                      /* 实时防护没在跑 → 原色 */
+    if (TrayPendingThreats() > 0) return 2;           /* 还有没处理的 → 红 */
+    if (g_trayAlertUntil && (long)(GetTickCount() - g_trayAlertUntil) < 0) return 2;
+    return 1;                                         /* 正常防护 → 绿 */
+}
+
+static HICON TrayIconForState(int st)
+{
+    if (st == 1 && g_hIconOn)    return g_hIconOn;
+    if (st == 2 && g_hIconAlert) return g_hIconAlert;
+    return g_hIconSmall;
+}
+
+static std::wstring TrayTipForState(int st)
+{
+    std::wstring tip = LS(APP_TITLE, APP_TITLE_EN);
+    if (st == 1)
+        tip += LS(L"  —  实时防护已开启", L"  -  real-time protection on");
+    else if (st == 2)
+    {
+        int p = TrayPendingThreats();
+        tip += LS(L"  —  发现威胁", L"  -  threat found");
+        if (p > 0) tip += LS(L"（", L" (") + WInt(p) + LS(L" 项待处理）", L" pending)");
+    }
+    return tip;
+}
+
+static void TrayApplyState(bool force)
+{
+    int st = TrayCalcState();
+    if (!force && st == g_trayState) return;
+    g_trayState = st;
+    if (!g_trayAdded || !g_trayHwnd) return;
+
+    NOTIFYICONDATAW nid;
+    ZeroMemory(&nid, sizeof(nid));
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = g_trayHwnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_TIP;
+    nid.hIcon = TrayIconForState(st);
+    if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    lstrcpynW(nid.szTip, TrayTipForState(st).c_str(), 127);
+    Shell_NotifyIconW(NIM_MODIFY, &nid);
+}
+
+/* 实时防护命中：立刻转红，自动处置的情况下也保持 3 分钟，避免一闪而过 */
+static void TrayNotifyThreat()
+{
+    g_trayAlertUntil = GetTickCount() + 180000;
+    TrayApplyState(false);
+}
+
+static HDC     g_preDC = NULL;static HBITMAP g_preBmp = NULL;
 static int     g_preW = 0, g_preH = 0;
 
 static void PrewarmUI(HWND h);   /* 先声明：唤出前先把完整首帧画出 */
@@ -4865,6 +5039,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                            L"[RT] Policy: report only (findings go to the result list for you to handle)"));
             RefreshInfoPanel();
             InvalidateRect(h, NULL, FALSE);
+            TrayApplyState(false);      /* 7.3：实时防护启动 → 托盘转绿 */
         }
         else if (ev->kind == RT_EV_HIT)
         {
@@ -4905,6 +5080,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                                 L"Protection: safe - threat added to the result list"));
             RefreshInfoPanel();
             InvalidateRect(h, NULL, FALSE);
+            TrayNotifyThreat();        /* 7.3：命中 → 托盘转红，至少保持 3 分钟 */
         }
         else if (ev->kind == RT_EV_ERROR)
         {
@@ -4953,6 +5129,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_TIMER:
+        /* 7.3：每秒校正一次托盘图标。实时防护被停掉、威胁处理完、命中保持期满，
+           都靠这里回到正确的颜色，不依赖事件是否齐全 */
+        if (wp == 1) TrayApplyState(false);
         if (wp == 3)
         {
             if (s_spinOn)
@@ -5360,6 +5539,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
                                      GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), 0);
     if (!g_hIconBig) g_hIconBig = MakeShieldIcon(32);
     if (!g_hIconSmall) g_hIconSmall = MakeShieldIcon(16);
+
+    /* 7.3：由上面这份图标现场着色出绿/红两套，切换时 NIM_MODIFY 换句柄即可 */
+    g_hIconOn    = MakeTintedIcon(g_hIconSmall, 32, 132.0);   /* 绿 */
+    g_hIconAlert = MakeTintedIcon(g_hIconSmall, 32, 355.0);   /* 红 */
 
     /* 类名必须存在一个生命周期覆盖注册与建窗的变量里：
        直接写 MainClass().c_str() 会让临时 wstring 在语句结束时析构，

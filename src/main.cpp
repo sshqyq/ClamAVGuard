@@ -1685,9 +1685,158 @@ static int     g_preW = 0, g_preH = 0;
 static DWORD   g_bootTick = 0;
 static bool    g_firstFrameDone = false;
 
+/* ------------------------------------------------------------------
+   启动首帧诊断（CLAMV_BOOTDIAG=1 才生效，正常使用零开销）
+   目的：回答"窗口已经显示出来了，子控件到底画了没有、什么时候画的"。
+   做法：给几个代表性控件挂一个计数窗口过程，记录首次 WM_PAINT 相对
+   ShowWindow 的时刻，并在几个时间点把计数写进日志。
+   ------------------------------------------------------------------ */
+static HWND    s_diagKid[6];
+static WNDPROC s_diagOld[6];
+static int     s_diagPaint[6];
+static int     s_diagErase[6];
+static int     s_diagN = 0;
+static DWORD   s_diagShowTick = 0;
+static bool    s_diagOn = false;
+
+static LRESULT CALLBACK DiagKidProc(HWND h, UINT m, WPARAM wp, LPARAM lp)
+{
+    int i;
+    for (i = 0; i < s_diagN; i++)
+        if (s_diagKid[i] == h) break;
+    if (i < s_diagN)
+    {
+        if (m == WM_PAINT)
+        {
+            if (s_diagPaint[i] == 0 && s_diagShowTick)
+                LogLine(LSW(L"[诊断] 子控件#", L"[Diag] child #") + WInt(i)
+                        + LSW(L" 首次 WM_PAINT：显示后 ", L" first WM_PAINT after show ")
+                        + WInt((int)(GetTickCount() - s_diagShowTick)) + L" ms");
+            s_diagPaint[i]++;
+        }
+        else if (m == WM_ERASEBKGND) s_diagErase[i]++;
+        return CallWindowProcW(s_diagOld[i], h, m, wp, lp);
+    }
+    return DefWindowProcW(h, m, wp, lp);
+}
+
+static void DiagHook(HWND h)
+{
+    if (GetEnvironmentVariableW(L"CLAMV_BOOTDIAG", NULL, 0) <= 0) return;
+    s_diagOn = true;
+    HWND kids[6];
+    kids[0] = g_hBtn[1];      /* “我的电脑”自绘按钮 */
+    kids[1] = g_hBig;         /* 主查杀大按钮 */
+    kids[2] = g_hList;        /* 结果列表 */
+    kids[3] = g_hTab[0];      /* 顶部页签 */
+    kids[4] = g_hSumInfo;     /* 汇总条 */
+    kids[5] = g_hEmpty;       /* 空态提示 */
+    int i;
+    s_diagN = 0;
+    for (i = 0; i < 6; i++)
+    {
+        if (!kids[i] || !IsWindow(kids[i])) continue;
+        s_diagKid[s_diagN] = kids[i];
+        s_diagPaint[s_diagN] = 0;
+        s_diagErase[s_diagN] = 0;
+        s_diagOld[s_diagN] = (WNDPROC)SetWindowLongPtrW(kids[i], GWLP_WNDPROC, (LONG_PTR)DiagKidProc);
+        s_diagN++;
+    }
+    s_diagShowTick = GetTickCount();
+    LogLine(LSW(L"[诊断] 已挂钩子控件 ", L"[Diag] hooked children ") + WInt(s_diagN)
+            + LSW(L" 个；挂钩时主窗可见=", L"; main visible at hook=")
+            + (IsWindowVisible(h) ? L"1" : L"0"));
+    LogLine(LS(L"[诊断] 挂钩时已收到 WM_PAINT 的控件数见下方统计", L"[Diag] see following stats"));
+    int k;
+    for (k = 0; k < s_diagN; k++)
+    {
+        RECT ur;
+        bool dirty = GetUpdateRect(s_diagKid[k], &ur, FALSE) != FALSE;
+        LogLine(LSW(L"[诊断] 控件#", L"[Diag] child #") + WInt(k)
+                + LSW(L" 待重绘区=", L" dirty=") + (dirty ? L"有" : L"无")
+                + LSW(L" 可见=", L" visible=") + (IsWindowVisible(s_diagKid[k]) ? L"1" : L"0"));
+    }
+}
+
+static void DiagDump(const wchar_t* tag)
+{
+    if (!s_diagOn) return;
+    std::wstring s = L"[诊断] ";
+    s += tag;
+    s += LSW(L" 显示后 ", L" after show ");
+    s += WInt((int)(GetTickCount() - s_diagShowTick));
+    s += L" ms";
+    int i;
+    for (i = 0; i < s_diagN; i++)
+    {
+        s += L" | #";
+        s += WInt(i);
+        s += L" P=";
+        s += WInt(s_diagPaint[i]);
+        s += L" E=";
+        s += WInt(s_diagErase[i]);
+    }
+    LogLine(s);
+}
+
 static void PrewarmUI(HWND h);   /* 先声明：唤出前先把完整首帧画出 */
-static void RepaintAll(HWND h);  /* 先声明：唤出后统一做"整窗真重绘" */
-static void BlitPreFrame(HWND h);/* 先声明：把首帧快照贴到窗口表面（隐藏态执行） */
+
+/* ------------------------------------------------------------------
+   7.6.6 首次露面的正确做法：先遮蔽、再整帧画完、最后一次揭示
+
+   为什么必须这么做（7.6.2~7.6.5 的"隐藏态贴快照"为什么不行）：
+   1) 隐藏窗口没有可见区域，GetDC + BitBlt 的落笔会被 win32k 丢弃，贴了等于没贴；
+   2) 子控件在父窗隐藏时不收 WM_PAINT，快照里永远只有底图；
+   3) 主窗带 WS_CLIPCHILDREN，父窗的 BitBlt 本来就画不进子控件矩形，
+      子控件内容只能由子控件自己画——它们只有在窗口"可见"之后才画。
+   于是窗口一露出来必然是"底图 + 子控件白块"，等子控件陆续画完才补齐。
+
+   DWM 遮蔽（DWMWA_CLOAK）恰好提供了"窗口已可见、DWM 却不合成"的中间态：
+   子控件照常绘制，用户什么也看不到；画完撤掉遮蔽，第一帧就是成品。
+   老系统（Win7 无此属性）退化为"显示后同步画完"，仍比等消息循环强。
+   ------------------------------------------------------------------ */
+static void DwiCloak(HWND h, bool on)
+{
+    typedef HRESULT (WINAPI *PFN_DwmSetWindowAttribute)(HWND, DWORD, LPCVOID, DWORD);
+    static PFN_DwmSetWindowAttribute pfn = NULL;
+    static bool tried = false;
+    if (!tried)
+    {
+        tried = true;
+        HMODULE m = LoadLibraryW(L"dwmapi.dll");
+        if (m) pfn = (PFN_DwmSetWindowAttribute)GetProcAddress(m, "DwmSetWindowAttribute");
+    }
+    if (!pfn || !h) return;
+    BOOL v = on ? TRUE : FALSE;
+    HRESULT hr = pfn(h, 13 /* DWMWA_CLOAK */, &v, sizeof(v));
+    if (s_diagOn)
+    {
+        wchar_t hx[16];
+        wsprintfW(hx, L"%08X", (unsigned)hr);
+        LogLine(LSW(L"[诊断] DWM 遮蔽 -> ", L"[Diag] cloak -> ") + std::wstring(on ? L"开" : L"关")
+                + LSW(L"，hr=", L", hr=") + hx);
+    }
+}
+
+static BOOL CALLBACK PaintChildNowProc(HWND c, LPARAM lp)
+{
+    (void)lp;
+    if (!IsWindow(c) || !IsWindowVisible(c)) return TRUE;
+    InvalidateRect(c, NULL, TRUE);   /* 带擦除：首次成图必须让子控件自己铺底色 */
+    UpdateWindow(c);                 /* 同步画完，不等消息循环 */
+    return TRUE;
+}
+
+static void PaintFirstFrameNow(HWND h)
+{
+    if (!h || !IsWindow(h)) return;
+    InvalidateRect(h, NULL, FALSE);
+    UpdateWindow(h);                 /* 父窗：整幅底图（快照存在时就是一次 BitBlt） */
+    EnumChildWindows(h, PaintChildNowProc, 0);
+}
+static void PrewarmUI(HWND h);   /* 先声明：唤出前先把完整首帧画出 */
+static void DwiCloak(HWND h, bool on);      /* DWM 遮蔽：画的过程对用户不可见 */
+static void PaintFirstFrameNow(HWND h);     /* 父窗 + 全部子控件同步画完 */
 static void FlushLogRing(HWND h);/* 先声明：把静默期攒下的日志灌进日志框 */
 
 /* ------------------------------------------------------------------
@@ -1720,19 +1869,22 @@ static void ShowMainWindow()
         /* 兜底：不管前面谁把它弄显示了，这里先收回去，保证接下来是"藏着重画" */
         if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
 
-        /* 首帧预热：底图 + 全部子控件（文字/表头/状态栏）一次合成到内存位图 */
+        /* 首帧预热：底图（标题、页签、状态栏等文字层）一次合成到内存位图 */
         if (g_uiBmp && !g_preDC) PrewarmUI(h);
 
-        /* 7.6.2 的关键顺序：窗口还藏着的时候，把首帧快照直接贴到窗口表面。
-           先画、后显示，而不是"先显示、等 WM_PAINT"：
-           - 不会出现一块白底（窗口已显示、WM_PAINT 还没到的那一两帧）；
-           - 也不会带出窗口原来位置上的桌面内容（拖影/残影）。
-           SetWindowRgn 同时改成不立即重绘（见 ApplyMainRoundRgn）。 */
-        if (g_preDC) BlitPreFrame(h);
-
+        /* 7.6.6 起改为"DWM 遮蔽 → 整帧画完 → 一次性揭示"：
+           窗口先被 DWM cloak 隐藏，此时它已经是"可见窗口"，子控件会真正收到
+           WM_PAINT（7.6.5 及更早是在隐藏态先贴一张快照，可子控件在隐藏态根本
+           不画，快照里只有底图；窗口一露出来就是"只有底图 + 白块"，靠 900ms 后
+           的整窗重绘补，用户看到的正是那一段）。
+           现在把父窗与全部子控件同步画完，再把遮蔽撤掉，用户看到的第一帧就是成品。 */
+        DiagHook(h);              /* 诊断：记录显示瞬间各子控件的重绘状态 */
+        DwiCloak(h, true);        /* 先遮蔽：画的过程用户看不到 */
         ShowWindow(h, SW_SHOW);
         SetForegroundWindow(h);
-        UpdateWindow(h);          /* 同步把这一帧刷出去，不等消息循环 */
+        PaintFirstFrameNow(h);    /* 父窗 + 全部子控件，同步画完 */
+        DwiCloak(h, false);       /* 画完了再揭示：原子地出现完整界面 */
+        DiagDump(L"揭示后");
 
         if (g_bootTick)
             LogLine(LSW(L"[窗口] 首次显示完成 ", L"[Window] first show done ")
@@ -1759,16 +1911,10 @@ static void ShowMainWindow()
     if (g_scan.engine.empty()) RefreshVersionInfoAsync();
 }
 
-/* 首帧快照 → 窗口表面。窗口此时还是隐藏的，GDI 照样能画；
-   等 ShowWindow/DWM 第一次合成时，客户区里已经是完整画面。 */
-static void BlitPreFrame(HWND h)
-{
-    if (!h || !g_preDC || !IsWindow(h)) return;
-    HDC wdc = GetDC(h);
-    if (!wdc) return;
-    BitBlt(wdc, 0, 0, g_preW, g_preH, g_preDC, 0, 0, SRCCOPY);
-    ReleaseDC(h, wdc);
-}
+/* 首帧快照 → 窗口表面。
+   7.6.6：只剩 WM_PAINT 里的那一次使用（窗口已可见、由 UpdateWindow/RedrawWindow
+   驱动）。原先"窗口还隐藏时 BitBlt 到窗口 DC"的做法已删除：隐藏窗口没有可见区域，
+   GDI 的落笔被丢弃，实际什么也没留下，反而让"先画后显"看起来是对的。 */
 
 /* 首帧成图的那一刻记一笔：从 WinMain 入口算起的总耗时写进日志。
    "启动高效"从此是一个可比较的数字，而不是感觉。 */
@@ -1782,25 +1928,10 @@ static void MarkFirstFrame()
 }
 
 /* ------------------------------------------------------------------ */
-static BOOL CALLBACK InvalidateChildProc(HWND c, LPARAM lp)
-{
-    (void)lp;
-    InvalidateRect(c, NULL, FALSE);   /* 7.6.2：不擦背景，避免重绘时先露白再回填 */
-    return TRUE;
-}
-
-/* 强制整窗真重绘：父窗 + 全部子控件一起作废，再同步刷出来。
-   首帧快照只要有一处不对（尺寸不符、子控件当时还没就位），这一步都会纠正，
-   不会留下"窗口在、字没有"的僵死画面。
-   7.6.2：去掉 RDW_ERASE —— 底图会整幅覆盖客户区，先擦一遍反而会在重绘途中露底色。 */
-static void RepaintAll(HWND h)
-{
-    if (!h || !IsWindow(h)) return;
-    InvalidateRect(h, NULL, FALSE);
-    EnumChildWindows(h, InvalidateChildProc, 0);
-    RedrawWindow(h, NULL, NULL,
-        RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
-}
+/* 7.6.6：原先这里还有一个 RepaintAll()（显示后整窗重绘一次）与它的 900ms 定时器。
+   它的唯一用途是补"首帧快照里没有子控件"这个洞，也就是用户看到白屏/只剩底图的
+   那一段。现在首帧在 DWM 遮蔽下就画完整了，这条补丁连同 InvalidateChildProc
+   一起删掉——少一次整窗重绘，也就少一次二次闪动。 */
 
 /* ==================================================================
    皮肤绘制：渐变圆角块、图标
@@ -4322,10 +4453,11 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
     DrawAutoBadge(hdc);
 }
 
-/* 启动预热：在窗口还没显示的时候，把首帧要画的全部内容先画进内存双缓冲，
-   再复制一份"首帧快照"。这样底图缩放、字体度量、文字排版这些一次性开销都发生在
-   用户看不见的时候，窗口第一次出现就是完整画面，不会再出现底图先出、文字表格后补的分段刷新。
-   WinMain 在 ShowWindow 之前调用；首帧 WM_PAINT 直接用快照贴图。 */
+/* 启动预热：在窗口还没显示的时候，先把"父窗底图"画进内存双缓冲，再复制一份首帧快照。
+   底图缩放、字体度量、文字排版这些一次性开销都发生在用户看不见的时候，
+   首帧 WM_PAINT 因此只是一次 1:1 BitBlt。
+   7.6.6：快照里不含子控件（隐藏态画不出来，见下方说明），子控件改在 DWM 遮蔽下
+   由 PaintFirstFrameNow 真画一遍，两者合起来才是"整帧画完再出现"。 */
 
 static void PrewarmUI(HWND h)
 {
@@ -4355,13 +4487,11 @@ static void PrewarmUI(HWND h)
     SelectObject(dc, bmp);
     BitBlt(dc, 0, 0, W, H, g_cacheDC, 0, 0, SRCCOPY);
 
-    /* 关键一步：把子控件（扫描项、标签页、查杀清单、日志框、大按钮）一起画进
-       "同一张"快照。WM_PRINT 会让系统按各控件的位置和大小，逐个调用它们的
-       WM_PRINTCLIENT / 自绘流程，owner-draw 按钮的标题与说明文字也就一起上来了。
-       这样首帧贴出去的就是完整画面：文字、图标、表格全在，而不是先出一整张
-       空底图、再等子控件一个个把字补上去。 */
-    SendMessageW(h, WM_PRINT, (WPARAM)dc,
-                 PRF_CLIENT | PRF_CHILDREN | PRF_ERASEBKGND);
+    /* 7.6.6：这里原先还想用 SendMessage(WM_PRINT, PRF_CHILDREN) 把子控件一起画进
+       快照，实测无效——此刻父窗还是隐藏的，子控件 IsWindowVisible 为假，
+       DefWindowProc 的 PRF_CHILDREN 一趟就跳过了，快照里只有底图。
+       快照从此只负责"父窗底图"这一件事；子控件改由 PaintFirstFrameNow 在
+       DWM 遮蔽状态下真画一遍（见 ShowMainWindow）。 */
 
     g_preDC = dc;
     g_preBmp = bmp;
@@ -6051,7 +6181,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         {
             /* 唤出后的一次性自愈：900ms 再整窗校一次，补偿首帧快照可能的缺项 */
             KillTimer(h, 13);
-            RepaintAll(h);
+            /* 7.6.6：揭示前整帧已画完，这里不再整窗重绘（那会二次刷新、带来闪动）。
+               只留一次诊断采样，便于核实"揭示后 900ms 内有没有东西还被补画"。 */
+            DiagDump(L"900ms 检查");
             return 0;
         }
         if (wp == 11)

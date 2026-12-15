@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 7.6.5  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 7.6.5  -  Antivirus Frontend"
-#define APP_VER     L"7.6.5"
+#define APP_TITLE   L"ClamAV Guard 7.6.6  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 7.6.6  -  Antivirus Frontend"
+#define APP_VER     L"7.6.6"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0

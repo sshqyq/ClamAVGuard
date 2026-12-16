@@ -314,6 +314,32 @@ bool WriteFileBytes(const std::wstring& p, const std::string& data)
     return ok;
 }
 
+/* 7.6.7：原子写 —— 先写同目录 .tmp，再 MoveFileEx 替换。
+   直接 CREATE_ALWAYS 覆盖时，一旦断电/被强杀，文件就是半截：
+   隔离区索引变空、排除清单被截断，比"没写成"更糟。 */
+bool WriteFileBytesAtomic(const std::wstring& p, const std::string& data)
+{
+    EnsureDirW(DirNameOf(p));
+    std::wstring tmp = p + L".tmp";
+    if (!WriteFileBytes(tmp, data))
+    {
+        DeleteFileW(tmp.c_str());
+        return WriteFileBytes(p, data);          /* 临时文件都写不了：退回直写 */
+    }
+    if (MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH))
+        return true;
+    DeleteFileW(tmp.c_str());
+    return WriteFileBytes(p, data);              /* 替换被占用：直写兜底 */
+}
+
+bool WriteTextFileAtomicW(const std::wstring& p, const std::wstring& text)
+{
+    std::string data;
+    data += (char)0xEF; data += (char)0xBB; data += (char)0xBF;
+    data += WideToUtf8(text);
+    return WriteFileBytesAtomic(p, data);
+}
+
 std::wstring ReadTextFileW(const std::wstring& p)
 {
     std::string raw = ReadFileBytes(p);

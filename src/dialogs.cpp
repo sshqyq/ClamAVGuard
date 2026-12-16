@@ -929,7 +929,9 @@ static LRESULT CALLBACK MgrProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
 
             if (g_scan.running) StopScan();
-            RtStop();
+            /* 7.6.7：实时防护不再在 UI 线程里同步停（最坏要等几十秒，窗口会"未响应"）。
+               改成由引擎切换线程在 EngineSetSwitching(true) 之后自己停，
+               顺序仍然是"先停防护、再动引擎目录"。 */
             EngDoInstall(h, pkg);
             return 0;
         }
@@ -978,7 +980,9 @@ static LRESULT CALLBACK MgrProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                              LS(L"开始回退", L"Roll back"), LS(L"取消", L"Cancel")))
                 return 0;
             if (g_scan.running) StopScan();
-            RtStop();
+            /* 7.6.7：实时防护不再在 UI 线程里同步停（最坏要等几十秒，窗口会"未响应"）。
+               改成由引擎切换线程在 EngineSetSwitching(true) 之后自己停，
+               顺序仍然是"先停防护、再动引擎目录"。 */
             EngRunSwitch(h, 1, dir, b.ver + L" (" + b.arch + L")");
             return 0;
         }
@@ -1078,7 +1082,9 @@ static LRESULT CALLBACK MgrProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 return 0;
 
             if (g_scan.running) StopScan();
-            RtStop();
+            /* 7.6.7：实时防护不再在 UI 线程里同步停（最坏要等几十秒，窗口会"未响应"）。
+               改成由引擎切换线程在 EngineSetSwitching(true) 之后自己停，
+               顺序仍然是"先停防护、再动引擎目录"。 */
             EngRunSwitch(h, 1, bak, fromVer + L" (" + arch + L")");
             HistReload();
             return 0;

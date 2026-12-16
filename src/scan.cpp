@@ -839,6 +839,10 @@ void OnOutputLine(const std::wstring& line)
 void ApplyThreatActions(int forceAction /* -1 = 用设置里的默认方式 */)
 {
     int mode = (forceAction >= 0) ? forceAction : g_cfg.action;
+    if (g_threats.empty()) return;
+    /* 7.6.7：自动隔离/删除可能一次命中几百条，逐条刷新会让界面长时间无响应 */
+    BeginThreatBatch();
+    QuarantineBatchBegin();
     for (size_t i = 0; i < g_threats.size(); i++)
     {
         if (!g_threats[i].action.empty()) continue;
@@ -859,6 +863,8 @@ void ApplyThreatActions(int forceAction /* -1 = 用设置里的默认方式 */)
         UpdateThreatAction(g_threats[i].row, act);
         if (act != LS(L"仅报告", L"Reported")) LogLine(LS(L"[处理] ", L"[Action] ") + g_threats[i].file + L" -> " + act);
     }
+    QuarantineBatchEnd();
+    EndThreatBatch();
 }
 
 void OnJobFinished(DWORD exitCode)
@@ -1022,11 +1028,18 @@ void OnJobFinished(DWORD exitCode)
     /* 静默标记只在"后台自动任务"这一轮里有效，任务一结束就复位，
        否则后续手动操作的提示框会被它一直压住，出现"失败却不弹框" */
     g_silentJob = false;
+
+    /* 7.6.7：扫描期间挂起的整表排序，到这里统一补一次 */
+    ApplyPendingThreatSort();
 }
 
 /* ==================================================================
    版本 / 病毒库信息探测
    ================================================================== */
+/* 7.6.7：版本探测的单飞/节流状态（定义必须早于探测线程） */
+static LONG  s_verBusy = 0;
+static DWORD s_verLast = 0;
+
 struct ProbeCtx { int dummy; };
 
 static DWORD WINAPI VersionProbeThread(LPVOID)
@@ -1075,14 +1088,30 @@ static DWORD WINAPI VersionProbeThread(LPVOID)
     }
     if (g_hUi) PostMessageW(g_hUi, WM_APP_VERINFO, 0, (LPARAM)vi);
     else delete vi;
+    InterlockedExchange(&s_verBusy, 0);      /* 7.6.7：放行下一次探测 */
     return 0;
 }
 
+/* 7.6.7：版本探测加单飞 + 最小间隔。
+   以前每次调用都起一个线程跑 clamscan --version（每次要加载 3.6M 条特征，
+   最多 3 次 ×20 秒重试）。而它在启动、扫描结束、升级结束、切引擎后都会被调，
+   一旦连着触发，就是好几个 clamscan 同时在啃磁盘和内存。 */
 void RefreshVersionInfoAsync()
 {
+    if (InterlockedCompareExchange(&s_verBusy, 1, 0) != 0) return;   /* 已有探测在跑 */
+    DWORD now = GetTickCount();
+    if (s_verLast != 0 && (DWORD)(now - s_verLast) < 3000)
+    {
+        InterlockedExchange(&s_verBusy, 0);    /* 刚探过，节流 */
+        RefreshDbFileInfo();
+        return;
+    }
+    s_verLast = now;
+
     DWORD tid = 0;
     HANDLE h = CreateThread(NULL, 0, VersionProbeThread, NULL, 0, &tid);
     if (h) CloseHandle(h);
+    else InterlockedExchange(&s_verBusy, 0);
     RefreshDbFileInfo();
 }
 
@@ -1222,35 +1251,65 @@ static std::wstring QuarIndexPath()
     return JoinPath(g_cfg.quarantineDir, L"index.txt");
 }
 
+/* ------------------------------------------------------------------
+   7.6.7：隔离区索引改成"内存副本 + 脏标记"
+   ------------------------------------------------------------------
+   以前每隔离一个文件都要：读整个 index.txt → 解析 → push_back → 整个重写。
+   批量处置 N 个文件就是 N 次全量读写，500 个文件能把 UI 线程按住几十秒。
+   现在：索引在内存里只有一份，改动只置脏；单次操作结束立刻落盘，
+   批量处置时由 QuarantineBatchBegin/End 合并成一次写盘。
+   写盘本身换成原子写（.tmp + MoveFileEx），断电不会把索引变成空文件。 */
+static std::vector<QuarEntry> s_quarCache;
+static bool   s_quarValid = false;
+static bool   s_quarDirty = false;
+static int    s_quarBatch = 0;
+static std::wstring s_quarDirCached;   /* 隔离目录被改过就重新读盘 */
+
 std::vector<QuarEntry> LoadQuarantine()
 {
-    std::vector<QuarEntry> out;
+    if (s_quarValid && s_quarDirCached == g_cfg.quarantineDir) return s_quarCache;
+
+    s_quarCache.clear();
+    s_quarDirCached = g_cfg.quarantineDir;
+    s_quarValid = true;
+    s_quarDirty = false;
+
     std::wstring text = ReadTextFileW(QuarIndexPath());
     std::vector<std::wstring> lines = SplitLines(text);
     for (size_t i = 0; i < lines.size(); i++)
     {
         if (TrimW(lines[i]).empty()) continue;
         std::vector<std::wstring> f = SplitW(lines[i], L'\t');
-        if (f.size() < 3) continue;
+        if (f.size() < 3) continue;          /* 半截行（断电/磁盘满）直接跳过，不影响其它条目 */
         QuarEntry e;
         e.id = f[0];
         e.origPath = f[1];
         e.threat = f[2];
         e.when = (f.size() > 3) ? f[3] : L"";
-        out.push_back(e);
+        s_quarCache.push_back(e);
     }
-    return out;
+    return s_quarCache;
 }
 
-static void SaveQuarantine(const std::vector<QuarEntry>& v)
+void FlushQuarantine()
 {
+    if (!s_quarDirty) return;
     EnsureDirW(g_cfg.quarantineDir);
     std::wstring text;
-    for (size_t i = 0; i < v.size(); i++)
+    for (size_t i = 0; i < s_quarCache.size(); i++)
     {
-        text += v[i].id + L"\t" + v[i].origPath + L"\t" + v[i].threat + L"\t" + v[i].when + L"\r\n";
+        text += s_quarCache[i].id + L"\t" + s_quarCache[i].origPath + L"\t" +
+                s_quarCache[i].threat + L"\t" + s_quarCache[i].when + L"\r\n";
     }
-    WriteFileBytes(QuarIndexPath(), WideToUtf8(text));
+    if (WriteFileBytesAtomic(QuarIndexPath(), WideToUtf8(text))) s_quarDirty = false;
+}
+
+void QuarantineBatchBegin() { s_quarBatch++; }
+
+void QuarantineBatchEnd()
+{
+    if (s_quarBatch > 0) s_quarBatch--;
+    if (s_quarBatch == 0) FlushQuarantine();
 }
 
 static std::wstring NewQuarId()
@@ -1279,14 +1338,15 @@ bool QuarantineFile(const std::wstring& file, const std::wstring& threat, std::w
         err = Win32ErrText(GetLastError());
         return false;
     }
-    std::vector<QuarEntry> v = LoadQuarantine();
+    LoadQuarantine();                    /* 确保缓存已就绪（隔离目录变过会重读） */
     QuarEntry e;
     e.id = id;
     e.origPath = file;
     e.threat = threat;
     e.when = NowString(L"%Y-%m-%d %H:%M");
-    v.push_back(e);
-    SaveQuarantine(v);
+    s_quarCache.push_back(e);
+    s_quarDirty = true;
+    if (s_quarBatch == 0) FlushQuarantine();
     return true;
 }
 
@@ -1312,8 +1372,9 @@ bool RestoreQuarantine(const std::wstring& id, std::wstring& err)
         err = Win32ErrText(GetLastError());
         return false;
     }
-    v.erase(v.begin() + (int)idx);
-    SaveQuarantine(v);
+    s_quarCache.erase(s_quarCache.begin() + (int)idx);
+    s_quarDirty = true;
+    FlushQuarantine();
     return true;
 }
 
@@ -1329,8 +1390,9 @@ bool DeleteQuarantine(const std::wstring& id, std::wstring& err)
         err = Win32ErrText(GetLastError());
         return false;
     }
-    v.erase(v.begin() + (int)idx);
-    SaveQuarantine(v);
+    s_quarCache.erase(s_quarCache.begin() + (int)idx);
+    s_quarDirty = true;
+    FlushQuarantine();
     return true;
 }
 
@@ -1342,6 +1404,7 @@ void ClearQuarantine()
         std::wstring src = JoinPath(g_cfg.quarantineDir, v[i].id + L".qtn");
         DeleteFileW(src.c_str());
     }
-    v.clear();
-    SaveQuarantine(v);
+    s_quarCache.clear();
+    s_quarDirty = true;
+    FlushQuarantine();
 }

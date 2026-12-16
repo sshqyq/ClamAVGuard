@@ -3,6 +3,66 @@
 本文件记录本项目的所有重要变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [7.6.7] - 2026-12-15
+
+一次**稳定性 / 健壮性**审查后的加固版本。功能、界面、布局一处未动，只处理"什么时候会崩、什么时候会卡"。
+
+### 审查范围与结论
+把 `main.cpp`（6716 行）、`rtprotect.cpp`、`scan.cpp`、`engine.cpp`、`proc.cpp`、`settings.cpp`、`util.cpp` 逐文件过了一遍，按"能崩 → 会卡 → 会留坑"排优先级。核心结论是：**绘制层已经干净，风险集中在"多线程共享全局状态"和"UI 线程干重活"这两件事上**。
+
+### 会崩的三处（P0）
+
+1. **`LogLine` 被工作线程调用，却不线程安全**
+   `LogLine` 会改 `s_logRing`（`std::vector`）、`g_logChars`，还对日志 EDIT 控件 `SendMessage`。而 `rtprotect.cpp` 的目录监视线程（队列满提示）、`engine.cpp` 的引擎切换线程（清理旧备份的日志）都会调它 —— 两个线程同时 `push_back` 同一个 vector，堆被踩坏；跨线程 `SendMessage` 在 UI 忙时还可能互相等住。
+   **改法**：分工。主线程（`g_uiTid`）独占控件、环形缓冲、文件句柄；工作线程只往带临界区的队列里塞一行，再 `PostMessage(WM_APP_LOGFLUSH)` 请主线程来取，一次最多刷 200 行、队列没空就再投一次；窗口已经没了就只留在队列里，退出前 `LogDrainQueue()` 统一刷完。
+
+2. **实时防护线程无锁读 `g_cfg`，UI 线程同时在重建它**
+   `RtSkipPath` 每个文件都要遍历 `excludeDirs` / `excludeFiles`，而保存设置时 `SaveSettings` 会 `clear()` + `push_back` 这些容器。容器一重新分配，工作线程手里的引用就是野指针 —— "保存设置时正好有文件落盘"就有机会崩，而且几乎不可复现。
+   **改法**：引入只读配置快照 `RtCfg` + 一把临界区。`RtRefreshCfg()` 只在 UI 线程（设置保存后、请求启动防护前）整体拷贝，工作线程只在锁内读快照；锁内不做任何 I/O，日志一律放到锁外。
+
+3. **`ReadDirectoryChangesW` 的缓冲被无条件信任**
+   按 `NextEntryOffset` 一路跳、按 `FileNameLength` 取名字，只判断了 `bytes != 0`。网络共享、OneDrive 重定向目录、某些同步盘/过滤驱动返回截断或畸形缓冲时就是越界读。
+   **改法**：遍历逻辑抽到 `src/notify.h` 的 `NotifyWalkBuffer()`，每一步都对着 `bytes` 校验（头部够不够、名字长度是否越界、偏移是否越界、名字长度是否 2 字节对齐），越界就地丢弃本轮剩余通知。抽出来之后可以脱离 Windows 单测（见下）。
+
+### 会卡死的四处（P1）
+
+4. **`RtStop()` 在 UI 线程同步调用，最坏冻约 64 秒**
+   `dialogs.cpp` 里切换引擎/回退引擎前直接 `RtStop()`，而它的等待上限是：启动线程 8s + 扫描线程 5s + 最多 16 个目录线程 ×3s + clamd 3s。
+   **改法**：① 停防护的动作移到引擎切换线程里（`EngineSetSwitching(true)` 之后、`DoSwitch` 之前），顺序仍是"先停防护、再动引擎目录"，UI 不再等；② `RtStop` 改成总预算制——正常停止 6 秒、退出过程 2.5 秒，超预算的线程/句柄直接放弃回收（本来就设计成"宁可不回收，也不挂住进程"）；③ 退出过程中不再等后台启动线程，clamd 交给 Job 对象兜底。
+
+5. **批量处置是纯 UI 线程 + O(n²)**
+   每隔离一个文件都要"读整个 index.txt → 解析 → 追加 → 整个重写"，500 个文件就是 500 次全量读写；每条还要 `ListRowOfThreat` 做一次 O(n) 的 `LVM_GETITEM` 轮询。
+   **改法**：① 隔离索引改成"内存副本 + 脏标记"，`LoadQuarantine()` 命中缓存直接返回，`QuarantineFile` 只往缓存里追加并置脏；② 新增 `QuarantineBatchBegin/End()`，批量处置时合并成一次落盘；③ 新增 `BeginThreatBatch/EndThreatBatch()`，批量期间抑制逐行刷新，结束后统一重建一次列表；④ 索引落盘换成原子写。
+
+6. **扫描中每命中一条就整表重排**
+   `AddThreatRow` 末尾 `if (g_sortCol >= 0) ApplyThreatSort();`，N 条命中就是 N 次 `LVM_SORTITEMSEX`（SendMessage），O(n² log n)。
+   **改法**：扫描/批量进行中只置 `s_sortPending`，等扫描结束、批量结束再统一排一次；扫描中也不再逐行 `LVM_ENSUREVISIBLE`（否则列表一直在滚）。
+
+7. **版本探测没有单飞**
+   `RefreshVersionInfoAsync()` 每次调用都起一个线程跑 `clamscan --version`（最多 3 次 ×20 秒、每次加载 3.6M 条特征），而它在启动、扫描结束、升级结束、切引擎后都会被调。
+   **改法**：加单飞标记 + 3 秒最小间隔，同一时刻只允许一个探测在跑。
+
+### 健壮性加固（P2）
+
+- **配置钳位**：`memSchedMin` 手改成 0 会让 `SetTimer(...,0)` 变成"队列一空就触发"的高频定时器，直接吃满一个核；`memSchedCpuMax`、`maxFileSizeMB`、`schedMode` 同样补了上下界，`ArmMemSchedTimer` 里再加一层 60 秒～24 小时的兜底。
+- **异步任务不再无限等**：`ReaderThread` 从"阻塞 `ReadFile` + `WaitForSingleObject(INFINITE)`"改成 `PeekNamedPipe` 轮询（50ms）。原写法在"子进程又拉起孙子进程、孙子继承了管道写端"时会永远等不到 EOF，`g_running` 卡在 1，此后所有扫描都提示"任务进行中"。
+- **句柄泄漏**：`StartJob` 的失败分支漏了 `CloseHandle(proc)`，补上。
+- **原子写**：新增 `WriteFileBytesAtomic/WriteTextFileAtomicW`（`.tmp` + `MoveFileEx`），用于隔离区索引、排除清单、clamd 配置。以前是 `CREATE_ALWAYS` 直写，断电/被强杀就会把索引写成空文件、把排除清单写成半截。
+- **崩溃兜底**：`SetUnhandledExceptionFilter` + 动态 `MiniDumpWriteDump`（不新增链接依赖），崩溃时在 `logs\crash-<时间>.dmp` 落一份现场，并在 `last-crash.txt` 记一行异常码；下次启动日志里会明确写"上次运行异常退出"，然后把标记改名，避免天天报。
+- **子进程 stdin**：用了 `STARTF_USESTDHANDLES` 却给 `hStdInput = NULL`，子进程拿到的是无效句柄；改成挂 `NUL` 设备。
+- **长路径**：清单里加 `longPathAware`，配合系统 `LongPathsEnabled` 策略后超过 260 字符的路径不再被 `CreateFileW` 直接拒掉。
+- **计划任务补跑**：以前只认"当前这一分钟"，机器 03:00 在睡眠就整天不扫；现在错过也会在 3 小时窗口内补一次。
+- **CPU 采样**：`CpuPercentWindow` 的基准被 UI 定时器和防护启动线程交替改写，采样值会乱跳（"刚空闲却判成忙"），加了一把小锁。
+- **COM 初始化**：引擎切换线程会通过 `SHFileOperation` 删旧备份（进回收站），属于 Shell API，工作线程补 `CoInitializeEx/CoUninitialize`。
+
+### 云主机上的验证（Linux）
+本轮先在云主机（Ubuntu + mingw-w64）上完成改造与验证，再同步回本机 Windows 构建：
+
+- **静态回归闸门** `tools/check-767.sh`：37 项断言，逐条锁住上面每个改动（例如"`dialogs.cpp` 不得再出现 `RtStop();`"、"`proc.cpp` 不得再出现 `WaitForSingleObject(c->hProc, INFINITE)`"），防止后续版本改回去。
+- **单元测试** `tests/test_notify.cpp`：在 Linux 上用 ASan + UBSan 跑通知缓冲解析，覆盖正常两条、截断、`FileNameLength` 撒谎、`NextEntryOffset` 越界、奇数长度、空名字、空指针、自指偏移 8 组输入，全部通过且零内存错误。这正是线上最难复现、一旦发生就崩的那类输入。
+- **双架构交叉编译**：x86_64（GCC 14.2）与 i686（GCC 14.2）零错误链接，`-Wall -Wextra` 下新增代码无告警（剩余告警均为既有的 `GetProcAddress` 函数指针转换与历史未用函数）。
+- 一键重跑：`bash tools/ci-767.sh`。
+
 ## [7.6.6] - 2026-12-15
 
 一次纠错：**启动主界面时的白屏 / 只剩底图**。7.6.2 引入的"先画后显"从头就是错的，只是被 900ms 后的一次整窗重绘盖住了——那一次重绘既是遮羞布，也是二次闪动的来源。

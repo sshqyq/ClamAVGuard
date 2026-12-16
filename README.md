@@ -1,4 +1,4 @@
-# ClamAV Guard 7.6.6
+# ClamAV Guard 7.6.7
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%207%2B-blue.svg)](#系统要求)
@@ -123,7 +123,7 @@
 
 ## 系统要求
 
-- Windows 7 及以上（同时提供 32 位与 64 位两个 exe，任选其一运行；两者版本同为 7.6.6，共享同一单实例）
+- Windows 7 及以上（同时提供 32 位与 64 位两个 exe，任选其一运行；两者版本同为 7.6.7，共享同一单实例）
 - ClamAV for Windows 的引擎文件与病毒库：可以放在程序目录 `engine\`（推荐，7.0 起由引擎管理器安装切换），也可以指向任意已安装的 ClamAV 目录（需要 `clamscan.exe`、`freshclam.exe` 与 `database\`；开启实时防护还需要同目录下的 `clamd.exe`）
 - 无需 .NET Framework、无 VC 运行库依赖
 
@@ -287,3 +287,15 @@ Get-FileHash .\bin\ClamAVGuard.exe -Algorithm SHA256
 - 界面底图与图标为本项目自有素材，随本项目一并按 MIT 分发。
 - `ClamAV` 名称仅用于说明兼容性，不表示与 Cisco / Talos 存在隶属或背书关系。
 
+## 稳定性设计（7.6.7 起）
+
+这一版把"会不会崩、会不会卡"当成一等公民，几条硬约束写在这里，后人改动时请守住：
+
+- **日志只有主线程能碰界面**。工作线程调 `LogLine()` 时只是入队 + `PostMessage(WM_APP_LOGFLUSH)`，由主线程统一刷到日志框和文件。不要在别处直接 `SendMessage` 到 `g_hLog`。
+- **实时防护线程只读配置快照**（`RtRefreshCfg()` 建立的 `RtCfg`），不再直接读 `g_cfg`。新增防护逻辑要用配置，请在 `RtCfg` 里加字段。
+- **内核缓冲一律当"不可信"处理**。`ReadDirectoryChangesW` 的结果走 `src/notify.h` 的 `NotifyWalkBuffer()`，它逐条校验边界；新写解析代码请照这个来。
+- **UI 线程不做长等待**。`RtStop()` 现在是总预算制（正常 6 秒 / 退出 2.5 秒），且只允许在后台线程调用；界面上需要"先停后切"的动作，一律放进对应的工作线程里。
+- **写配置文件用原子写**（`WriteFileBytesAtomic` / `WriteTextFileAtomicW`），不要直接 `CREATE_ALWAYS` 覆盖 —— 断电半截比没写成更糟。
+- **崩溃要有现场**：未处理异常会落 `logs\crash-*.dmp`，下次启动日志里会提示上次异常退出。
+
+改完代码请跑 `bash tools/ci-767.sh`（静态回归检查 + 通知解析单测 + 32/64 位交叉编译，需 Linux + mingw-w64）。

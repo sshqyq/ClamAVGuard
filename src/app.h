@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 7.6.6  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 7.6.6  -  Antivirus Frontend"
-#define APP_VER     L"7.6.6"
+#define APP_TITLE   L"ClamAV Guard 7.6.7  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 7.6.7  -  Antivirus Frontend"
+#define APP_VER     L"7.6.7"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -59,6 +59,8 @@ inline std::wstring LSW(const std::wstring& zh, const std::wstring& en)
 #define WM_APP_ENGPROG (WM_APP + 9)   /* WPARAM = 百分比，LPARAM = new std::wstring 阶段说明 */
 #define WM_APP_ENGDONE (WM_APP + 10)  /* LPARAM = new EngineSwitchResult */
 #define WM_APP_ENGCHK  (WM_APP + 11)  /* LPARAM = new std::wstring 官方版本检查结果 */
+/* 7.6.7：工作线程写日志的搬运通知（无参数，主线程收到后把队列里的行刷到日志框） */
+#define WM_APP_LOGFLUSH (WM_APP + 12)
 
 /* 老 MinGW（GCC 3.4.2 那套 shellapi.h）没有这几个气泡通知码，自己补 */
 #ifndef NIN_BALLOONUSERCLICK
@@ -408,6 +410,9 @@ std::wstring DirNameOf(const std::wstring& p);
 std::wstring ExtOf(const std::wstring& p);
 std::string  ReadFileBytes(const std::wstring& p);
 bool WriteFileBytes(const std::wstring& p, const std::string& data);
+/* 7.6.7：原子写（.tmp + MoveFileEx），用于配置/索引这类"写坏就丢数据"的文件 */
+bool WriteFileBytesAtomic(const std::wstring& p, const std::string& data);
+bool WriteTextFileAtomicW(const std::wstring& p, const std::wstring& text);
 std::wstring ReadTextFileW(const std::wstring& p);
 bool WriteTextFileW(const std::wstring& p, const std::wstring& text);
 bool AppendTextFileW(const std::wstring& p, const std::wstring& text);
@@ -473,6 +478,10 @@ struct QuarEntry {
     std::wstring when;
 };
 std::vector<QuarEntry> LoadQuarantine();
+/* 7.6.7：批量处置时把索引落盘合并成一次；Begin/End 必须成对调用 */
+void QuarantineBatchBegin();
+void QuarantineBatchEnd();
+void FlushQuarantine();
 bool QuarantineFile(const std::wstring& file, const std::wstring& threat, std::wstring& err);
 bool RestoreQuarantine(const std::wstring& id, std::wstring& err);
 bool DeleteQuarantine(const std::wstring& id, std::wstring& err);
@@ -480,6 +489,11 @@ void ClearQuarantine();
 
 /* ---------------- main.cpp（供其它模块调用） ---------------- */
 void LogLine(const std::wstring& s);
+/* 7.6.7：日志线程模型（见 main.cpp 里 LogLine 上方的说明） */
+void LogLineCore(const std::wstring& s);   /* 只允许主线程调用 */
+void LogDrainQueue();                      /* 主线程：把工作线程排队的行刷出去 */
+void SetUiThreadId();                      /* 启动时登记主线程号 */
+bool IsUiThread();                         /* 当前是否主线程 */
 void LogClear();
 void LogBeginSession(const std::wstring& title);
 void SetBusy(bool busy);
@@ -505,6 +519,10 @@ int  GetThreatRowCount();
 int  ThreatDataIndex(int lvRow);
 void RefreshThreatSummary();      /* 汇总条 + 空态提示 */
 void RebuildThreatList();         /* 按当前筛选/排序重建列表 */
+/* 7.6.7：批量处置期间抑制逐行刷新，结束时统一重建一次 */
+void BeginThreatBatch();
+void EndThreatBatch();
+void ApplyPendingThreatSort();
 void ExportThreatsCsv(HWND owner);/* 结果导出为 CSV */
 
 /* 7.6.5：整机 CPU 占用（非阻塞）。取"距上次调用"这段窗口的占用率，
@@ -523,6 +541,9 @@ int  RtHitCount();
 void RtResetHitCount();
 void RtWatchedDirs(std::vector<std::wstring>& v);
 void RtDefaultDirs(std::vector<std::wstring>& v);
+/* 7.6.7：把实时防护要用的配置拷进只读快照。只在 UI 线程调用
+   （设置保存后、请求启动防护前），工作线程只读快照，不再碰 g_cfg。 */
+void RtRefreshCfg();
 
 /* ---------------- dialogs.cpp ---------------- */
 void ShowSettingsDialog(HWND owner);

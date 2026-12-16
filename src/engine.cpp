@@ -983,6 +983,10 @@ static bool DoSwitch(SwitchJob* job, EngineSwitchResult* r, std::wstring& err)
 static DWORD WINAPI SwitchThread(LPVOID param)
 {
     SwitchJob* job = (SwitchJob*)param;
+    /* 7.6.7：这个线程会通过 SHFileOperation 删旧备份（进回收站），
+       而 SHFileOperation 属于 Shell API，工作线程必须先初始化 COM，
+       否则可能直接失败或长时间阻塞。 */
+    CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
     EngineSwitchResult* r = new EngineSwitchResult;
     r->ok = false;
     r->fromVer = g_eng.ver;
@@ -990,6 +994,10 @@ static DWORD WINAPI SwitchThread(LPVOID param)
     DWORD t0 = GetTickCount();
     std::wstring err;
     EngineSetSwitching(true);            /* 中途被杀也能在下次启动时被发现 */
+    /* 7.6.7：实时防护的收尾放在这个后台线程里做（以前由 UI 线程同步 RtStop，
+       最坏要等几十秒，窗口直接"未响应"）。顺序仍是：先停防护，再动引擎目录，
+       否则 clamd 正在用的文件会被 msvcrt 占着、覆盖必然失败。 */
+    RtStop();
     r->ok = DoSwitch(job, r, err);
     EngineSetSwitching(false);
     if (!r->ok) r->msg = err;
@@ -1007,6 +1015,7 @@ static DWORD WINAPI SwitchThread(LPVOID param)
         delete r;
     }
     delete job;
+    CoUninitialize();
     return 0;
 }
 

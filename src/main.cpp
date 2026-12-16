@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <math.h>
 #include <tlhelp32.h>
+#include <deque>
 
 /* ---------------- 全局 ---------------- */
 HWND g_hMain = NULL;
@@ -478,7 +479,7 @@ static void LogRotateByDay()
     }
 }
 
-void LogLine(const std::wstring& s)
+void LogLineCore(const std::wstring& s)
 {
     LogRotateByDay();
 
@@ -505,6 +506,93 @@ void LogLine(const std::wstring& s)
                    (s.find(L"-----") != std::wstring::npos);
         LogFileAppend(g_logFile, t, key);
     }
+}
+
+/* ------------------------------------------------------------------
+   7.6.7：日志的线程模型
+   ------------------------------------------------------------------
+   以前 LogLine 是"谁调谁写"：既改 s_logRing（std::vector）、g_logChars，
+   又对日志 EDIT 控件 SendMessageW。而 rtprotect.cpp 的目录监视线程、
+   engine.cpp 的引擎切换线程也会调它，于是有两个硬伤：
+     1) 两个线程同时对同一个 vector 做 push_back，堆被踩坏（随机崩溃/日志乱码）；
+     2) 工作线程 SendMessage 等主线程处理，主线程此时若正卡在别的地方，
+        轻则界面卡住，重则互相等住。
+   现在的分工是：
+     · 主线程（g_uiTid）继续独占控件、环形缓冲、日志文件句柄；
+     · 工作线程只把行塞进一个带临界区的队列，再 PostMessage 请主线程来取；
+     · 取的时候一次最多刷 200 行，队列还有就再投一次，避免一次占住 UI 太久；
+     · 窗口已经没了（退出过程中）就直接一次性追加到文件，日志不丢。 */
+static CRITICAL_SECTION s_logQcs;
+static bool             s_logQcsReady = false;
+static std::deque<std::wstring> s_logQ;
+static DWORD            g_uiTid = 0;
+
+#define LOG_Q_MAX 4000      /* 主线程长时间不来取时的上限，超了丢最旧的 */
+
+void SetUiThreadId() { g_uiTid = GetCurrentThreadId(); }
+
+bool IsUiThread() { return g_uiTid == 0 || GetCurrentThreadId() == g_uiTid; }
+
+static void LogQEnsure()
+{
+    if (!s_logQcsReady)
+    {
+        static LONG init = 0;
+        if (InterlockedCompareExchange(&init, 1, 0) == 0)
+        {
+            InitializeCriticalSection(&s_logQcs);
+            s_logQcsReady = true;
+        }
+        else
+        {
+            while (!s_logQcsReady) Sleep(0);
+        }
+    }
+}
+
+/* 主线程：把队列里的行搬到界面上/文件里（最多 200 行，剩下的再投一次） */
+void LogDrainQueue()
+{
+    if (!s_logQcsReady) return;
+    int n = 0;
+    for (;;)
+    {
+        std::wstring line;
+        EnterCriticalSection(&s_logQcs);
+        if (s_logQ.empty()) { LeaveCriticalSection(&s_logQcs); break; }
+        line = s_logQ.front();
+        s_logQ.pop_front();
+        LeaveCriticalSection(&s_logQcs);
+        LogLineCore(line);
+        if (++n >= 200) break;
+    }
+    if (n >= 200)
+    {
+        EnterCriticalSection(&s_logQcs);
+        bool more = !s_logQ.empty();
+        LeaveCriticalSection(&s_logQcs);
+        if (more && g_hUi) PostMessageW(g_hUi, WM_APP_LOGFLUSH, 0, 0);
+    }
+}
+
+void LogLine(const std::wstring& s)
+{
+    if (!IsUiThread())
+    {
+        LogQEnsure();
+        EnterCriticalSection(&s_logQcs);
+        if (s_logQ.size() >= LOG_Q_MAX) s_logQ.pop_front();
+        s_logQ.push_back(s);
+        LeaveCriticalSection(&s_logQcs);
+
+        HWND ui = g_hUi;
+        if (ui) PostMessageW(ui, WM_APP_LOGFLUSH, 0, 0);
+        /* 窗口已经没了（退出过程中）就只是留在队列里：
+           退出路径会先 LogDrainQueue() 再关文件，正常情况不会丢；
+           不在这里直接写文件，是为了避免跨线程去读主线程正在改的 g_logFile。 */
+        return;
+    }
+    LogLineCore(s);
 }
 
 void LogBeginSession(const std::wstring& title)
@@ -857,6 +945,7 @@ static int  g_threatFilter = 0;   /* 0=全部 1=只看待处理 2=只看已处�
 static int  g_sortCol = -1;       /* -1=按发现顺序 0=文件 1=威胁 2=来源 3=时间 4=处理 */
 static int  g_sortAsc = 1;
 static bool g_threatBatch = false;/* 批量处置进行中：抑制逐条刷新，最后统一重建 */
+static bool s_sortPending = false;/* 7.6.7：扫描/批量期间挂起的排序，收尾时补一次 */
 
 static HWND g_hSumInfo  = NULL;
 static HWND g_hFltBtn   = NULL;
@@ -978,8 +1067,16 @@ void AddThreatRow(const ThreatItem& t, int dataIndex)
     ListView_SetItemText(g_hList, row, 3, (LPWSTR)t.foundAt.c_str());
     ListView_SetItemText(g_hList, row, 4, (LPWSTR)(t.action.empty()
         ? LS(L"待处理", L"Pending") : t.action.c_str()));
-    if (g_sortCol >= 0) ApplyThreatSort();
-    else if (!g_threatBatch) SendMessageW(g_hList, LVM_ENSUREVISIBLE, (WPARAM)row, FALSE);
+    if (g_sortCol >= 0)
+    {
+        /* 7.6.7：扫描/批量进行中不逐条重排 —— N 条命中就是 N 次全表排序
+           （SendMessage 的 LVM_SORTITEMSEX，O(n^2 log n)），界面会卡死。
+           先挂起，等收尾时统一排一次。 */
+        if (g_threatBatch || g_scan.running) s_sortPending = true;
+        else ApplyThreatSort();
+    }
+    else if (!g_threatBatch && !g_scan.running)
+        SendMessageW(g_hList, LVM_ENSUREVISIBLE, (WPARAM)row, FALSE);
     RefreshThreatSummary();
 }
 
@@ -1017,6 +1114,26 @@ static void RebuildThreatListInt()
 }
 
 void RebuildThreatList() { RebuildThreatListInt(); }
+
+/* 7.6.7：把扫描/批量期间挂起的"整表排序"补上（列表为空时也无害） */
+void ApplyPendingThreatSort()
+{
+    if (!s_sortPending) return;
+    s_sortPending = false;
+    if (g_sortCol >= 0) ApplyThreatSort();
+}
+
+/* 7.6.7：批量处置（一键隔离 / 多选 / 自动处置）的外壳。
+   期间 AddThreatRow / UpdateThreatAction 都不做逐条刷新与逐条 EnsureVisible，
+   结束后统一重建一次 —— 以前 N 条威胁就是 N 次整表刷新 + N 次 O(n) 行查找。 */
+void BeginThreatBatch() { g_threatBatch = true; }
+
+void EndThreatBatch()
+{
+    g_threatBatch = false;
+    RebuildThreatListInt();
+    ApplyPendingThreatSort();
+}
 
 /* 汇总条 + 空态提示（7.5） */
 void RefreshThreatSummary()
@@ -1157,12 +1274,13 @@ static void CollectSelectedThreats(std::vector<int>& out)
 static void ApplyBatchThreats(HWND h, const std::vector<int>& idxs, int act)
 {
     if (idxs.empty()) return;
-    g_threatBatch = true;
+    BeginThreatBatch();
+    QuarantineBatchBegin();          /* 7.6.7：隔离索引只落盘一次 */
     size_t i;
     for (i = 0; i < idxs.size(); i++)
         ApplyOneThreat(h, idxs[i], act);
-    g_threatBatch = false;
-    RebuildThreatListInt();
+    QuarantineBatchEnd();
+    EndThreatBatch();
     std::wstring what = (act == 1) ? LS(L"隔离", L"quarantine")
                      : ((act == 2) ? LS(L"删除", L"delete") : LS(L"忽略", L"ignore"));
     LogLine(LS(L"[批量] 已对 ", L"[Batch] ") + WInt((int)idxs.size()) + LS(L" 项执行：", L" items: ") + what);
@@ -4908,9 +5026,17 @@ static void CheckScheduled()
     if (JobRunning()) return;
     SYSTEMTIME st;
     GetLocalTime(&st);
-    if (st.wHour != g_cfg.schedHour || st.wMinute != g_cfg.schedMin) return;
     int today = st.wYear * 10000 + st.wMonth * 100 + st.wDay;
     if (g_lastSchedDate == today) return;
+
+    int nowMin  = st.wHour * 60 + st.wMinute;
+    int wantMin = g_cfg.schedHour * 60 + g_cfg.schedMin;
+    /* 7.6.7：以前只认"当前这一分钟"，机器在 03:00 处于睡眠/待机就直接整天不扫，
+       用户看到的只是"计划任务没生效"。现在错过也会补跑：到点即扫，
+       或者在 3 小时窗口内补一次（再久就不补了，免得半夜没扫、白天突然全盘扫）。 */
+    bool onTime = (nowMin == wantMin);
+    bool catchUp = (nowMin > wantMin) && (nowMin - wantMin <= 180);
+    if (!onTime && !catchUp) return;
     g_lastSchedDate = today;
     if (g_cfg.schedMode == 1) ScanFull();
     else ScanQuick();
@@ -5148,6 +5274,111 @@ static void OnCommand(HWND h, int id, int code)
 }
 
 /* ==================================================================
+   7.6.7：崩溃兜底
+   ------------------------------------------------------------------
+   以前任何一处崩掉就是"进程静默消失"：用户只看到图标没了，日志停在半截，
+   事后没有任何可查的东西。这里挂一个未处理异常过滤器，崩的时候把 minidump
+   和一行现场说明写进 logs\，下次启动时日志里会明确提示"上次异常退出"。
+   注意：过滤器里不能用 std::wstring / LogLine —— 崩的时候堆可能已经不可信，
+   所以只用固定缓冲区 + 原生 API。dbghelp 也是动态取，不影响老系统启动。
+   ================================================================== */
+struct CgMiniDumpExceptionInfo
+{
+    DWORD ThreadId;
+    EXCEPTION_POINTERS* ExceptionPointers;
+    BOOL ClientPointers;
+};
+typedef BOOL (WINAPI *PFN_MiniDumpWriteDump)(HANDLE, DWORD, HANDLE, DWORD,
+                                             void*, void*, void*);
+
+static std::wstring g_crashDir;        /* 由主线程在启动时填好（崩溃时只读） */
+
+static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
+{
+    DWORD code = 0;
+    if (ep && ep->ExceptionRecord) code = ep->ExceptionRecord->ExceptionCode;
+
+    wchar_t stamp[32];
+    stamp[0] = 0;
+    {
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        wsprintfW(stamp, L"%04d%02d%02d-%02d%02d%02d",
+                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+    }
+
+    wchar_t dir[MAX_PATH * 2];
+    dir[0] = 0;
+    lstrcpynW(dir, g_crashDir.c_str(), 400);      /* 先截断，后面 wsprintf 才不会溢出 */
+    if (!dir[0]) GetTempPathW(400, dir);
+
+    wchar_t dmp[MAX_PATH * 2];
+    wsprintfW(dmp, L"%s\\crash-%s.dmp", dir, stamp);
+
+    BOOL dumped = FALSE;
+    HMODULE dbg = LoadLibraryW(L"dbghelp.dll");
+    if (dbg)
+    {
+        PFN_MiniDumpWriteDump pfn =
+            (PFN_MiniDumpWriteDump)GetProcAddress(dbg, "MiniDumpWriteDump");
+        HANDLE f = CreateFileW(dmp, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+        if (pfn && f != INVALID_HANDLE_VALUE)
+        {
+            CgMiniDumpExceptionInfo info;
+            info.ThreadId = GetCurrentThreadId();
+            info.ExceptionPointers = ep;
+            info.ClientPointers = FALSE;
+            /* 1 = MiniDumpWithDataSegs：文件小，但栈和模块表都在，足够定位 */
+            dumped = pfn(GetCurrentProcess(), GetCurrentProcessId(), f, 1, &info, NULL, NULL);
+        }
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+    }
+
+    /* 次启动要看的那一行现场说明 */
+    {
+        wchar_t txt[MAX_PATH * 2];
+        wsprintfW(txt, L"%s\\last-crash.txt", dir);
+        HANDLE f = CreateFileW(txt, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
+                               FILE_ATTRIBUTE_NORMAL, NULL);
+        if (f != INVALID_HANDLE_VALUE)
+        {
+            wchar_t wbuf[600];
+            wsprintfW(wbuf, L"time=%s\r\nexception=0x%08X\r\ndump=%s\r\n",
+                      stamp, (unsigned)code, dumped ? dmp : L"(no dump)");
+            char buf[1600];
+            int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, buf, sizeof(buf) - 1, NULL, NULL);
+            if (n > 0)
+            {
+                DWORD bw = 0;
+                WriteFile(f, buf, (DWORD)(n - 1), &bw, NULL);
+            }
+            CloseHandle(f);
+        }
+    }
+
+    return EXCEPTION_EXECUTE_HANDLER;   /* 交给系统结束进程，不做"带病继续" */
+}
+
+static void InitCrashHandler()
+{
+    g_crashDir = g_cfg.logDir.empty() ? JoinPath(AppRootDir(), L"logs") : g_cfg.logDir;
+    EnsureDirW(g_crashDir);
+    SetUnhandledExceptionFilter(CrashFilter);
+}
+
+/* 启动时检查"上次是不是崩过" —— 有崩溃就记一行，然后把标记改名，避免天天报 */
+static void CheckLastCrash()
+{
+    std::wstring dir = g_cfg.logDir.empty() ? JoinPath(AppRootDir(), L"logs") : g_cfg.logDir;
+    std::wstring p = JoinPath(dir, L"last-crash.txt");
+    if (!FileExistsW(p)) return;
+    std::wstring t = ReadTextFileW(p);
+    LogLine(LS(L"[启动][注意] 上次运行异常退出，现场信息：", L"[Startup][note] last run crashed: ") + TrimW(t));
+    MoveFileExW(p.c_str(), (p + L".old").c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+/* ==================================================================
    定时内存巡检（依赖实时防护开启）
    ------------------------------------------------------------------
    自程序启动起，每 N 分钟（默认 60）做一次内存检查。检查前先采样整机
@@ -5170,12 +5401,32 @@ int CpuPercentWindow()
 {
     static FILETIME s_i, s_k, s_u;
     static bool s_has = false;
+    /* 7.6.7：这个函数既被 UI 定时器调，也被防护启动线程调，基准被两个线程
+       交替改写时算出来的占用率会乱跳（"刚空闲却判成忙"），所以加一把小锁。 */
+    static CRITICAL_SECTION cs;
+    static bool csReady = false;
+    if (!csReady)
+    {
+        static LONG init = 0;
+        if (InterlockedCompareExchange(&init, 1, 0) == 0)
+        {
+            InitializeCriticalSection(&cs);
+            csReady = true;
+        }
+        else
+        {
+            while (!csReady) Sleep(0);
+        }
+    }
 
     FILETIME i, k, u;
     if (!GetSystemTimes(&i, &k, &u)) return -1;
+
+    EnterCriticalSection(&cs);
     if (!s_has)
     {
         s_i = i; s_k = k; s_u = u; s_has = true;
+        LeaveCriticalSection(&cs);
         return -1;
     }
 
@@ -5187,6 +5438,7 @@ int CpuPercentWindow()
     ULONGLONG u2 = ((ULONGLONG)u.dwHighDateTime << 32) | u.dwLowDateTime;
 
     s_i = i; s_k = k; s_u = u;      /* 基准始终前移：每次量到的都是刚过去的那段 */
+    LeaveCriticalSection(&cs);
 
     if (i2 <= i1 || k2 < k1 || u2 < u1) return -1;   /* 计数回绕/异常，这轮不算数 */
     ULONGLONG idle  = i2 - i1;
@@ -5241,6 +5493,10 @@ void ArmMemSchedTimer()
     if (g_cfg.memSchedEnabled && !g_exiting)
     {
         UINT ms = (UINT)g_cfg.memSchedMin * 60u * 1000u;
+        /* 7.6.7：兜底钳位。SetTimer 传 0 会变成"队列一空就触发"的高频定时器，
+           把 CPU 吃满；这里最小 60 秒、最长 24 小时。 */
+        if (ms < 60u * 1000u) ms = 60u * 1000u;
+        if (ms > 24u * 3600u * 1000u) ms = 24u * 3600u * 1000u;
         SetTimer(g_hHost, 12, ms, NULL);
     }
 }
@@ -5288,6 +5544,7 @@ static void ShutdownApp()
     KillClamResidue();       /* 兜底：Job 释放到进程退出之间清掉任何残留的 clam* 子进程 */
     TrayRemove(g_hHost ? g_hHost : g_hMain);
     if (g_hAccel) { DestroyAcceleratorTable(g_hAccel); g_hAccel = NULL; }
+    LogDrainQueue();         /* 7.6.7：把工作线程排队的日志行刷完，再关文件 */
     LogFileClose();          /* 退出前把日志缓冲落盘并关句柄 */
 }
 
@@ -5892,6 +6149,11 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
     }
 
+    case WM_APP_LOGFLUSH:
+        /* 7.6.7：工作线程把日志行塞进队列后请主线程来取 */
+        LogDrainQueue();
+        return 0;
+
     case WM_APP_MEMCHK:
     {
         if ((LONG)lp == -1)
@@ -6375,6 +6637,7 @@ static LRESULT CALLBACK HostProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_APP_DONE:
     case WM_APP_VERINFO:
     case WM_APP_MEMCHK:
+    case WM_APP_LOGFLUSH:
     case WM_APP_RT:
     case WM_APP_RT_DONE:
     case WM_COMMAND:
@@ -6400,6 +6663,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     (void)hPrev; (void)cmdLine;
     g_hInst = hInst;
     g_bootTick = GetTickCount();      /* 7.6.2：首帧耗时的计时起点 */
+    SetUiThreadId();                  /* 7.6.7：登记主线程号，日志据此区分"入队"还是"直写" */
     CpuPercentWindow();               /* 7.6.5：先登记 CPU 取样基准（首次返回 -1） */
     /* 注册"请把主界面叫出来"的消息号：必须在单实例判断之前，
        否则运行中的实例没登记这个消息号，新进程广播过来会对不上 */
@@ -6448,6 +6712,9 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     CoInitialize(NULL);
     InitKillJob();          /* 子进程守护：本进程一退出，clamscan/freshclam/clamd 一起收掉 */
     LoadSettings();
+    InitCrashHandler();     /* 7.6.7：崩溃时落 minidump（logs\crash-*.dmp） */
+    CheckLastCrash();       /* 7.6.7：上次崩过就在日志里明确记一行 */
+    RtRefreshCfg();         /* 7.6.7：先建好实时防护的只读配置快照，再让任何线程碰防护 */
     /* 先用上次探测的引擎/库信息填上顶栏，避免启动时显示 “-” */
     if (!g_cfg.cacheEngine.empty()) g_scan.engine = g_cfg.cacheEngine;
     if (!g_cfg.cacheSigs.empty()) g_scan.sigs = g_cfg.cacheSigs;

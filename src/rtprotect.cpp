@@ -9,6 +9,7 @@
 #include <winsock2.h>
 #include <iphlpapi.h>
 #include "app.h"
+#include "notify.h"
 #include <deque>
 #include <map>
 
@@ -17,7 +18,7 @@
 #define RT_BUF_SIZE      (64 * 1024)
 #define RT_PROBE_TIMEOUT 30000
 #define RT_DEBOUNCE_MS   1000	/* 同一路径 1 秒内的多次事件合并成一次扫描 */
-#define RT_BOOT_JOIN_MS  8000	/* RtStop 等后台启动线程收尾的上限（7.4） */
+#define RT_BOOT_JOIN_MS  3000	/* RtStop 等后台启动线程收尾的上限（7.6.7：8s→3s） */
 #define RT_MIN_FREE_MB   1500	/* 起 clamd 前的最低可用物理内存（单实例实测约 960MB） */
 
 /* 每个监视目录的上下文改成堆上的独立对象（7.4）：
@@ -96,13 +97,85 @@ static bool   g_rtWsa = false;
 static int    g_rtPort = 3310;
 static std::map<std::wstring, std::wstring> g_rtSeen;  /* path -> size:mtime */
 
+/* ------------------------------------------------------------------
+   7.6.7：实时防护工作线程的"只读配置快照"
+   ------------------------------------------------------------------
+   以前监视线程 / 扫描线程直接读 g_cfg（std::wstring、std::vector）：
+   RtSkipPath 每处理一个文件都要遍历 excludeDirs / excludeFiles，而用户在
+   「选项设置」里保存时，SaveSettings 会先 clear() 再 push_back 这几个容器。
+   容器一旦重新分配，工作线程手里的引用就是野指针 —— "保存设置时正好有文件
+   落盘"就有机会崩，而且极难复现。
+
+   现在改成：
+     · UI 线程在"设置保存后""请求启动防护前"调 RtRefreshCfg()，在锁内把
+       g_cfg 里实时防护要用的字段整体拷进 s_cfg；
+     · 工作线程只在锁内读 s_cfg，不再碰 g_cfg；
+     · 锁只在两条极短的临界区里争用（拷贝 / 逐条比对），不进任何 I/O。
+   由于重建快照的动作全部发生在 UI 线程（顺序可保证），也就不会出现
+   "两条线程同时读 g_cfg 拷贝出一份半新半旧配置"的情况。 */
+struct RtCfg
+{
+    std::wstring logDir, quarantineDir, clamavDir, dbDir, clamscanPath;
+    std::vector<std::wstring> excludeDirs, excludeFiles, rtDirs;
+    int  maxFileSizeMB;
+    bool rtScanArchive;
+    bool valid;
+    RtCfg() : maxFileSizeMB(100), rtScanArchive(false), valid(false) {}
+};
+
+static CRITICAL_SECTION s_cfgCs;
+static bool             s_cfgCsReady = false;
+static RtCfg            s_cfg;
+
+static void RtCfgEnsure()
+{
+    if (!s_cfgCsReady)
+    {
+        static LONG init = 0;
+        if (InterlockedCompareExchange(&init, 1, 0) == 0)
+        {
+            InitializeCriticalSection(&s_cfgCs);
+            s_cfgCsReady = true;
+        }
+        else
+        {
+            while (!s_cfgCsReady) Sleep(0);
+        }
+    }
+}
+
+/* 只在 UI 线程调用（设置保存后、请求启动防护前） */
+void RtRefreshCfg()
+{
+    RtCfgEnsure();
+    EnterCriticalSection(&s_cfgCs);
+    s_cfg.logDir         = g_cfg.logDir;
+    s_cfg.quarantineDir  = g_cfg.quarantineDir;
+    s_cfg.clamavDir      = g_cfg.clamavDir;
+    s_cfg.dbDir          = g_cfg.dbDir;
+    s_cfg.clamscanPath   = g_cfg.clamscanPath;
+    s_cfg.excludeDirs    = g_cfg.excludeDirs;
+    s_cfg.excludeFiles   = g_cfg.excludeFiles;
+    s_cfg.rtDirs         = g_cfg.rtDirs;
+    s_cfg.maxFileSizeMB  = g_cfg.maxFileSizeMB;
+    s_cfg.rtScanArchive  = g_cfg.rtScanArchive;
+    s_cfg.valid          = true;
+    LeaveCriticalSection(&s_cfgCs);
+}
+
 /* ---------------- 调试（CLAMV_RT_DEBUG=1 时把明细写进 logs\rt-debug.log） ---------------- */
 static void RtDbg(const std::wstring& s)
 {
     static int on = -1;
     if (on < 0) on = (GetEnvironmentVariableW(L"CLAMV_RT_DEBUG", NULL, 0) > 0) ? 1 : 0;
     if (!on) return;
-    std::wstring p = JoinPath(g_cfg.logDir, L"rt-debug.log");
+    std::wstring logDir;
+    RtCfgEnsure();
+    EnterCriticalSection(&s_cfgCs);
+    logDir = s_cfg.logDir;
+    LeaveCriticalSection(&s_cfgCs);
+    if (logDir.empty()) return;
+    std::wstring p = JoinPath(logDir, L"rt-debug.log");
     AppendTextFileW(p, NowString(L"%H:%M:%S") + L"  " + s + L"\r\n");
 }
 
@@ -140,30 +213,37 @@ static bool RtSkipExt(const std::wstring& path)
     return false;
 }
 
-/* 自身目录、日志、隔离区、排除目录都不扫，避免自己咬自己的日志 */
+/* 自身目录、日志、隔离区、排除目录都不扫，避免自己咬自己的日志。
+   7.6.7：只读 s_cfg 快照（锁内比对、锁外记日志），不再碰 g_cfg。 */
 static bool RtSkipPath(const std::wstring& path)
 {
-    if (!g_cfg.logDir.empty()        && RtUnder(path, g_cfg.logDir))        return true;
-    if (!g_cfg.quarantineDir.empty() && RtUnder(path, g_cfg.quarantineDir)) return true;
-    if (!g_cfg.clamavDir.empty()     && RtUnder(path, g_cfg.clamavDir))     return true;
-    if (!g_cfg.dbDir.empty()         && RtUnder(path, g_cfg.dbDir))         return true;
-    for (size_t i = 0; i < g_cfg.excludeDirs.size(); i++)
-        if (RtUnder(path, g_cfg.excludeDirs[i]))
-        {
-            RtDbg(L"EXCL dir skip " + path);
-            return true;
-        }
-    /* 文件级排除：只认这一条路径（不区分大小写） */
+    RtCfgEnsure();
+    int hit = 0;    /* 1=日志 2=隔离区 3=引擎目录 4=病毒库 5=排除目录 6=排除文件 */
+    EnterCriticalSection(&s_cfgCs);
+    if (s_cfg.valid)
     {
-        std::wstring lp = RtLower(path);
-        for (size_t i = 0; i < g_cfg.excludeFiles.size(); i++)
-            if (lp == RtLower(g_cfg.excludeFiles[i]))
+        if (!s_cfg.logDir.empty() && RtUnder(path, s_cfg.logDir)) hit = 1;
+        else if (!s_cfg.quarantineDir.empty() && RtUnder(path, s_cfg.quarantineDir)) hit = 2;
+        else if (!s_cfg.clamavDir.empty() && RtUnder(path, s_cfg.clamavDir)) hit = 3;
+        else if (!s_cfg.dbDir.empty() && RtUnder(path, s_cfg.dbDir)) hit = 4;
+        else
+        {
+            for (size_t i = 0; i < s_cfg.excludeDirs.size(); i++)
+                if (RtUnder(path, s_cfg.excludeDirs[i])) { hit = 5; break; }
+            if (!hit)
             {
-                RtDbg(L"EXCL file skip " + path);
-                return true;
+                /* 文件级排除：只认这一条路径（不区分大小写） */
+                std::wstring lp = RtLower(path);
+                for (size_t i = 0; i < s_cfg.excludeFiles.size(); i++)
+                    if (lp == RtLower(s_cfg.excludeFiles[i])) { hit = 6; break; }
             }
+        }
     }
-    return false;
+    LeaveCriticalSection(&s_cfgCs);
+
+    if (hit == 5) RtDbg(L"EXCL dir skip " + path);
+    else if (hit == 6) RtDbg(L"EXCL file skip " + path);
+    return hit != 0;
 }
 
 static void RtPost(int kind, const std::wstring& a, const std::wstring& b)
@@ -263,17 +343,30 @@ void RtDefaultDirs(std::vector<std::wstring>& v)
 void RtWatchedDirs(std::vector<std::wstring>& v)
 {
     v.clear();
-    if (g_cfg.rtDirs.empty()) RtDefaultDirs(v);
+    /* 7.6.7：快照里取"用户配置的监视目录"，读不到就按默认三目录 */
+    RtCfgEnsure();
+    std::vector<std::wstring> configured;
+    EnterCriticalSection(&s_cfgCs);
+    if (s_cfg.valid) configured = s_cfg.rtDirs;
+    LeaveCriticalSection(&s_cfgCs);
+
+    if (configured.empty()) RtDefaultDirs(v);
     else
-        for (size_t i = 0; i < g_cfg.rtDirs.size(); i++) RtAddDir(v, g_cfg.rtDirs[i]);
+        for (size_t i = 0; i < configured.size(); i++) RtAddDir(v, configured[i]);
 }
 
 /* ---------------- clamd 托管 ---------------- */
 static std::wstring RtClamDir()
 {
-    std::wstring d = DirNameOf(g_cfg.clamscanPath);
+    RtCfgEnsure();
+    std::wstring cs, av;
+    EnterCriticalSection(&s_cfgCs);
+    cs = s_cfg.clamscanPath;
+    av = s_cfg.clamavDir;
+    LeaveCriticalSection(&s_cfgCs);
+    std::wstring d = DirNameOf(cs);
     if (!d.empty()) return d;
-    return g_cfg.clamavDir;
+    return av;
 }
 
 /* ---------------- clamd 通信（直连 INSTREAM，不用 clamdscan） ----------------
@@ -417,13 +510,22 @@ static void RtWriteConf()
     EnsureDirW(cfgDir);
     g_rtClamdConf = JoinPath(cfgDir, L"clamd-rt.conf");
 
+    /* 7.6.7：库目录/是否展开压缩包从快照取，避免与设置保存并发 */
+    std::wstring dbDir;
+    bool scanArchive = false;
+    RtCfgEnsure();
+    EnterCriticalSection(&s_cfgCs);
+    dbDir = s_cfg.dbDir;
+    scanArchive = s_cfg.rtScanArchive;
+    LeaveCriticalSection(&s_cfgCs);
+
     /* clamd 的配置解析器不认 UTF-8 BOM（会把首行读成 "﻿XX" 然后报 Unknown option），
        所以这里一律写成纯 ASCII 无 BOM，注释也用英文 */
     std::string c;
     c += "# ClamAV Guard real-time protection, auto generated, do not edit\r\n";
     /* Windows 版 clamd 只认 TCPSocket，写 TCPServer 会直接报 Unknown option */
     c += "TCPSocket 3310\r\n";
-    c += "DatabaseDirectory " + NarrowW(g_cfg.dbDir) + "\r\n";
+    c += "DatabaseDirectory " + NarrowW(dbDir) + "\r\n";
     /* 7.0：1.5+ 的 clamd 加载签名 CVD 时需要根证书目录，缺了会直接
        "Failed to create a new code-signature verifier ... 系统找不到指定的文件" 然后退出(1)。
        1.4.x 不接受这个键，所以按能力表决定写不写 */
@@ -433,11 +535,11 @@ static void RtWriteConf()
     /* 压缩包不展开：实时防护只看"这个文件本身"，展开会成倍放大 CPU 与内存占用 */
     /* 压缩包：默认不展开（ScanArchive no）。开启后 clamd 会把 zip/rar/7z 解包再扫，
        CPU 与内存开销成倍增加，由用户在「设置 → 实时防护」里自行决定 */
-    c += g_cfg.rtScanArchive ? "ScanArchive yes\r\n" : "ScanArchive no\r\n";
+    c += scanArchive ? "ScanArchive yes\r\n" : "ScanArchive no\r\n";
     c += "StreamMaxLength 100M\r\n";
     c += "MaxScanSize 100M\r\n";
     c += "MaxFileSize 100M\r\n";
-    WriteFileBytes(g_rtClamdConf, c);
+    WriteFileBytesAtomic(g_rtClamdConf, c);   /* 7.6.7：写坏半截 clamd 会起不来 */
 }
 
 static bool RtClamdEnsure(std::wstring& err)
@@ -667,8 +769,11 @@ static void RtProcessFile(const std::wstring& path)
         sz = sz2;
     }
     if (sz == 0) return;
-    if (g_cfg.maxFileSizeMB > 0 &&
-        sz > (unsigned __int64)g_cfg.maxFileSizeMB * 1024ULL * 1024ULL)
+    int maxMb = 0;
+    EnterCriticalSection(&s_cfgCs);
+    maxMb = s_cfg.maxFileSizeMB;
+    LeaveCriticalSection(&s_cfgCs);
+    if (maxMb > 0 && sz > (unsigned __int64)maxMb * 1024ULL * 1024ULL)
         return;
 
     /* 去重：同一路径 + 同样大小 + 同样修改时间只扫一次 */
@@ -757,31 +862,32 @@ static void RtEnqueue(const std::wstring& path)
 }
 
 /* ---------------- 线程 ---------------- */
-static void RtParseNotify(RtDir* d, DWORD bytes)
+/* 解析一次 ReadDirectoryChangesW 的结果。
+   7.6.7：遍历本身交给 notify.h 的 NotifyWalkBuffer（带完整边界校验、可单测），
+   这里只负责把"哪条路径变了"翻译成入队动作。以前是直接按 NextEntryOffset /
+   FileNameLength 裸走，遇到截断或畸形缓冲就是越界读。 */
+static void RtNotifyVisit(void* ctx, unsigned long action,
+                          const wchar_t* name, unsigned long nameChars)
 {
-    if (!bytes) return;
-    BYTE* p = (BYTE*)&d->buf[0];
-    for (;;)
-    {
-        FILE_NOTIFY_INFORMATION* fni = (FILE_NOTIFY_INFORMATION*)p;
-        if (fni->Action == FILE_ACTION_ADDED ||
-            fni->Action == FILE_ACTION_MODIFIED ||
-            fni->Action == FILE_ACTION_RENAMED_NEW_NAME)
-        {
-            std::wstring rel(fni->FileName, fni->FileNameLength / sizeof(WCHAR));
-            if (!rel.empty() && rel[0] == L'\\') rel.erase(0, 1);
-            RtEnqueue(JoinPath(d->root, rel));
-        }
-        if (fni->NextEntryOffset == 0) break;
-        p += fni->NextEntryOffset;
-    }
+    RtDir* d = (RtDir*)ctx;
+    if (action != FILE_ACTION_ADDED &&
+        action != FILE_ACTION_MODIFIED &&
+        action != FILE_ACTION_RENAMED_NEW_NAME) return;
+    if (!name || !nameChars) return;
+
+    std::wstring rel(name, nameChars);
+    if (!rel.empty() && rel[0] == L'\\') rel.erase(0, 1);
+    RtEnqueue(JoinPath(d->root, rel));
 }
 
-/* 每个被监视目录一个线程，直接同步阻塞在 ReadDirectoryChangesW 上。
-   不用 OVERLAPPED + 事件：实测那条路径会出现"事件已置位但 GetOverlappedResult
-   返回 ERROR_OPERATION_ABORTED(995)/IO_INCOMPLETE"，之后目录再也收不到通知，
-   表现为实时防护看着在跑、实际整批文件被漏掉。同步阻塞没有这些状态，停止时
-   由 RtStop 关闭目录句柄把阻塞的调用顶回来。 */
+static void RtParseNotify(RtDir* d, DWORD bytes)
+{
+    if (!bytes || d->buf.empty()) return;
+    unsigned long limit = (unsigned long)bytes;
+    if (limit > (unsigned long)d->buf.size()) limit = (unsigned long)d->buf.size();
+    NotifyWalkBuffer((const unsigned char*)&d->buf[0], limit, RtNotifyVisit, d);
+}
+
 static DWORD WINAPI RtDirThread(LPVOID param)
 {
     RtDir* d = (RtDir*)param;
@@ -983,9 +1089,23 @@ static void RtCancelIo(HANDLE h)
     else CancelIo(h);   /* 老系统兜底（只对本线程发起的 IO 有效） */
 }
 
+/* 7.6.7：整段收尾共用一个时间预算。
+   以前每个等待各自 3~8 秒，最坏叠加起来接近 64 秒（16 个目录线程 ×3s +
+   扫描线程 5s + 启动线程 8s + clamd 3s）；调用方一旦是 UI 线程，窗口就是
+   "未响应"。现在从进入 RtStop 起算总预算：正常停止 6 秒、退出过程 2.5 秒，
+   超预算的线程/句柄直接放弃回收（本来就设计成"宁可不回收，也不挂住进程"）。 */
+static DWORD RtRemain(DWORD startTick, DWORD totalMs)
+{
+    DWORD used = (DWORD)(GetTickCount() - startTick);
+    return (used >= totalMs) ? 0 : (totalMs - used);
+}
+
 void RtStop()
 {
     LONG gen = InterlockedIncrement(&g_rtStopGen);
+    DWORD t0 = GetTickCount();
+    const bool exiting = AppExiting();
+    const DWORD budget = exiting ? 2500 : 6000;
     RtDbg(L"RtStop enter gen=" + WInt((int)gen) + L" active=" +
           WInt((int)InterlockedCompareExchange(&g_rtActive, 0, 0)) +
           L" dirCount=" + WInt(g_rtDirCount));
@@ -993,19 +1113,20 @@ void RtStop()
 
     /* 7.4：后台启动线程在跑就等它收尾（否则两边同时关句柄）。
        "自己就是那个线程"必须认准：线程号由线程自己在入口写入，不看创建者传出的值。
-       等不到也不无限等——它看到 g_rtStop 后最多 700ms 就会从载库循环里退出。 */
-    if (InterlockedCompareExchange(&g_rtBootBusy, 0, 0) &&
+       7.6.7：退出过程中不等它——clamd 由守护 Job（KILL_ON_JOB_CLOSE）兜底收掉，
+       没必要为了"确认它退出"让用户盯着一个关不掉的窗口。 */
+    if (!exiting && InterlockedCompareExchange(&g_rtBootBusy, 0, 0) &&
         g_rtBootTid != GetCurrentThreadId())
     {
-        DWORD t0 = GetTickCount();
+        DWORD joinUntil = GetTickCount() + RT_BOOT_JOIN_MS;
         while (InterlockedCompareExchange(&g_rtBootBusy, 0, 0))
         {
-            if ((DWORD)(GetTickCount() - t0) > RT_BOOT_JOIN_MS)
+            if ((long)(GetTickCount() - joinUntil) >= 0)
             {
                 RtDbg(L"RtStop boot join timeout, continue");
                 break;
             }
-            Sleep(100);
+            Sleep(50);
         }
     }
 
@@ -1030,7 +1151,7 @@ void RtStop()
     {
         HANDLE th = g_rtScanTh;
         g_rtScanTh = NULL;
-        if (th) { WaitForSingleObject(th, 5000); CloseHandle(th); }
+        if (th) { WaitForSingleObject(th, RtRemain(t0, budget)); CloseHandle(th); }
     }
 
     /* 每个目录一个监视线程，同步阻塞在 ReadDirectoryChangesW 上。
@@ -1049,7 +1170,7 @@ void RtStop()
         bool gone = true;
         if (th)
         {
-            gone = (WaitForSingleObject(th, 3000) == WAIT_OBJECT_0);
+            gone = (WaitForSingleObject(th, RtRemain(t0, budget)) == WAIT_OBJECT_0);
             CloseHandle(th);
         }
         if (gone)
@@ -1175,6 +1296,9 @@ void RtRestartAsync()
         }
     }
     g_rtBusyDeferred = false;
+
+    /* 7.6.7：启动/重启前刷新一次只读快照（调用方保证是 UI 线程） */
+    RtRefreshCfg();
 
     InterlockedIncrement(&g_rtReqGen);   /* 先登记：即使已有线程在跑也不会丢请求 */
     if (InterlockedCompareExchange(&g_rtBootBusy, 1, 0) != 0) return;

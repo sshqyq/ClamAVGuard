@@ -214,7 +214,7 @@ void LoadExclusions()
         /* 首次升级：settings.ini 里可能还有旧的 ExcludeDirs / ExcludeFiles，
            直接落成专用文件，之后 settings.ini 不再作为排除项来源 */
         if (!g_cfg.excludeFiles.empty() || !g_cfg.excludeDirs.empty()) SaveExclusions();
-        else WriteTextFileW(p, L"");   /* 占位，保证文件始终存在 */
+        else WriteTextFileAtomicW(p, L"");   /* 占位，保证文件始终存在 */
         return;
     }
 
@@ -264,7 +264,7 @@ void SaveExclusions()
     t += L"\r\n[Dirs]\r\n";
     for (size_t i = 0; i < g_cfg.excludeDirs.size(); i++)
         t += g_cfg.excludeDirs[i] + L"\r\n";
-    WriteTextFileW(p, t);
+    WriteTextFileAtomicW(p, t);      /* 7.6.7：半截的排除清单会让扫描"多扫/漏扫"，必须原子写 */
     LogLine(LSW(L"[排除] 已保存清单：", L"[EXCL] saved list: ")
             + WInt((int)g_cfg.excludeFiles.size()) + LSW(L" 个文件 / ", L" file(s) / ")
             + WInt((int)g_cfg.excludeDirs.size()) + LSW(L" 个目录", L" dir(s)"));
@@ -376,8 +376,15 @@ void LoadSettings()
     if (g_cfg.lang != LANG_EN) g_cfg.lang = LANG_ZH;
     g_lang = g_cfg.lang;
     if (g_cfg.maxFileSizeMB < 0) g_cfg.maxFileSizeMB = 0;
+    if (g_cfg.maxFileSizeMB > 4096) g_cfg.maxFileSizeMB = 4096;      /* 7.6.7：挡住手改出来的离谱值 */
     if (g_cfg.schedHour < 0 || g_cfg.schedHour > 23) g_cfg.schedHour = 3;
     if (g_cfg.schedMin < 0 || g_cfg.schedMin > 59) g_cfg.schedMin = 0;
+    if (g_cfg.schedMode < 0 || g_cfg.schedMode > 1) g_cfg.schedMode = 0;
+    /* 7.6.7：定时内存巡检的周期/阈值必须钳位。
+       memSchedMin = 0 会让 SetTimer(...,0) 变成"消息队列一空就触发"的高频定时器，
+       直接把一个核吃满；用户手改 settings.ini 或文件被写坏时就会踩到。 */
+    if (g_cfg.memSchedMin < 5 || g_cfg.memSchedMin > 1440) g_cfg.memSchedMin = 60;
+    if (g_cfg.memSchedCpuMax < 0 || g_cfg.memSchedCpuMax > 100) g_cfg.memSchedCpuMax = 20;
     EnsureDirW(g_cfg.quarantineDir);
     EnsureDirW(g_cfg.logDir);
 
@@ -451,6 +458,10 @@ void SaveSettings()
     SaveExclusions();
     EnsureDirW(g_cfg.quarantineDir);
     EnsureDirW(g_cfg.logDir);
+    /* 7.6.7：配置落盘后立刻刷新实时防护的只读快照。
+       必须在这里（UI 线程、g_cfg 刚被写完整）做，工作线程才不会读到
+       "正在被 clear()/push_back() 的容器"。 */
+    RtRefreshCfg();
 }
 
 /* ==================================================================

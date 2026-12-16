@@ -140,11 +140,18 @@ static bool Spawn(const std::wstring& exe, const std::wstring& args,
     STARTUPINFOW si;
     ZeroMemory(&si, sizeof(si));
     si.cb = sizeof(si);
+    /* 7.6.7：给了 STARTF_USESTDHANDLES 就得给三个"有效"句柄。
+       以前 hStdInput 传 NULL，子进程拿到的是无效 stdin；个别工具会因此直接
+       异常退出（表现为"点了升级没反应"）。这里挂一个 NUL 设备，读就返回 EOF。 */
+    HANDLE hNul = CreateFileW(L"NUL", GENERIC_READ,
+                              FILE_SHARE_READ | FILE_SHARE_WRITE, NULL,
+                              OPEN_EXISTING, 0, NULL);
+
     si.dwFlags = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     si.hStdOutput = wr;
     si.hStdError  = wr;
-    si.hStdInput  = NULL;
+    si.hStdInput  = (hNul != INVALID_HANDLE_VALUE) ? hNul : NULL;
 
     PROCESS_INFORMATION pi;
     ZeroMemory(&pi, sizeof(pi));
@@ -157,6 +164,7 @@ static bool Spawn(const std::wstring& exe, const std::wstring& args,
 
     BOOL ok = CreateProcessW(exe.c_str(), &buf[0], NULL, NULL, TRUE,
                              CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
+    if (hNul != INVALID_HANDLE_VALUE) CloseHandle(hNul);
     CloseHandle(wr);
     if (!ok)
     {
@@ -196,6 +204,13 @@ struct ReadCtx
     HANDLE hProc;
 };
 
+/* 7.6.7：把"阻塞 ReadFile"换成"先问有没有数据、没有就短睡"。
+   原因有两个：
+     1) 子进程如果又拉起了孙子进程、而孙子继承了管道的写端，管道永远等不到 EOF，
+        阻塞的 ReadFile 会把这条线程钉死，g_running 永远是 1 ——此后所有扫描都
+        提示"任务进行中"，只能重启程序；
+     2) 用户点"停止"时，我们希望这条线程能尽快看见退出请求，而不是等管道。
+   轮询间隔 50ms，正常扫描时 CPU 开销可以忽略（每 50ms 一次 PeekNamedPipe）。 */
 static DWORD WINAPI ReaderThread(LPVOID param)
 {
     ReadCtx* c = (ReadCtx*)param;
@@ -204,6 +219,21 @@ static DWORD WINAPI ReaderThread(LPVOID param)
     for (;;)
     {
         DWORD got = 0;
+        DWORD avail = 0;
+        if (!PeekNamedPipe(c->hPipe, NULL, 0, NULL, &avail, NULL)) break;   /* 管道已断 */
+        if (avail == 0)
+        {
+            /* 没有数据：进程已退出且管道读空 → 收工；被要求停止 → 收工 */
+            if (WaitForSingleObject(c->hProc, 0) == WAIT_OBJECT_0)
+            {
+                DWORD left = 0;
+                if (!PeekNamedPipe(c->hPipe, NULL, 0, NULL, &left, NULL) || left == 0) break;
+                continue;
+            }
+            if (InterlockedCompareExchange(&g_running, 0, 0) == 0) break;
+            Sleep(50);
+            continue;
+        }
         BOOL ok = ReadFile(c->hPipe, buf, sizeof(buf), &got, NULL);
         if (!ok || got == 0) break;
         acc.append(buf, got);
@@ -230,7 +260,8 @@ static DWORD WINAPI ReaderThread(LPVOID param)
     DWORD code = 0;
     if (c->hProc)
     {
-        WaitForSingleObject(c->hProc, INFINITE);
+        /* 7.6.7：最多等 5 秒取退出码；等不到就按 0 处理，不要为了一条收尾信息无限挂住线程 */
+        WaitForSingleObject(c->hProc, 5000);
         GetExitCodeProcess(c->hProc, &code);
     }
     CloseHandle(c->hPipe);
@@ -267,6 +298,7 @@ bool StartJob(const std::wstring& exe, const std::wstring& args)
     {
         delete ctx;
         TerminateProcess(proc, 1);
+        CloseHandle(proc);          /* 7.6.7：原来漏了这一句，失败路径会漏一个进程句柄 */
         CloseHandle(rd);
         EnterCriticalSection(&g_cs);
         g_hProc = NULL;

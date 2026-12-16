@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 7.6.9  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 7.6.9  -  Antivirus Frontend"
-#define APP_VER     L"7.6.9"
+#define APP_TITLE   L"ClamAV Guard 7.6.10  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 7.6.10  -  Antivirus Frontend"
+#define APP_VER     L"7.6.10"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -290,7 +290,7 @@ struct ScanStats {
     int   updStage;        /* 0 连接 / 1 daily / 2 main / 3 bytecode / 4 收尾 */
     DWORD updTick;         /* 最近一次有进展的时刻：久无输出时进度条转"不确定"流动条 */
     std::wstring updText;  /* 当前阶段文字，例如「正在下载 daily 病毒库（1/3）」 */
-    /* 7.6.9 升级确认页的总结数据：升级前快照 + freshclam 各库结果 */
+    /* 7.6.10 升级确认页的总结数据：升级前快照 + freshclam 各库结果 */
     std::wstring updOldVer;     /* 升级前的 daily 版本号 */
     int   updOldTotal;          /* 升级前特征总数（读库文件头，取不到用 CacheKnown） */
     int   updDbStatus[3];       /* 0 未见结果 / 1 已是最新 / 2 已更新（daily/main/bytecode） */
@@ -533,7 +533,7 @@ void RefreshInfoPanel();
 void RefreshUpdateProgressUi();
 /* 7.6.8：升级结束前设置进度条成败状态（true = 失败标红） */
 void SetUpdateBarFailed(bool failed);
-/* 7.6.9：升级确认页的结构化总结（标题栏 + 结论 + 版本变化卡片 + 键值行 + 脚注） */
+/* 7.6.10：升级确认页的结构化总结（标题栏 + 结论 + 版本变化卡片 + 键值行 + 脚注） */
 struct UpdateSummaryRow {
     std::wstring key;
     std::wstring val;

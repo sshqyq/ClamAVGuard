@@ -1,5 +1,5 @@
 # =====================================================================
-#  ClamAV Guard 7.6.9 - 64 位（x86_64）编译脚本
+#  ClamAV Guard 7.6.10 - 64 位（x86_64）编译脚本
 #  工具链：w64devkit（GCC 16.x / x86_64-w64-mingw32），解压即用，无需安装
 #  用法： powershell -ExecutionPolicy Bypass -File build-x64.ps1
 #         自定义工具链位置： build-x64.ps1 -DevKit "D:\Tools\w64devkit"

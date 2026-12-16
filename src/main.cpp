@@ -927,6 +927,57 @@ static void UpdBarSetMarquee()
     ShowWindow(g_hProgress, SW_SHOW);
 }
 
+/* 7.6.9a：动画（查杀放大镜 / 升级箭头）的统一切换。
+   提示框、确认框打开期间用 s_animHold 把它停掉：主界面 40ms 一帧地重绘时，
+   一直盖在上面的模态小窗会跟着"闪"，停留时间越长越明显。 */
+static bool s_animHold = false;
+
+static void UiAnimSync(bool busy)
+{
+    if (!g_hMain) return;
+    bool spinWanted = busy && !s_animHold && g_scan.running && g_scan.mode != 5;
+    bool updWanted  = busy && !s_animHold && g_scan.running && g_scan.mode == 5;
+    bool anyOn = s_spinOn || s_updOn;
+
+    if ((spinWanted || updWanted) && !anyOn)
+    {
+        s_spinOn = spinWanted;
+        s_updOn = updWanted;
+        s_spinAngle = 0;
+        s_updPhase = 0;
+        SetTimer(g_hMain, 3, 40, NULL);
+    }
+    else if (!spinWanted && !updWanted && anyOn)
+    {
+        s_spinOn = false;
+        s_updOn = false;
+        KillTimer(g_hMain, 3);
+        RECT sr = SpinRect();
+        RECT ur2 = UpdRect();
+        UnionRect(&sr, &sr, &ur2);
+        InflateRect(&sr, 2, 2);
+        InvalidateRect(g_hMain, &sr, FALSE);
+    }
+    else if (anyOn && (s_spinOn != spinWanted || s_updOn != updWanted))
+    {
+        s_spinOn = spinWanted;
+        s_updOn = updWanted;
+        RECT sr = SpinRect();
+        RECT ur3 = UpdRect();
+        UnionRect(&sr, &sr, &ur3);
+        InflateRect(&sr, 2, 2);
+        InvalidateRect(g_hMain, &sr, FALSE);
+    }
+}
+
+/* 提示框/确认框打开期间暂停动画，关闭后按当前任务状态恢复 */
+static void UiAnimHold(bool on)
+{
+    if (s_animHold == on) return;
+    s_animHold = on;
+    UiAnimSync(g_scan.running);
+}
+
 void SetBusy(bool busy)
 {
     g_stopActive = busy;
@@ -986,44 +1037,7 @@ void SetBusy(bool busy)
         }
     }
 
-    if (g_hMain)
-    {
-        /* 查杀中：屏幕上绕圈的公转放大镜；
-           升级病毒库（mode 5）：同一块屏幕上浮三个由大到小的向上箭头 */
-        bool spinWanted = busy && g_scan.running && g_scan.mode != 5;
-        bool updWanted  = busy && g_scan.running && g_scan.mode == 5;
-        bool anyOn = s_spinOn || s_updOn;
-
-        if ((spinWanted || updWanted) && !anyOn)
-        {
-            s_spinOn = spinWanted;
-            s_updOn = updWanted;
-            s_spinAngle = 0;
-            s_updPhase = 0;
-            SetTimer(g_hMain, 3, 40, NULL);
-        }
-        else if (!spinWanted && !updWanted && anyOn)
-        {
-            s_spinOn = false;
-            s_updOn = false;
-            KillTimer(g_hMain, 3);
-            RECT sr = SpinRect();
-            RECT ur2 = UpdRect();
-            UnionRect(&sr, &sr, &ur2);
-            InflateRect(&sr, 2, 2);
-            InvalidateRect(g_hMain, &sr, FALSE);
-        }
-        else if (anyOn && (s_spinOn != spinWanted || s_updOn != updWanted))
-        {
-            s_spinOn = spinWanted;
-            s_updOn = updWanted;
-            RECT sr = SpinRect();
-            RECT ur3 = UpdRect();
-            UnionRect(&sr, &sr, &ur3);
-            InflateRect(&sr, 2, 2);
-            InvalidateRect(g_hMain, &sr, FALSE);
-        }
-    }
+    if (g_hMain) UiAnimSync(busy);
 
     HMENU m = GetMenu(g_hMain);
     if (m)
@@ -4065,12 +4079,11 @@ static void NtPaintSummary(HDC hdc, const RECT& rc)
     }
 }
 
-static void NtPaint(HWND h)
+/* 7.6.9a：提示框整窗双缓冲。以前是直接往窗口 DC 上画（渐变逐行填 + 面板 + 多段文字），
+   任何一次重绘（悬停换色、拖动标题栏、被别的窗口遮住再露出）都会看见"先白后蓝"的闪一下。
+   现在统一画进内存位图，最后一次 BitBlt，只刷无效区。 */
+static void NtPaint(HDC hdc, const RECT& rc)
 {
-    PAINTSTRUCT ps;
-    HDC hdc = BeginPaint(h, &ps);
-    RECT rc;
-    GetClientRect(h, &rc);
 
     /* 整窗浅蓝→白渐变，和 5.0 主界面的底图同一套色 */
     GradRect(hdc, rc, RGB(228, 241, 253), RGB(252, 254, 255));
@@ -4151,6 +4164,39 @@ static void NtPaint(HWND h)
     }
 
     SelectObject(hdc, of);
+}
+
+/* 双缓冲包装：画进内存位图后一次贴到屏幕（只贴无效区） */
+static void NtPaintWindow(HWND h)
+{
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+    if (rc.right > 0 && rc.bottom > 0)
+    {
+        HDC mem = CreateCompatibleDC(hdc);
+        HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, rc.right, rc.bottom) : NULL;
+        if (mem && bmp)
+        {
+            HGDIOBJ ob = SelectObject(mem, bmp);
+            NtPaint(mem, rc);
+            RECT r = ps.rcPaint;
+            if (r.right <= r.left || r.bottom <= r.top) r = rc;
+            /* 必须在位图仍选入 mem 时贴图，否则源是 DC 默认的 1x1 单色位图，窗口会变全白 */
+            BitBlt(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top,
+                   mem, r.left, r.top, SRCCOPY);
+            SelectObject(mem, ob);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+        else
+        {
+            /* 双缓冲分配失败时退回直接绘制，绝不留下空白窗口 */
+            if (mem) DeleteDC(mem);
+            NtPaint(hdc, rc);
+        }
+    }
     EndPaint(h, &ps);
 }
 
@@ -4159,8 +4205,17 @@ static LRESULT CALLBACK NoticeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     switch (msg)
     {
     case WM_PAINT:
-        NtPaint(h);
+        NtPaintWindow(h);
         return 0;
+
+    case WM_PRINTCLIENT:
+    {
+        /* 备用绘制入口：截图 / 打印 / 部分远程桌面重绘走这里，直接画进给定 DC */
+        RECT rc;
+        GetClientRect(h, &rc);
+        if (rc.right > 0 && rc.bottom > 0) NtPaint((HDC)wp, rc);
+        return 0;
+    }
 
     case WM_ERASEBKGND:
         return 1;
@@ -4376,6 +4431,8 @@ static int ShowNoticeEx(HWND owner, const wchar_t* title, const std::wstring& bo
     }
 
     if (owner) EnableWindow(owner, FALSE);
+    /* 7.6.9a：先把主界面上的动画停掉再显示，避免"小窗盖在 25fps 重绘的窗口上"持续闪 */
+    UiAnimHold(true);
     ShowWindow(g_ntWnd, SW_SHOW);
     SetForegroundWindow(g_ntWnd);
     UpdateWindow(g_ntWnd);
@@ -4394,6 +4451,7 @@ static int ShowNoticeEx(HWND owner, const wchar_t* title, const std::wstring& bo
     if (g_ntWnd && IsWindow(g_ntWnd)) { HWND h = g_ntWnd; g_ntWnd = NULL; DestroyWindow(h); }
     g_ntTid = 0;
     if (owner) { EnableWindow(owner, TRUE); SetForegroundWindow(owner); }
+    UiAnimHold(false);   /* 提示框关掉：任务还在跑就把动画接上 */
     return g_ntResult;
 }
 

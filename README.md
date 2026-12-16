@@ -1,4 +1,4 @@
-# ClamAV Guard 7.6.9
+# ClamAV Guard 7.6.10
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%207%2B-blue.svg)](#系统要求)

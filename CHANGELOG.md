@@ -3,6 +3,37 @@
 本文件记录本项目的所有重要变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [7.6.9] - 2026-12-16
+
+### 新增：升级完成后的「升级确认页」总结本次升级内容
+
+手动「升级病毒库」成功后，不再只弹一句「已是最新版本」，而是弹出结构化总结页（沿用主界面同风格的蓝色标题栏 + 白面板 + 圆角按钮，只是正文由纯文本改为自绘排版）：
+
+| 区块 | 内容 |
+| --- | --- |
+| 结论 | 绿色对勾 + 「病毒库已更新到最新版本」；无更新时蓝色信息圈 + 「病毒库已是最新版本」 |
+| 版本变化卡片 | `病毒库版本  28,212 → 28,250`，右侧徽章 `+38 种`（千分位） |
+| 新增查杀病毒 | `+38 种（本次新增可查杀病毒特征）`，绿色高亮；无变化时 `0 种（病毒库已是最新）` |
+| 更新内容 | `daily.cvd 已更新 · main.cvd 已是最新 · bytecode.cvd 已是最新` |
+| 特征库总量 | 三个库特征数之和（千分位 + 「条」） |
+| 库更新时间 | 升级后重新读库文件头时间 |
+| 扫描引擎 | `ClamAV 1.5.5` |
+| 升级用时 | 本次升级实际耗时 |
+
+- **新增查杀病毒数的口径**：升级前读 `daily.cld / main.cvd / bytecode.cvd` 文件头第 3 个字段（特征数）求和做快照，升级后再读一次求和，两者相减即「本次新增可查杀病毒（特征）数」。前后同源，避免拿 freshclam 输出里的 sigs 与磁盘实际库不一致。
+- 取不到升级前快照时（例如病毒库目录不可读），该行退化为「已完成更新（无法获取升级前特征数）」，不显示误导性数字。
+- 已是最新、无更新时按无更新样式展示（版本号前后相同、徽章 `±0 种`）。
+- **失败时仍走原来的红色警示提示框**（退出码 / 错误行数 / 排查建议），不受本次改动影响。
+- 中英文两套文案（`LS()`），没有更新的时长/字段会自动省略占位。
+- 新增 `ShowUpdateSummaryNotice()`；提示框窗口高度按行数计算（首行 232、行距 31、底部留脚注与按钮区），不写死 600×N。
+- 测试用假 freshclam（`tools/fakefreshclam/fake_freshclam.c`）模拟「daily 已更新 / 全部已是最新 / 下载失败」三种输出并改写 `daily.cld` 头，验证三种提示框；中英文均实测。
+
+### 修改的文件
+- `src/app.h`：`APP_VER` 7.6.9；`ScanStats` 增 `updOldVer / updOldTotal / updDbStatus[3] / updDbSigs[3] / updAnyUpdated`；新增 `UpdateSummaryRow`、`UpdateSummary` 与 `ShowUpdateSummaryNotice()`。
+- `src/scan.cpp`：`UpdateDatabase()` 记录升级前快照；`ParseFreshclamLine()` 记录各库「已更新 / 已是最新」与 sigs；`OnJobFinished()` 成功分支组装 `UpdateSummary`；`ParseDbHeader()` 增 `sigsOut` 出参；新增 `SnapshotDbTotalSigs()`、`CurrentDbDateFromHeader()`。
+- `src/main.cpp`：`NtPaintSummary()`（结论图标 / 版本卡片 / 徽章 / 键值行 / 分隔线 / 脚注）；`ShowNoticeEx()` 增结构化总结模式与按行数算高度；`ShowUpdateSummaryNotice()`。
+- `res/app.rc`：版本资源 7.6.9.0（`FILEVERSION`/`PRODUCTVERSION` 同步修正，此前仍为 7,6,7,0）。
+
 ## [7.6.8] - 2026-12-16
 
 ### 新增：在线升级病毒库阶段进度条

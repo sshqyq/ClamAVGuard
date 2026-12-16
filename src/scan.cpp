@@ -633,6 +633,9 @@ void ScanFiles(const std::vector<std::wstring>& files)
 /* ==================================================================
    升级病毒库
    ================================================================== */
+static int SnapshotDbTotalSigs();
+static std::wstring CurrentDbDateFromHeader();
+
 void UpdateDatabase()
 {
     /* 提示框开着的时候不要再起新任务：提示框的模态循环仍会派发托盘菜单消息，
@@ -676,6 +679,12 @@ void UpdateDatabase()
     g_scan.updStage = 0;
     g_scan.updTick = GetTickCount();
     g_scan.updText = LS(L"正在连接升级服务器…", L"Connecting to update server...");
+    /* 7.6.9：升级前快照，供升级确认页做前后对比 */
+    g_scan.updOldVer = g_scan.sigs.empty() ? g_cfg.cacheSigs : g_scan.sigs;
+    g_scan.updOldTotal = SnapshotDbTotalSigs();
+    if (g_scan.updOldTotal <= 0) g_scan.updOldTotal = _wtoi(g_cfg.cacheKnown.c_str());
+    for (int i = 0; i < 3; i++) { g_scan.updDbStatus[i] = 0; g_scan.updDbSigs[i] = 0; }
+    g_scan.updAnyUpdated = false;
     s_jobKind = 2;
 
     LogBeginSession(LS(L"升级病毒库", L"Update database"));
@@ -820,6 +829,28 @@ static void ParseFreshclamLine(const std::wstring& t)
     }
     if (ContainsW(t, L"up to date")) g_scan.lastSummary = LS(L"病毒库已是最新", L"Virus database is up to date");
     if (ContainsW(t, L"updated (version")) g_scan.lastSummary = LS(L"病毒库已更新", L"Virus database updated");
+    /* 7.6.9：记录 daily / main / bytecode 各自是「已是最新」还是「已更新」，以及 sigs 数 */
+    {
+        int idx = (t.find(L"daily.") != std::wstring::npos || t.find(L"daily-") != std::wstring::npos) ? 0 :
+                  (t.find(L"main.") != std::wstring::npos || t.find(L"main-") != std::wstring::npos) ? 1 :
+                  (t.find(L"bytecode.") != std::wstring::npos || t.find(L"bytecode-") != std::wstring::npos) ? 2 : -1;
+        if (idx >= 0)
+        {
+            bool upToDate = ContainsW(t, L"up to date");
+            bool upd = ContainsW(t, L"updated (version") || ContainsW(t, L"updated (");
+            if (upToDate || upd)
+            {
+                g_scan.updDbStatus[idx] = upd ? 2 : 1;
+                if (upd) g_scan.updAnyUpdated = true;
+                size_t sp = t.find(L"sigs:");
+                if (sp != std::wstring::npos)
+                {
+                    int n = ParseIntAfter(t, sp + 5);
+                    if (n > 0) g_scan.updDbSigs[idx] = n;
+                }
+            }
+        }
+    }
     if (ContainsW(t, L"ERROR") || ContainsW(t, L"Can't")) g_scan.errorCount++;
     /* 7.6.8：阶段进度条 */
     UpdProgressFromLine(t);
@@ -1077,14 +1108,117 @@ void OnJobFinished(DWORD exitCode)
            这些行在 ParseFreshclamLine 里已经累计到 g_scan.errorCount，
            所以"退出码 0 + 有错误行"同样按升级失败提示。 */
         bool updFailed = (exitCode != 0) || (g_scan.errorCount > 0);
+        UpdateSummary sum;
         if (!updFailed)
         {
             std::wstring ver = g_scan.sigs.empty() ? g_cfg.cacheSigs : g_scan.sigs;
+            std::wstring oldVer = g_scan.updOldVer.empty() ? g_cfg.cacheSigs : g_scan.updOldVer;
             std::wstring dat = g_scan.sigDate.empty() ? g_cfg.cacheSigDate : g_scan.sigDate;
+            /* 7.6.9：升级刚结束时异步探测可能还没回来，直接读一次新库文件头拿库时间 */
+            std::wstring hdrDat = CurrentDbDateFromHeader();
+            if (!hdrDat.empty()) dat = hdrDat;
             if (ver.empty()) ver = L"-";
+            if (oldVer.empty()) oldVer = ver;
             if (dat.empty()) dat = L"-";
+
+            int newTotal = 0;
+            for (int i = 0; i < 3; i++) if (g_scan.updDbStatus[i] > 0) newTotal += g_scan.updDbSigs[i];
+            /* 升级后以磁盘上的库文件头为准（和升级前的快照同源，delta 才可比） */
+            int hdrTotal = SnapshotDbTotalSigs();
+            if (hdrTotal > 0) newTotal = hdrTotal;
+            if (newTotal <= 0) newTotal = g_scan.updOldTotal;
+            int oldTotal = g_scan.updOldTotal;
+            int delta = (oldTotal > 0 && newTotal > 0) ? (newTotal - oldTotal) : 0;
+            if (delta < 0) delta = 0;
+            bool anyUpdated = g_scan.updAnyUpdated;
+            if (newTotal > 0)
+            {
+                std::wstring k = WInt(newTotal);
+                if (g_cfg.cacheKnown != k) { g_cfg.cacheKnown = k; SaveSettings(); }
+            }
+
             msg = LS(L"病毒库检查/更新完成，当前已是最新版本。\n\n病毒库版本：", L"Virus database is up to date.\n\nDatabase version: ") + ver +
                   LS(L"\n库更新时间：", L"\nUpdated: ") + dat;
+
+            /* 结构化总结：升级确认页 */
+            sum.title = LS(L"病毒库升级完成", L"Database update complete");
+            sum.updated = anyUpdated;
+            sum.hasVersionCard = true;
+            sum.highlightFirst = anyUpdated && delta > 0;
+            sum.oldVer = FormatThousands(_wtoi(oldVer.c_str()));
+            sum.newVer = FormatThousands(_wtoi(ver.c_str()));
+            if (sum.oldVer.empty() || sum.oldVer == L"0") sum.oldVer = oldVer;
+            if (sum.newVer.empty() || sum.newVer == L"0") sum.newVer = ver;
+            if (!anyUpdated)
+                sum.deltaText = LS(L"±0 种", L"±0 sigs");
+            else if (delta > 0)
+                sum.deltaText = L"+" + FormatThousands(delta) + LS(L" 种", L" sigs");
+            else
+                sum.deltaText = LS(L"已更新", L"Updated");
+            sum.headline = anyUpdated ? LS(L"病毒库已更新到最新版本", L"Virus database updated to the latest version")
+                                      : LS(L"病毒库已是最新版本", L"Virus database is already up to date");
+            sum.subline = anyUpdated
+                ? LS(L"本次升级已通过官方镜像完成更新，新病毒库已立即生效。", L"Updated from the update source; the new database is active now.")
+                : LS(L"已连接官方更新源检查完成，无需下载新内容。", L"Checked the update source; nothing needs to be downloaded.");
+
+            UpdateSummaryRow r;
+            /* 1) 新增查杀病毒（特征）数 */
+            r.key = LS(L"新增查杀病毒", L"New signatures");
+            if (oldTotal > 0 && newTotal > 0)
+            {
+                if (delta > 0)
+                    r.val = L"+" + FormatThousands(delta) + LS(L" 种（本次新增可查杀病毒特征）", L" signatures (newly added detection signatures)");
+                else if (anyUpdated)
+                    r.val = LS(L"0 种（特征数量未变化）", L"0 signatures (count unchanged)");
+                else
+                    r.val = LS(L"0 种（病毒库已是最新）", L"0 signatures (database is already up to date)");
+            }
+            else
+            {
+                r.val = anyUpdated ? LS(L"已完成更新（无法获取升级前特征数）", L"Updated (previous signature count unavailable)")
+                                   : LS(L"0 种（病毒库已是最新）", L"0 signatures (database is already up to date)");
+            }
+            sum.rows.push_back(r);
+
+            /* 2) 各库状态 */
+            r.key = LS(L"更新内容", L"Components");
+            {
+                static const wchar_t* dbn[3] = { L"daily.cvd", L"main.cvd", L"bytecode.cvd" };
+                std::wstring line;
+                for (int i = 0; i < 3; i++)
+                {
+                    if (g_scan.updDbStatus[i] <= 0) continue;
+                    if (!line.empty()) line += L" · ";
+                    line += dbn[i];
+                    if (g_scan.updDbStatus[i] == 2) line += LS(L" 已更新", L" updated");
+                    else line += LS(L" 已是最新", L" up to date");
+                }
+                if (line.empty()) line = LS(L"已连接更新源检查完成", L"Update source checked");
+                r.val = line;
+            }
+            sum.rows.push_back(r);
+
+            /* 3) 特征库总量 */
+            r.key = LS(L"特征库总量", L"Total signatures");
+            r.val = newTotal > 0 ? (FormatThousands(newTotal) + LS(L" 条", L" signatures")) : L"-";
+            sum.rows.push_back(r);
+
+            /* 4) 库更新时间 */
+            r.key = LS(L"库更新时间", L"Database updated");
+            r.val = DateCn(dat);
+            sum.rows.push_back(r);
+
+            /* 5) 扫描引擎 */
+            r.key = LS(L"扫描引擎", L"Scan engine");
+            r.val = L"ClamAV " + (g_scan.engine.empty() ? std::wstring(L"-") : g_scan.engine);
+            sum.rows.push_back(r);
+
+            /* 6) 升级用时 */
+            r.key = LS(L"升级用时", L"Elapsed");
+            r.val = FormatDuration(elapsed);
+            sum.rows.push_back(r);
+
+            sum.footer = LS(L"* 统计来自本次 freshclam 升级输出", L"* Figures from this freshclam update output");
         }
         else
         {
@@ -1115,10 +1249,11 @@ void OnJobFinished(DWORD exitCode)
         SetUpdateBarFailed(updFailed);
         RefreshUpdateProgressUi();
         /* 失败一律弹框：启动时的静默升级失败也要让人知道，
-           否则用户会觉得"点了没反应" */
-        ShowNotice(g_hUi, updFailed ? LS(L"病毒库升级未完成", L"Database update incomplete")
-                                      : LS(L"病毒库已是最新", L"Database is up to date"),
-                   msg, updFailed);
+           否则用户会觉得"点了没反应"；成功时弹结构化升级总结确认页 */
+        if (updFailed)
+            ShowNotice(g_hUi, LS(L"病毒库升级未完成", L"Database update incomplete"), msg, true);
+        else
+            ShowUpdateSummaryNotice(g_hUi, sum);
         if (g_silentJob)
             LogLine(LS(L"[静默升级] ", L"[Silent update] ") + msg);
         g_silentJob = false;
@@ -1249,7 +1384,7 @@ static std::wstring ExeFileVersion(const std::wstring& path)
 
 /* 解析 CVD/CLD 文件头： ClamAV-VDB:10 Dec 2026 06-26 +0000:28207:355835:90:...:epoch */
 static bool ParseDbHeader(const std::wstring& path, std::wstring& ver,
-                          std::wstring& timeStr, long long* epoch)
+                          std::wstring& timeStr, long long* epoch, int* sigsOut)
 {
     FILE* f = _wfopen(path.c_str(), L"rb");
     if (!f) return false;
@@ -1285,7 +1420,69 @@ static bool ParseDbHeader(const std::wstring& path, std::wstring& ver,
         while (!last.empty() && (last[0] == ' ')) last.erase(0, 1);
         *epoch = _atoi64(last.c_str());
     }
+    /* 7.6.9：第三个字段是库内特征（签名）数 */
+    if (sigsOut)
+    {
+        *sigsOut = (f2.size() >= 3) ? atoi(f2[2].c_str()) : 0;
+        if (*sigsOut < 0) *sigsOut = 0;
+    }
     return true;
+}
+
+/* 7.6.9：升级前快照——读当前三个库文件头里的特征数并求和（读不到返回 0） */
+static int SnapshotDbTotalSigs()
+{
+    static const wchar_t* groups[3][2] = {
+        { L"daily.cld", L"daily.cvd" },
+        { L"main.cld",  L"main.cvd"  },
+        { L"bytecode.cld", L"bytecode.cvd" }
+    };
+    int total = 0;
+    for (int g = 0; g < 3; g++)
+    {
+        for (int k = 0; k < 2; k++)
+        {
+            std::wstring p = JoinPath(g_cfg.dbDir, groups[g][k]);
+            if (!FileExistsW(p)) continue;
+            std::wstring ver, tm;
+            long long epoch = 0;
+            int sigs = 0;
+            if (ParseDbHeader(p, ver, tm, &epoch, &sigs))
+            {
+                total += sigs;
+                break;   /* 同一个库 .cld/.cvd 只算一次 */
+            }
+        }
+    }
+    return total;
+}
+
+/* 7.6.9：升级后重新读一次库文件头里的库时间（优先 daily 库） */
+static std::wstring CurrentDbDateFromHeader()
+{
+    static const wchar_t* names[] = { L"daily.cld", L"daily.cvd", L"main.cld", L"main.cvd",
+                                      L"bytecode.cvd", L"bytecode.cld" };
+    for (int i = 0; i < 6; i++)
+    {
+        std::wstring p = JoinPath(g_cfg.dbDir, names[i]);
+        if (!FileExistsW(p)) continue;
+        std::wstring ver, tm;
+        long long epoch = 0;
+        if (!ParseDbHeader(p, ver, tm, &epoch, NULL)) continue;
+        if (epoch > 0)
+        {
+            time_t t = (time_t)epoch;
+            struct tm* lt = localtime(&t);
+            if (lt)
+            {
+                wchar_t b[64];
+                wcsftime(b, 64, L"%Y-%m-%d %H:%M", lt);
+                return b;
+            }
+        }
+        if (!tm.empty()) return tm;
+    }
+    return L"";
 }
 
 void LoadOfflineVerInfo()
@@ -1307,7 +1504,7 @@ void LoadOfflineVerInfo()
         if (!FileExistsW(p)) continue;
         std::wstring ver, tm;
         long long epoch = 0;
-        if (!ParseDbHeader(p, ver, tm, &epoch)) continue;
+        if (!ParseDbHeader(p, ver, tm, &epoch, NULL)) continue;
         if (g_scan.sigs.empty()) g_scan.sigs = ver;
         if (g_scan.sigDate.empty())
         {

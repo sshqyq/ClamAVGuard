@@ -3834,6 +3834,10 @@ static RECT  g_ntCloseRect;
 static RECT  g_ntTextRect;
 static std::wstring g_ntTitle;
 static std::wstring g_ntBody;
+/* 7.6.9：升级确认页的结构化总结模式 */
+static bool g_ntSumOn = false;
+static UpdateSummary g_ntSum;
+static const UpdateSummary* g_ntSumPending = NULL;
 static bool  g_ntWarn = false;
 static bool  g_ntBtnDown = false;
 static DWORD g_ntTid = 0;
@@ -3874,6 +3878,193 @@ static void DrawWarnIcon(HDC hdc, int x, int y, int sz)
     SelectObject(hdc, of);
 }
 
+/* 7.6.9：升级确认页总结的专用绘制（白色面板已经由 DrawPanel 画好） */
+static HFONT NtFontPx(int px, bool bold)
+{
+    return CreateFontW(-S(px), 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
+                       DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
+                       DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+}
+
+static void NtPaintSummary(HDC hdc, const RECT& rc)
+{
+    const int W = rc.right, H = rc.bottom;
+    const int x0 = S(40), xr = W - S(40);
+    const COLORREF cDark  = RGB(34, 56, 88);
+    const COLORREF cGray  = RGB(110, 128, 150);
+    const COLORREF cGreen = RGB(22, 150, 92);
+    const COLORREF cBlue  = RGB(32, 112, 184);
+
+    SetBkMode(hdc, TRANSPARENT);
+
+    /* 结论图标：有更新=绿色对勾圆，已是最新=蓝色信息圆 */
+    {
+        int cx = x0 + S(12), cy = S(100), r = S(12);
+        bool upd = g_ntSum.updated;
+        HBRUSH br = CreateSolidBrush(upd ? cGreen : cBlue);
+        HPEN bp = CreatePen(PS_SOLID, 1, upd ? cGreen : cBlue);
+        HGDIOBJ ob = SelectObject(hdc, br);
+        HGDIOBJ op = SelectObject(hdc, bp);
+        Ellipse(hdc, cx - r, cy - r, cx + r + 1, cy + r + 1);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(br);
+        DeleteObject(bp);
+        if (upd)
+        {
+            HPEN ck = CreatePen(PS_SOLID, S(3) > 0 ? S(3) : 1, RGB(255, 255, 255));
+            HGDIOBJ oc = SelectObject(hdc, ck);
+            POINT pts[3] = {
+                { cx - S(6), cy + S(0) },
+                { cx - S(2), cy + S(4) },
+                { cx + S(6), cy - S(4) }
+            };
+            Polyline(hdc, pts, 3);
+            SelectObject(hdc, oc);
+            DeleteObject(ck);
+        }
+        else
+        {
+            HFONT fi = NtFontPx(15, true);
+            HGDIOBJ of0 = SelectObject(hdc, fi);
+            SetTextColor(hdc, RGB(255, 255, 255));
+            RECT ir = { cx - r, cy - r, cx + r + 1, cy + r + 1 };
+            DrawTextW(hdc, L"i", -1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, of0);
+            DeleteObject(fi);
+        }
+    }
+
+    /* 主结论 */
+    {
+        HFONT fh = NtFontPx(18, true);
+        HGDIOBJ of = SelectObject(hdc, fh);
+        SetTextColor(hdc, cDark);
+        RECT hr = { x0 + S(34), S(84), xr, S(116) };
+        DrawTextW(hdc, g_ntSum.headline.c_str(), -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(hdc, of);
+        DeleteObject(fh);
+    }
+    /* 副说明 */
+    {
+        HFONT fs = NtFontPx(13, false);
+        HGDIOBJ of = SelectObject(hdc, fs);
+        SetTextColor(hdc, cGray);
+        RECT sr = { x0 + S(34), S(116), xr, S(140) };
+        DrawTextW(hdc, g_ntSum.subline.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(hdc, of);
+        DeleteObject(fs);
+    }
+
+    /* 版本变化卡片： 病毒库版本 旧版本 → 新版本 [ +N 种 ] */
+    if (g_ntSum.hasVersionCard)
+    {
+        RECT card = { x0, S(152), xr, S(220) };
+        HBRUSH cb = CreateSolidBrush(RGB(241, 247, 254));
+        HPEN cp = CreatePen(PS_SOLID, 1, RGB(210, 228, 246));
+        HGDIOBJ ob = SelectObject(hdc, cb);
+        HGDIOBJ op = SelectObject(hdc, cp);
+        RoundRect(hdc, card.left, card.top, card.right, card.bottom, S(16), S(16));
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(cb);
+        DeleteObject(cp);
+
+        HFONT fk = NtFontPx(13, false);
+        HFONT fv = NtFontPx(20, true);
+        HFONT fa = NtFontPx(16, true);
+        HGDIOBJ of0 = SelectObject(hdc, fk);
+        SetTextColor(hdc, cGray);
+        RECT kr = { x0 + S(18), S(152), x0 + S(144), S(220) };
+        DrawTextW(hdc, LS(L"病毒库版本", L"Database version"), -1, &kr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(hdc, fv);
+        SetTextColor(hdc, cBlue);
+        RECT orr = { x0 + S(146), S(152), x0 + S(228), S(220) };
+        DrawTextW(hdc, g_ntSum.oldVer.c_str(), -1, &orr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        SelectObject(hdc, fa);
+        SetTextColor(hdc, RGB(130, 150, 175));
+        RECT ar = { x0 + S(228), S(152), x0 + S(258), S(220) };
+        DrawTextW(hdc, L"\u2192", -1, &ar, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+        SelectObject(hdc, fv);
+        SetTextColor(hdc, cGreen);
+        RECT nr = { x0 + S(258), S(152), x0 + S(348), S(220) };
+        DrawTextW(hdc, g_ntSum.newVer.c_str(), -1, &nr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(hdc, of0);
+        DeleteObject(fk);
+        DeleteObject(fv);
+        DeleteObject(fa);
+
+        /* 右侧徽章 */
+        {
+            bool upd = g_ntSum.updated;
+            RECT bd = { card.right - S(120) - S(16), S(168), card.right - S(16), S(204) };
+            HBRUSH bb = CreateSolidBrush(upd ? RGB(225, 245, 234) : RGB(234, 243, 252));
+            HPEN bp = CreatePen(PS_SOLID, 1, upd ? RGB(160, 220, 190) : RGB(190, 215, 240));
+            HGDIOBJ ob2 = SelectObject(hdc, bb);
+            HGDIOBJ op2 = SelectObject(hdc, bp);
+            RoundRect(hdc, bd.left, bd.top, bd.right, bd.bottom, S(36), S(36));
+            SelectObject(hdc, ob2);
+            SelectObject(hdc, op2);
+            DeleteObject(bb);
+            DeleteObject(bp);
+            HFONT fb = NtFontPx(14, true);
+            HGDIOBJ ofb = SelectObject(hdc, fb);
+            SetTextColor(hdc, upd ? cGreen : cBlue);
+            DrawTextW(hdc, g_ntSum.deltaText.c_str(), -1, &bd, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(hdc, ofb);
+            DeleteObject(fb);
+        }
+    }
+
+    /* 键值行 */
+    {
+        HFONT fk = NtFontPx(13, false);
+        HFONT fv = NtFontPx(13, true);
+        int y = S(232);
+        for (int i = 0; i < (int)g_ntSum.rows.size(); i++)
+        {
+            if (i > 0)
+            {
+                HPEN sp = CreatePen(PS_SOLID, 1, RGB(232, 239, 247));
+                HGDIOBJ os = SelectObject(hdc, sp);
+                MoveToEx(hdc, x0, y - S(13), NULL);
+                LineTo(hdc, xr, y - S(13));
+                SelectObject(hdc, os);
+                DeleteObject(sp);
+            }
+            HGDIOBJ of0 = SelectObject(hdc, fk);
+            SetTextColor(hdc, cGray);
+            RECT kr = { x0, y - S(14), x0 + S(124), y + S(14) };
+            DrawTextW(hdc, g_ntSum.rows[i].key.c_str(), -1, &kr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+            SelectObject(hdc, fv);
+            bool hl = (i == 0 && g_ntSum.highlightFirst);
+            SetTextColor(hdc, hl ? cGreen : cDark);
+            RECT vr = { x0 + S(132), y - S(14), xr, y + S(14) };
+            DrawTextW(hdc, g_ntSum.rows[i].val.c_str(), -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(hdc, of0);
+            y += S(31);
+        }
+        DeleteObject(fk);
+        DeleteObject(fv);
+    }
+
+    /* 脚注 */
+    if (!g_ntSum.footer.empty())
+    {
+        HFONT fn = NtFontPx(12, false);
+        HGDIOBJ of = SelectObject(hdc, fn);
+        SetTextColor(hdc, cGray);
+        RECT nr = { x0, H - S(56) - S(26), xr, H - S(56) - S(4) };
+        DrawTextW(hdc, g_ntSum.footer.c_str(), -1, &nr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(hdc, of);
+        DeleteObject(fn);
+    }
+}
+
 static void NtPaint(HWND h)
 {
     PAINTSTRUCT ps;
@@ -3905,7 +4096,7 @@ static void NtPaint(HWND h)
     RECT tr;
     tr.left = S(54); tr.right = rc.right - S(44); tr.top = 0; tr.bottom = S(52);
     HGDIOBJ of = SelectObject(hdc, g_fBold);
-    DrawTextW(hdc, g_ntTitle.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    DrawTextW(hdc, g_ntTitle.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
 
     /* 关闭按钮 × */
     SelectObject(hdc, g_fUI);
@@ -3918,10 +4109,17 @@ static void NtPaint(HWND h)
     panel.top = S(62); panel.bottom = rc.bottom - S(56);
     DrawPanel(hdc, panel);
 
-    SetTextColor(hdc, RGB(34, 56, 88));
-    SelectObject(hdc, g_fUI);
-    RECT body = g_ntTextRect;
-    DrawTextW(hdc, g_ntBody.c_str(), -1, &body, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    if (g_ntSumOn)
+    {
+        NtPaintSummary(hdc, rc);
+    }
+    else
+    {
+        SetTextColor(hdc, RGB(34, 56, 88));
+        SelectObject(hdc, g_fUI);
+        RECT body = g_ntTextRect;
+        DrawTextW(hdc, g_ntBody.c_str(), -1, &body, DT_LEFT | DT_TOP | DT_WORDBREAK);
+    }
 
     /* 按钮：主按钮蓝底白字，其余白底蓝框蓝字 */
     for (int i = 0; i < g_ntBtnN; i++)
@@ -4062,8 +4260,21 @@ static LRESULT CALLBACK NoticeProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 static int ShowNoticeEx(HWND owner, const wchar_t* title, const std::wstring& body, bool warn,
                         const wchar_t** labels, int labelN, int primary, int escIdx)
 {
-    g_ntTitle = title ? title : LS(L"提示", L"Notice");
-    g_ntBody = body;
+    /* 7.6.9：结构化总结模式（升级确认页）复用小窗流程，只是正文改为自绘 */
+    bool sumMode = (g_ntSumPending != NULL);
+    if (sumMode)
+    {
+        g_ntSum = *g_ntSumPending;
+        g_ntSumOn = true;
+        g_ntTitle = g_ntSum.title;
+        g_ntBody.clear();
+    }
+    else
+    {
+        g_ntSumOn = false;
+        g_ntTitle = title ? title : LS(L"提示", L"Notice");
+        g_ntBody = body;
+    }
     g_ntWarn = warn;
     g_ntBtnN = (labelN < 1) ? 1 : (labelN > 4 ? 4 : labelN);
     for (int i = 0; i < g_ntBtnN; i++) g_ntBtnT[i] = labels[i] ? labels[i] : LS(L"确定", L"OK");
@@ -4074,19 +4285,32 @@ static int ShowNoticeEx(HWND owner, const wchar_t* title, const std::wstring& bo
 
     /* 先量正文高度，决定窗口大小 */
     int W = S(600);
-    HDC sdc = GetDC(NULL);
-    HGDIOBJ of = SelectObject(sdc, g_fUI);
-    RECT calc;
-    calc.left = 0; calc.top = 0; calc.right = W - S(60); calc.bottom = 0;
-    DrawTextW(sdc, g_ntBody.c_str(), -1, &calc, DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
-    SelectObject(sdc, of);
-    ReleaseDC(NULL, sdc);
-    int textH = calc.bottom - calc.top;
-    if (textH < S(30)) textH = S(30);
-
-    /* 正文区上留 16、下留 22 的内边距，保证末行不会压到面板边框 */
+    int H = 0;
     int txtTop = S(62) + S(16);
-    int H = txtTop + textH + S(22) + S(56);
+    if (sumMode)
+    {
+        /* 总结模式：行数决定高度（首行 232，行距 31，末尾留给脚注与按钮区） */
+        int n = (int)g_ntSum.rows.size();
+        W = S(660);
+        if (n < 1) n = 1;
+        int lastBottom = S(232) + (n - 1) * S(31) + S(14);
+        H = lastBottom + S(12) + S(26) + S(56);
+        txtTop = S(232);
+    }
+    else
+    {
+        HDC sdc = GetDC(NULL);
+        HGDIOBJ of = SelectObject(sdc, g_fUI);
+        RECT calc;
+        calc.left = 0; calc.top = 0; calc.right = W - S(60); calc.bottom = 0;
+        DrawTextW(sdc, g_ntBody.c_str(), -1, &calc, DT_LEFT | DT_WORDBREAK | DT_CALCRECT);
+        SelectObject(sdc, of);
+        ReleaseDC(NULL, sdc);
+        int textH = calc.bottom - calc.top;
+        if (textH < S(30)) textH = S(30);
+        /* 正文区上留 16、下留 22 的内边距，保证末行不会压到面板边框 */
+        H = txtTop + textH + S(22) + S(56);
+    }
     RECT wa;
     SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
     if (H > wa.bottom - wa.top - S(40)) H = wa.bottom - wa.top - S(40);
@@ -4177,6 +4401,16 @@ void ShowNotice(HWND owner, const wchar_t* title, const std::wstring& body, bool
 {
     const wchar_t* labels[1] = { LS(L"确定", L"OK") };
     ShowNoticeEx(owner, title, body, warn, labels, 1, 0, 0);
+}
+
+/* 7.6.9：升级确认页——结构化总结（版本变化 + 新增查杀病毒数 + 各库状态 + 用时） */
+void ShowUpdateSummaryNotice(HWND owner, const UpdateSummary& s)
+{
+    const wchar_t* labels[1] = { LS(L"确定", L"OK") };
+    g_ntSumPending = &s;
+    ShowNoticeEx(owner, s.title.c_str(), std::wstring(), false, labels, 1, 0, 0);
+    g_ntSumPending = NULL;
+    g_ntSumOn = false;
 }
 
 /* 自绘提示框/确认框的模态循环里会继续派发消息（含托盘菜单、快捷键），

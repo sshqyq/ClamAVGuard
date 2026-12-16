@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 7.6.7  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 7.6.7  -  Antivirus Frontend"
-#define APP_VER     L"7.6.7"
+#define APP_TITLE   L"ClamAV Guard 7.6.8  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 7.6.8  -  Antivirus Frontend"
+#define APP_VER     L"7.6.8"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -95,6 +95,24 @@ struct RtEvent {
 #endif
 #ifndef PBM_SETMARQUEE
 #define PBM_SETMARQUEE (WM_USER + 10)
+#endif
+/* 7.6.8：在线升级进度条用（老 SDK 头文件里可能没有） */
+#ifndef PBM_SETPOS
+#define PBM_SETPOS (WM_USER + 2)
+#endif
+#ifndef PBM_SETRANGE32
+#define PBM_SETRANGE32 (WM_USER + 6)
+#endif
+#ifndef PBM_SETSTATE
+#define PBM_SETSTATE (WM_USER + 16)
+#endif
+#ifndef PBM_SETBARCOLOR
+#define PBM_SETBARCOLOR (WM_USER + 9)
+#endif
+#ifndef PBST_NORMAL
+#define PBST_NORMAL 0x0001
+#define PBST_ERROR  0x0002
+#define PBST_PAUSED 0x0003
 #endif
 #ifndef LVS_EX_DOUBLEBUFFER
 #define LVS_EX_DOUBLEBUFFER 0x00010000
@@ -266,6 +284,12 @@ struct ScanStats {
     std::wstring sigs;
     std::wstring sigDate;
     std::wstring lastSummary;
+    /* 7.6.8 在线升级阶段进度：freshclam 没有字节级进度，按它固定的处理顺序
+       （连接 → daily → main → bytecode → 收尾）映射成 0..100 的总体百分比 */
+    int   updPct;          /* 0..100 */
+    int   updStage;        /* 0 连接 / 1 daily / 2 main / 3 bytecode / 4 收尾 */
+    DWORD updTick;         /* 最近一次有进展的时刻：久无输出时进度条转"不确定"流动条 */
+    std::wstring updText;  /* 当前阶段文字，例如「正在下载 daily 病毒库（1/3）」 */
 };
 
 struct VerInfo {
@@ -314,6 +338,7 @@ extern HWND g_hList;
 extern HWND g_hLog;
 extern HWND g_hStatus;
 extern HWND g_hProgress;
+extern HWND g_hProgressPct;
 extern HINSTANCE g_hInst;
 extern HFONT g_fUI;
 extern HFONT g_fBold;
@@ -498,6 +523,10 @@ void LogClear();
 void LogBeginSession(const std::wstring& title);
 void SetBusy(bool busy);
 void RefreshInfoPanel();
+/* 7.6.8：在线升级推进到新阶段（或百分比变化）时刷新进度条与底部状态文字；仅 UI 线程调用 */
+void RefreshUpdateProgressUi();
+/* 7.6.8：升级结束前设置进度条成败状态（true = 失败标红） */
+void SetUpdateBarFailed(bool failed);
 void ShowNotice(HWND owner, const wchar_t* title, const std::wstring& body, bool warn);
 bool NoticeActive();
 bool ShowConfirm(HWND owner, const wchar_t* title, const std::wstring& body,

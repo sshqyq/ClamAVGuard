@@ -25,12 +25,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "ClamAV Guard Project"
             VALUE "FileDescription", "ClamAV Guard - Antivirus Frontend"
-            VALUE "FileVersion", "7.6.7.0"
+            VALUE "FileVersion", "7.6.8.0"
             VALUE "InternalName", "ClamAVGuard"
             VALUE "LegalCopyright", "Copyright (c) 2026 ClamAV Guard Project. Licensed under the MIT License."
             VALUE "OriginalFilename", "ClamAVGuard.exe"
             VALUE "ProductName", "ClamAV Guard"
-            VALUE "ProductVersion", "7.6.7.0"
+            VALUE "ProductVersion", "7.6.8.0"
         END
     END
     BLOCK "VarFileInfo"

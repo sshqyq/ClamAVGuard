@@ -25,7 +25,8 @@ static std::wstring g_clsMain, g_clsHost;
 HWND g_hList = NULL;
 HWND g_hLog  = NULL;
 HWND g_hStatus = NULL;
-HWND g_hProgress = NULL;
+HWND g_hProgress = NULL;      /* 7.6.8：流动条（创建时带 PBS_MARQUEE，只用于"不确定"状态） */
+HWND g_hProgressPct = NULL;   /* 7.6.8：百分比进度条（不带 PBS_MARQUEE，否则 PBM_SETPOS 不生效） */
 HINSTANCE g_hInst = NULL;
 HFONT g_fUI = NULL;
 HFONT g_fBold = NULL;
@@ -634,6 +635,17 @@ static bool StatusHoldActive()
     return false;
 }
 
+/* 7.6.8：运行中的状态栏第 0 段文字。在线升级时附带当前阶段与百分比，
+   让状态栏与底部进度条说的是同一件事；其余任务保持原来的「运行中 · 已用时 …」。 */
+static std::wstring RunningStatusLine()
+{
+    std::wstring s = std::wstring(LS(L"运行中", L"Working")) + L" · ";
+    if (g_scan.running && g_scan.mode == 5 && !g_silentJob && !g_scan.updText.empty())
+        s += g_scan.updText + L" " + WInt(g_scan.updPct) + L"% · ";
+    s += LSW(L"已用时 ", L"Elapsed ") + FormatDuration((GetTickCount() - g_scan.startTick) / 1000);
+    return s;
+}
+
 void RefreshInfoPanel()
 {
     /* 7.5.2：旧版信息面板的静态控件已经不在（底图模式靠贴图、回退模式靠自绘），
@@ -674,7 +686,7 @@ void RefreshInfoPanel()
     if (!StatusHoldActive())
     {
         SetStatusPart(0, g_scan.running
-            ? (std::wstring(LS(L"运行中", L"Working")) + L" · " + LSW(L"已用时 ", L"Elapsed ") + FormatDuration((GetTickCount() - g_scan.startTick) / 1000))
+            ? RunningStatusLine()
             : (std::wstring(LS(L"就绪", L"Ready")) + L" · " + LSW(L"已扫描文件 ", L"Files scanned ") + WInt(g_scan.scannedFiles) + LS(L" 个", L"")));
     }
     SetStatusPart(2, g_cfg.clamscanPath.empty() ? LS(L"未设置 clamscan.exe", L"clamscan.exe not set") : g_cfg.clamscanPath);
@@ -845,6 +857,75 @@ static void UpdateHoverByCursor();   /* 前置声明：SetBusy 里要立即重�
 static void HoverForceRescan();      /* 前置声明：布局/状态变化后强制重算悬停 */
 static bool RowHoverAllowed(int ctlId);
 static bool g_stopActive = false;    /* 是否有可中止的任务（查杀 / 升级病毒库） */
+/* 7.6.8：在线升级阶段进度条的状态 */
+static bool s_updBarOn = false;      /* 底部进度条正作为升级阶段进度条显示 */
+static bool s_updMarquee = false;    /* 进度条正处于"不确定"流动状态（长时间无新输出） */
+static bool s_updBarFailed = false;  /* 升级失败：进度条标红 */
+
+void SetUpdateBarFailed(bool failed)
+{
+    s_updBarFailed = failed;
+}
+
+/* 按当前 g_scan.updPct / updText 刷新进度条与底部状态文字。
+   由 scan.cpp 在 freshclam 输出推进阶段时（UI 线程）调用，这里只做界面呈现。 */
+void RefreshUpdateProgressUi()
+{
+    /* 注意：任务刚结束、结果提示框还开着时 g_scan.running 已被清掉（OnJobFinished 开头），
+       收尾的 100% / 失败标红也要能刷新，所以这里不要求 running，只看 mode==5 且非静默 */
+    if (g_scan.mode != 5 || g_silentJob) return;
+    if (!g_hProgressPct) return;
+    int pct = g_scan.updPct;
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+
+    /* 有新输出到达：如果此前在流动条状态，先切回百分比条 */
+    if (s_updMarquee)
+    {
+        s_updMarquee = false;
+        if (g_hProgress) SendMessageW(g_hProgress, PBM_SETMARQUEE, 0, 0);
+        ShowWindow(g_hProgress, SW_HIDE);
+        if (s_updBarOn) ShowWindow(g_hProgressPct, SW_SHOW);
+    }
+    if (s_updBarOn)
+    {
+        LPARAM clr = (LPARAM)(s_updBarFailed ? RGB(220, 53, 69) : (COLORREF)CLR_DEFAULT);
+        SendMessageW(g_hProgressPct, PBM_SETBARCOLOR, 0, clr);
+        /* 先定位置再切状态：Win10 主题条在 PBST_ERROR 下对"先切状态再改位置"有时只重画旧宽度，
+           反过来（位置落定 → 再设颜色状态）能保证失败时红条按最终位置画满 */
+        SendMessageW(g_hProgressPct, PBM_SETPOS, (WPARAM)pct, 0);
+        SendMessageW(g_hProgressPct, PBM_SETSTATE, s_updBarFailed ? PBST_ERROR : PBST_NORMAL, 0);
+        InvalidateRect(g_hProgressPct, NULL, FALSE);
+    }
+    if (g_scan.running && !StatusHoldActive())
+        SetStatusPart(0, RunningStatusLine());
+    if (g_hMain && g_uiBmp)
+    {
+        /* 底图模式：底部状态文字画在整幅底图里，只重绘底部一条带，避免整窗刷新 */
+        RECT rc;
+        GetClientRect(g_hMain, &rc);
+        RECT band;
+        band.left = 0;
+        band.right = rc.right;
+        band.top = DKY(1085);
+        band.bottom = rc.bottom;
+        if (band.top < 0) band.top = 0;
+        if (band.top < rc.bottom) InvalidateRect(g_hMain, &band, FALSE);
+    }
+}
+
+/* 在线升级长时间没有新输出（网络慢 / 卡在连接 / 大库下载无刷新）时，
+   把进度条切成"不确定"流动条，让人知道程序在等而不是卡死。
+   流动条是另一个创建时带 PBS_MARQUEE 的控件：带这个样式的控件不接受 PBM_SETPOS，
+   所以百分比条（g_hProgressPct）不能带它，两条各管一种状态、同一位置互斥显示。 */
+static void UpdBarSetMarquee()
+{
+    if (s_updMarquee || !s_updBarOn || !g_hProgress) return;
+    s_updMarquee = true;
+    if (g_hProgressPct) ShowWindow(g_hProgressPct, SW_HIDE);
+    SendMessageW(g_hProgress, PBM_SETMARQUEE, 1, 30);
+    ShowWindow(g_hProgress, SW_SHOW);
+}
 
 void SetBusy(bool busy)
 {
@@ -864,11 +945,45 @@ void SetBusy(bool busy)
     /* 任务开始/结束时"停止"行的悬停资格随之变化：光标正停在该行上时立刻补/收效果 */
     if (g_hMain) { HoverForceRescan(); UpdateHoverByCursor(); }
     if (g_hBig) EnableWindow(g_hBig, !busy);
-    if (g_hProgress)
+    /* 7.6.8：底部绿色进度条只在「手动在线升级病毒库」时显示为阶段进度条；
+       查杀任务仍隐藏它、改用右下角插画上的旋转放大镜；启动时的静默升级不弹条。
+       升级时屏幕上浮的箭头动效照旧保留（品牌动效），与进度条不冲突。 */
+    bool updBar = busy && g_scan.running && g_scan.mode == 5 && !g_silentJob;
+    if (!updBar)
     {
-        /* 绿色进度条不再出现：任务进行中改用右下角插画屏幕上的旋转放大镜 */
-        ShowWindow(g_hProgress, SW_HIDE);
-        SendMessageW(g_hProgress, PBM_SETMARQUEE, 0, (LPARAM)30);
+        s_updBarOn = false;
+        s_updMarquee = false;
+        s_updBarFailed = false;
+    }
+    if (g_hProgressPct || g_hProgress)
+    {
+        if (updBar)
+        {
+            int pct = g_scan.updPct;
+            if (pct < 0) pct = 0;
+            if (pct > 100) pct = 100;
+            s_updBarOn = true;
+            s_updMarquee = false;
+            s_updBarFailed = false;
+            if (g_hProgress) { ShowWindow(g_hProgress, SW_HIDE); SendMessageW(g_hProgress, PBM_SETMARQUEE, 0, 0); }
+            if (g_hProgressPct)
+            {
+                SendMessageW(g_hProgressPct, PBM_SETRANGE32, 0, 100);
+                SendMessageW(g_hProgressPct, PBM_SETBARCOLOR, 0, (LPARAM)CLR_DEFAULT);
+                SendMessageW(g_hProgressPct, PBM_SETSTATE, PBST_NORMAL, 0);
+                SendMessageW(g_hProgressPct, PBM_SETPOS, (WPARAM)pct, 0);
+                ShowWindow(g_hProgressPct, SW_SHOW);
+            }
+        }
+        else
+        {
+            if (g_hProgressPct) ShowWindow(g_hProgressPct, SW_HIDE);
+            if (g_hProgress)
+            {
+                ShowWindow(g_hProgress, SW_HIDE);
+                SendMessageW(g_hProgress, PBM_SETMARQUEE, 0, (LPARAM)30);
+            }
+        }
     }
 
     if (g_hMain)
@@ -4542,7 +4657,19 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
     {
         std::wstring st;
         std::wstring prot;
-        if (g_scan.running) prot = LS(L"正在扫描", L"Scanning");
+        if (g_scan.running)
+        {
+            if (g_scan.mode == 5 && !g_silentJob)
+                /* 7.6.8：升级时把阶段文字和百分比写在底图状态前缀里 */
+                prot = std::wstring(LS(L"正在升级病毒库", L"Updating database")) + L" · " + g_scan.updText +
+                       L" " + WInt(g_scan.updPct) + L"%";
+            else
+                prot = LS(L"正在扫描", L"Scanning");
+        }
+        else if (s_updBarOn && g_scan.mode == 5 && !g_silentJob)
+            /* 7.6.8：升级刚结束、结果提示框还开着时，进度条还停在 100%（成功绿 / 失败红），
+               底部文字跟着它显示「病毒库升级完成 100%」或「升级失败 100%」，不要显示成「正常」 */
+            prot = g_scan.updText + L" " + WInt(g_scan.updPct) + L"%";
         else if (g_cfg.rtEnabled && RtIsActive()) prot = LS(L"安全", L"Safe");
         else if (g_cfg.rtEnabled) prot = LS(L"实时防护启动中", L"RT starting");
         else prot = LS(L"正常", L"Normal");
@@ -4731,6 +4858,7 @@ static void LayoutBitmap(HWND h, int W, int H)
         MoveWindow(g_hBtn[5], DK(852), DKY(516), DK(378), DKY(133), TRUE);  /* 停止 */
 
         MoveWindow(g_hProgress, cx, DKY(1092), cw, DKY(8), TRUE);   /* 与查杀结果列表等宽 */
+        if (g_hProgressPct) MoveWindow(g_hProgressPct, cx, DKY(1092), cw, DKY(8), TRUE);
     }
 
     g_cardRect = g_p1 = g_p2 = g_p3;
@@ -4814,6 +4942,7 @@ static void Layout(HWND h)
 
     int progY = g_p1.bottom - S(16);
     MoveWindow(g_hProgress, rowX, progY, rowW, S(10), TRUE);
+    if (g_hProgressPct) MoveWindow(g_hProgressPct, rowX, progY, rowW, S(10), TRUE);
 
     int bigX = g_p1.right - pad - bigW;
     MoveWindow(g_hBig, bigX, rowY, bigW, S(96), TRUE);
@@ -4956,9 +5085,15 @@ static void CreateControls(HWND h)
 
     /* 面板二、三的标题由自绘完成（不建静态控件） */
 
+    /* 7.6.8：两条进度条叠在同一位置，按状态互斥显示——
+       g_hProgress 带 PBS_MARQUEE，只做"长时间无输出"的流动条；
+       g_hProgressPct 不带该样式（带了这个样式 PBM_SETPOS 不生效），做百分比进度条。 */
     g_hProgress = CreateWindowExW(0, PROGRESS_CLASSW, NULL,
         WS_CHILD | PBS_MARQUEE, 0, 0, 10, 10, h,
         (HMENU)(INT_PTR)IDC_PROGRESS, g_hInst, NULL);
+    g_hProgressPct = CreateWindowExW(0, PROGRESS_CLASSW, NULL,
+        WS_CHILD, 0, 0, 10, 10, h,
+        (HMENU)(INT_PTR)(IDC_PROGRESS + 100), g_hInst, NULL);
 
     /* 7.5：去掉 LVS_SINGLESEL，改多选，支持批量处置。
        WS_CLIPSIBLINGS 是为了让空态提示（兄弟窗口）盖在列表上时不被列表重绘糊掉。 */
@@ -6432,10 +6567,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (g_scan.running)
             {
                 if (!StatusHoldActive())
-                {
-                    SetStatusPart(0, std::wstring(LS(L"运行中", L"Working")) + L" · " + LSW(L"已用时 ", L"Elapsed ") +
-                                     FormatDuration((GetTickCount() - g_scan.startTick) / 1000));
-                }
+                    SetStatusPart(0, RunningStatusLine());
+                /* 7.6.8：在线升级长时间没有新输出 → 进度条切成"不确定"流动条；
+                   有新输出时 RefreshUpdateProgressUi 会切回百分比条 */
+                if (g_scan.mode == 5 && !g_silentJob && g_scan.updTick &&
+                    (DWORD)(GetTickCount() - g_scan.updTick) > 15000)
+                    UpdBarSetMarquee();
             }
             CheckScheduled();
         }

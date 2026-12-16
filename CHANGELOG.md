@@ -3,6 +3,33 @@
 本文件记录本项目的所有重要变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [7.6.8] - 2026-12-16
+
+### 新增：在线升级病毒库阶段进度条
+
+- **手动「升级病毒库」时，底部进度条重新出现，显示升级走到哪一步**（0–100%）。freshclam 的输出没有字节级进度（CDN 也不保证 Content-Length），所以不做"假百分比"，而是按它固定的处理顺序切分：
+  | 总体区间 | 阶段 | 依据的 freshclam 输出 |
+  | --- | --- | --- |
+  | 1–5% | 连接升级服务器 | `ClamAV update process started` |
+  | 6–38% | daily 病毒库（1/3） | 行内含 `daily.` / `daily-`；`Downloading … [ xx%]` 时在本段内细化 |
+  | 38–72% | main 病毒库（2/3） | 行内含 `main.` / `main-` |
+  | 72–95% | bytecode 病毒库（3/3） | 行内含 `bytecode.` / `bytecode-` |
+  | 95–100% | 校验 / 收尾 | 三个库处理完毕；任务结束时 100% |
+- 进度**只进不退**；同一阶段内文字变化（正在检查 → 正在下载 → 已是最新 / 已更新）也会刷新，占位百分比不跳变。
+- 状态栏第 0 段与底图底部状态文字同步显示当前阶段与百分比，例如「运行中 · 正在下载 daily 病毒库（1/3） 45% · 已用时 12 秒」。
+- **长时间无新输出（15 秒）自动切成"不确定"流动条**（marquee），表示程序在等网络而不是卡死；freshclam 再吐出新行时切回百分比条。
+- **失败标红**：升级结束判定失败（退出码非 0 或有 ERROR 行）时，进度条满格并标红（`PBST_ERROR` + 红色条），状态文字显示「升级失败」；成功显示「病毒库升级完成」。
+- **启动时的静默升级不显示进度条**，状态文字也不出现升级阶段（与之前一致）。
+- 查杀任务仍用右下角插画上的旋转放大镜，不显示底部进度条；升级时屏幕上的上浮箭头动效保留。
+- 兼容老版 comctl32：补了 `PBM_SETPOS / PBM_SETRANGE32 / PBM_SETSTATE / PBM_SETBARCOLOR / PBST_*` 的 `#ifndef` 兜底宏；无视觉样式时用条颜色兜底标红。
+
+### 修改的文件
+- `src/app.h`：`APP_VER` 7.6.8；`ScanStats` 增 `updPct / updStage / updTick / updText`；声明 `RefreshUpdateProgressUi()`、`SetUpdateBarFailed()`。
+- `src/scan.cpp`：`UpdateDatabase()` 初始化进度；新增 `UpdLinePct / UpdProgressSet / UpdStageOfLine / UpdProgressFromLine` 并在 `ParseFreshclamLine()` 里调用；`OnJobFinished()` 的升级分支收尾（100% / 成功或失败文字 / 标红）。
+- `src/main.cpp`：`RunningStatusLine()`；新增百分比进度条 `g_hProgressPct`（不带 `PBS_MARQUEE`）与原流动条 `g_hProgress` 同位置互斥显示；`SetBusy()` 中升级时显示百分比条、其余情况隐藏两条；`RefreshUpdateProgressUi()`（切回确定态、先 `PBM_SETPOS` 再 `PBM_SETSTATE`、局部重绘底部条带）；`UpdBarSetMarquee()`；`WM_TIMER` 1 秒节拍里判断 15 秒无输出转流动条；底图底部状态文字附带阶段与百分比（提示框显示期间保持「病毒库升级完成 100%」/「升级失败 100%」）。
+- 实现备注：带 `PBS_MARQUEE` 样式的进度条控件不接受 `PBM_SETPOS`（位置会一直是 0），所以百分比条与流动条分成两个控件；失败标红（`PBST_ERROR`）时需先设位置再设状态，否则主题条会按旧宽度只画出一段红。
+- `res/app.rc`：版本资源 7.6.8.0。
+
 ## [7.6.7] - 2026-12-15
 
 一次**稳定性 / 健壮性**审查后的加固版本。功能、界面、布局一处未动，只处理"什么时候会崩、什么时候会卡"。

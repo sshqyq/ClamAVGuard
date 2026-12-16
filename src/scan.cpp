@@ -671,6 +671,11 @@ void UpdateDatabase()
     g_scan.target = LS(L"升级病毒库", L"Update database");
     g_scan.startTick = GetTickCount();
     g_scan.errorCount = 0;   /* freshclam 输出的 ERROR / Can't 行计入这里，用来兜住"退出码 0 但其实失败" */
+    /* 7.6.8：在线升级阶段进度（手动触发时底部进度条会按它显示；静默升级不显示） */
+    g_scan.updPct = 1;
+    g_scan.updStage = 0;
+    g_scan.updTick = GetTickCount();
+    g_scan.updText = LS(L"正在连接升级服务器…", L"Connecting to update server...");
     s_jobKind = 2;
 
     LogBeginSession(LS(L"升级病毒库", L"Update database"));
@@ -712,6 +717,94 @@ static int ParseIntAfter(const std::wstring& s, size_t pos)
     return _wtoi(s.c_str() + pos);
 }
 
+/* ------------------------------------------------------------------
+   7.6.8：在线升级的阶段进度
+   freshclam 固定按 daily → main → bytecode 的顺序处理病毒库，但输出里没有
+   机器可读的字节级进度（CDN 也不保证 Content-Length），所以这里只按它明确
+   说出的"在检查哪个库 / 正在下载 / 已是最新 / 已更新"推进阶段，把整段
+   0..100 按固定比例切给各阶段；行里若自带 [ xx%]（下载 cvd 时会出现），
+   就在该阶段区间内再细化。目的只是让用户看到"走到哪一步了"，不虚构字节数。
+   ------------------------------------------------------------------ */
+static int UpdLinePct(const std::wstring& t)
+{
+    size_t pct = t.find(L'%');
+    if (pct == std::wstring::npos || pct == 0) return -1;
+    size_t i = pct;
+    while (i > 0 && t[i - 1] >= L'0' && t[i - 1] <= L'9') i--;
+    if (i == pct) return -1;
+    int v = _wtoi(t.substr(i, pct - i).c_str());
+    if (v < 0) v = 0;
+    if (v > 100) v = 100;
+    return v;
+}
+
+/* 把阶段 + 阶段文字落到 g_scan 上；真的变了才通知界面刷新（避免逐百分点重绘） */
+static void UpdProgressSet(int stage, int innerPct, int full, const std::wstring& text)
+{
+    static const int base[5] = { 1, 6, 38, 72, 95 };   /* 连接 / daily / main / bytecode / 校验 */
+    static const int span[5] = { 4, 32, 34, 23, 5 };
+    if (stage < 0) stage = 0;
+    if (stage > 4) stage = 4;
+    int pct;
+    if (full) pct = base[stage] + span[stage];
+    else if (innerPct >= 0) pct = base[stage] + span[stage] * innerPct / 100;
+    else pct = base[stage];
+    if (pct < g_scan.updPct) pct = g_scan.updPct;     /* 进度只进不退 */
+    if (pct > 100) pct = 100;
+    bool changed = (pct != g_scan.updPct) || (text != g_scan.updText) || (stage != g_scan.updStage);
+    g_scan.updPct = pct;
+    g_scan.updStage = stage;
+    g_scan.updText = text;
+    g_scan.updTick = GetTickCount();
+    if (changed && g_scan.running && g_scan.mode == 5 && !g_silentJob)
+        RefreshUpdateProgressUi();
+}
+
+/* 升级输出里出现 daily / main / bytecode 三个库名之一时，给出阶段号 */
+static int UpdStageOfLine(const std::wstring& t)
+{
+    if (t.find(L"daily.") != std::wstring::npos || t.find(L"daily-") != std::wstring::npos) return 1;
+    if (t.find(L"main.") != std::wstring::npos || t.find(L"main-") != std::wstring::npos) return 2;
+    if (t.find(L"bytecode.") != std::wstring::npos || t.find(L"bytecode-") != std::wstring::npos) return 3;
+    return -1;
+}
+
+static void UpdProgressFromLine(const std::wstring& t)
+{
+    if (ContainsW(t, L"update process started"))
+    {
+        UpdProgressSet(0, -1, 0, LS(L"正在连接升级服务器…", L"Connecting to update server..."));
+        return;
+    }
+    int stage = UpdStageOfLine(t);
+    if (stage < 1) return;
+    std::wstring name = (stage == 1) ? L"daily" : ((stage == 2) ? L"main" : L"bytecode");
+    bool downloading = ContainsW(t, L"Downloading") || ContainsW(t, L"downloading");
+    bool doneUpd = ContainsW(t, L"updated (");
+    bool upToDate = ContainsW(t, L"up to date");
+
+    std::wstring txt;
+    if (g_lang == LANG_EN)
+    {
+        if (upToDate)          txt = name + L" database is up to date (" + WInt(stage) + L"/3)";
+        else if (doneUpd)      txt = name + L" database updated (" + WInt(stage) + L"/3)";
+        else if (downloading)  txt = L"Downloading " + name + L" database (" + WInt(stage) + L"/3)";
+        else                   txt = L"Checking " + name + L" database (" + WInt(stage) + L"/3)";
+    }
+    else
+    {
+        if (upToDate)          txt = name + L" 病毒库已是最新（" + WInt(stage) + L"/3）";
+        else if (doneUpd)      txt = name + L" 病毒库已更新（" + WInt(stage) + L"/3）";
+        else if (downloading)  txt = L"正在下载 " + name + L" 病毒库（" + WInt(stage) + L"/3）";
+        else                   txt = L"正在检查 " + name + L" 病毒库（" + WInt(stage) + L"/3）";
+    }
+    int inner = downloading ? UpdLinePct(t) : -1;
+    bool full = upToDate || doneUpd;
+    UpdProgressSet(stage, inner, full ? 1 : 0, txt);
+    if (full && stage == 3)
+        UpdProgressSet(4, -1, 0, LS(L"正在校验病毒库…", L"Verifying database..."));
+}
+
 static void ParseFreshclamLine(const std::wstring& t)
 {
     /* daily.cld updated (version: 27556, sigs: 1234567, f-level: 90, builder: xxx) */
@@ -724,6 +817,8 @@ static void ParseFreshclamLine(const std::wstring& t)
     if (ContainsW(t, L"up to date")) g_scan.lastSummary = LS(L"病毒库已是最新", L"Virus database is up to date");
     if (ContainsW(t, L"updated (version")) g_scan.lastSummary = LS(L"病毒库已更新", L"Virus database updated");
     if (ContainsW(t, L"ERROR") || ContainsW(t, L"Can't")) g_scan.errorCount++;
+    /* 7.6.8：阶段进度条 */
+    UpdProgressFromLine(t);
 }
 
 /* ------------------------------------------------------------------
@@ -1007,6 +1102,14 @@ void OnJobFinished(DWORD exitCode)
             StopJob();
             LogLine(LS(L"[提示] 升级已失败，已终止仍在运行的 freshclam.exe。", L"[Info] Update failed; the running freshclam.exe was terminated."));
         }
+        /* 7.6.8：收尾进度条——成功推到 100% 显示「升级完成」，失败也停在 100% 但标红 */
+        g_scan.updPct = 100;
+        g_scan.updStage = 4;
+        g_scan.updText = updFailed ? LS(L"升级失败", L"Update failed")
+                                   : LS(L"病毒库升级完成", L"Database update complete");
+        g_scan.updTick = GetTickCount();
+        SetUpdateBarFailed(updFailed);
+        RefreshUpdateProgressUi();
         /* 失败一律弹框：启动时的静默升级失败也要让人知道，
            否则用户会觉得"点了没反应" */
         ShowNotice(g_hUi, updFailed ? LS(L"病毒库升级未完成", L"Database update incomplete")

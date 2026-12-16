@@ -78,6 +78,7 @@ static int  g_hdrH = 64;       /* 顶部横幅高度（96dpi 基准） */
 static int  g_sideW = 122;     /* 左侧导航宽度（96dpi 基准） */
 static HACCEL g_hAccel = NULL;
 static HMENU  g_hMenuBar = NULL;   /* 底图模式下自绘菜单条用 */
+static HMENU  g_hFilterMenu = NULL;/* 7.6.11：工具菜单里的「查杀结果筛选」子菜单，无结果时置灰 */
 static HICON g_hIconBig = NULL;
 static HICON g_hIconSmall = NULL;
 
@@ -1273,6 +1274,10 @@ void RefreshThreatSummary()
     for (i = 0; i < g_threats.size(); i++)
         if (ThreatPending(g_threats[i])) pending++;
 
+    /* 7.6.11：没有结果时筛选无从谈起。顺手把筛选复位成「全部」，
+       否则会出现「按钮已置灰、却停在只看待处理」这种出不来的死状态 */
+    if (total == 0 && g_threatFilter != 0) g_threatFilter = 0;
+
     std::wstring s;
     if (g_scan.running && g_scan.mode != 5)
         s = LS(L"扫描中 · 已扫描 ", L"Scanning - files ")
@@ -1300,7 +1305,11 @@ void RefreshThreatSummary()
     SetStatusPart(1, s);
 
     if (g_hFltBtn)
+    {
         SetWindowTextW(g_hFltBtn, (LSW(L"筛选：", L"Filter: ") + fl[g_threatFilter]).c_str());
+        /* 7.6.11：没有任何结果时筛选按钮置灰（自绘按钮按 ODS_DISABLED 画灰底灰字） */
+        EnableWindow(g_hFltBtn, total > 0);
+    }
     if (g_hTreatBtn)
     {
         std::wstring tb = LSW(L"一键隔离待处理", L"Quarantine pending");
@@ -1560,6 +1569,7 @@ static void BuildMenu(HWND h)
     AppendMenuW(mFilter, MF_STRING, IDM_FLT_ALL, LS(L"全部结果", L"All results"));
     AppendMenuW(mFilter, MF_STRING, IDM_FLT_PENDING, LS(L"只看待处理", L"Pending only"));
     AppendMenuW(mFilter, MF_STRING, IDM_FLT_DONE, LS(L"只看已处理", L"Handled only"));
+    g_hFilterMenu = mFilter;
 
     HMENU mScan = CreatePopupMenu();
     AppendMenuW(mScan, MF_STRING, IDM_SCAN_QUICK, LS(L"快速扫描(&Q)\tF5", L"&Quick Scan\tF5"));
@@ -1618,6 +1628,18 @@ static void PopupMenuAt(HWND h, int idx, int cx, int cy)
     if (!g_hMenuBar || idx < 0 || idx > 4) return;
     HMENU sub = GetSubMenu(g_hMenuBar, idx);
     if (!sub) return;
+    /* 7.6.11：没有查杀结果时，「查杀结果筛选」这一项置灰（菜单是静态建的，弹出前同步一次） */
+    if (g_hFilterMenu)
+    {
+        int n = GetMenuItemCount(sub);
+        int i;
+        for (i = 0; i < n; i++)
+            if (GetSubMenu(sub, i) == g_hFilterMenu)
+            {
+                EnableMenuItem(sub, i, MF_BYPOSITION | (g_threats.empty() ? MF_GRAYED : MF_ENABLED));
+                break;
+            }
+    }
     POINT pt;
     pt.x = cx; pt.y = cy;
     ClientToScreen(h, &pt);
@@ -6436,7 +6458,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             AppendMenuW(fs, MF_STRING | (g_threatFilter == 0 ? MF_CHECKED : 0), 11, LS(L"全部结果", L"All"));
             AppendMenuW(fs, MF_STRING | (g_threatFilter == 1 ? MF_CHECKED : 0), 12, LS(L"只看待处理", L"Pending only"));
             AppendMenuW(fs, MF_STRING | (g_threatFilter == 2 ? MF_CHECKED : 0), 13, LS(L"只看已处理", L"Handled only"));
-            AppendMenuW(pm, MF_POPUP, (UINT_PTR)fs, LS(L"筛选", L"Filter"));
+            AppendMenuW(pm, (UINT)(MF_POPUP | (g_threats.empty() ? MF_GRAYED : 0)), (UINT_PTR)fs, LS(L"筛选", L"Filter"));
             int pend = 0;
             {
                 size_t i;

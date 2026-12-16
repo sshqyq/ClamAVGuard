@@ -1,4 +1,4 @@
-# ClamAV Guard 7.6.10
+# ClamAV Guard 7.6.11
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%207%2B-blue.svg)](#系统要求)
@@ -123,7 +123,7 @@
 
 ## 系统要求
 
-- Windows 7 及以上（同时提供 32 位与 64 位两个 exe，任选其一运行；两者版本同为 7.6.10，共享同一单实例）
+- Windows 7 及以上（同时提供 32 位与 64 位两个 exe，任选其一运行；两者版本同为 7.6.11，共享同一单实例）
 - ClamAV for Windows 的引擎文件与病毒库：可以放在程序目录 `engine\`（推荐，7.0 起由引擎管理器安装切换），也可以指向任意已安装的 ClamAV 目录（需要 `clamscan.exe`、`freshclam.exe` 与 `database\`；开启实时防护还需要同目录下的 `clamd.exe`）
 - 无需 .NET Framework、无 VC 运行库依赖
 
@@ -250,6 +250,7 @@ Get-FileHash .\bin\ClamAVGuard.exe -Algorithm SHA256
 - **升级动画**：在线升级期间同一位置改为三枚大小不一、上下错落的白色向上箭头，从屏幕下方连续升到屏幕上方并循环；升级结果提示框关闭前动画持续播放，关闭后才停止。动画与底图在整窗离屏位图中一次性合成再贴回，不会与底图刷新抢时间。
 - **提示框不再闪烁（7.6.10）**：升级确认页可能长时间停留，而动画定时器原本靠 `g_scan.running` 判断是否该停——`ShowNotice` 早于 `SetBusy(false)`，主窗在提示框开着时仍以 ~22 次/秒整窗重绘，是"一直闪"的主因；现在抽成 `UiAnimSync/UiAnimHold`，提示框 `ShowWindow` 前挂起动画、模态循环结束后恢复，停留期间主窗重绘降到 0。提示框自身也改成双缓冲（画进 `CreateCompatibleBitmap` 后一次 `BitBlt`，分配失败自动退回直画）。**坑点**：`BitBlt` 必须在该位图仍选入 mem DC 时执行，先 `SelectObject` 还原再贴图会把源变成 DC 默认的 1×1 单色位图，结果是整窗刷白。
 - **停止按钮语义**：第二行按任务类型切换——升级时为「中止升级」，其余时间（含升级结果提示框关闭后）为「中止扫描」，英文界面同为 `Stop (Abort update)` / `Stop (Abort scan)`。
+- **空列表时筛选置灰（7.6.11）**：共 0 项 时「筛选」按钮走 ODS_DISABLED（灰底灰字、点击无响应），并把筛选值复位成「全部」以免卡在「只看待处理」；工具菜单与右键菜单里的筛选入口同步置灰。判定是**结果总数为 0**，只剩已处理项时筛选仍然有效。
 - **升级确认页**：手动升级成功后弹的是结构化总结（不是一句「已是最新」）：结论图标 + `28,212 → 28,250` 版本变化卡片 + `+38 种` 徽章 + 「新增查杀病毒 / 更新内容 / 特征库总量 / 库更新时间 / 扫描引擎 / 升级用时」六行键值。新增查杀病毒数的算法是**升级前后各读一次三个库文件头第 3 字段（特征数）求和再相减**，同源可比；取不到升级前快照时该行退化为文字说明，不编数字。无更新时换成蓝色信息圈与 `±0 种`；升级失败仍走原来的红色警示框（退出码 / 错误行数 / 排查建议）。窗口高度按行数算（首行 232、行距 31），不写死。
 - **图形资源全内嵌**：`res\app.rc` 以 `RCDATA` 把底图、面板、按钮、徽章、放大镜打包进 exe，`skin.cpp` 用 GDI+（`LoadLibrary("gdiplus.dll")` + `GetProcAddress`，不链接 `gdiplus.lib`）在内存中解码，运行时不读 `skin\` 目录。
 - **i18n**：`app.h` 中 `LANG_ZH / LANG_EN` 与 `LS(zh,en)` / `LSW(zh,en)`，语言存 `settings.ini` 的 `Language`，切换后重启生效；表头列宽、按钮字号随语言自适应（过长英文标题自动缩字号，不截字）。

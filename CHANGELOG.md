@@ -23,6 +23,9 @@
 - 查杀任务仍用右下角插画上的旋转放大镜，不显示底部进度条；升级时屏幕上的上浮箭头动效保留。
 - 兼容老版 comctl32：补了 `PBM_SETPOS / PBM_SETRANGE32 / PBM_SETSTATE / PBM_SETBARCOLOR / PBST_*` 的 `#ifndef` 兜底宏；无视觉样式时用条颜色兜底标红。
 
+### 修复
+- **升级过程中顶部「病毒库」版本从 5 位变 3 位的问题**：`ParseFreshclamLine()` 原来对任何带 `(version:` 的行都覆盖 `g_scan.sigs`，`main.cvd (62)` / `bytecode.cvd (335)` 的内部版本会盖掉 daily 库版本（28212），导致升级期间界面显示 335。现在只取 `daily.` / `daily-` 行的版本号（界面上的「病毒库版本」就是 daily 库版本）。
+
 ### 修改的文件
 - `src/app.h`：`APP_VER` 7.6.8；`ScanStats` 增 `updPct / updStage / updTick / updText`；声明 `RefreshUpdateProgressUi()`、`SetUpdateBarFailed()`。
 - `src/scan.cpp`：`UpdateDatabase()` 初始化进度；新增 `UpdLinePct / UpdProgressSet / UpdStageOfLine / UpdProgressFromLine` 并在 `ParseFreshclamLine()` 里调用；`OnJobFinished()` 的升级分支收尾（100% / 成功或失败文字 / 标红）。

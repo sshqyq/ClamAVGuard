@@ -807,9 +807,13 @@ static void UpdProgressFromLine(const std::wstring& t)
 
 static void ParseFreshclamLine(const std::wstring& t)
 {
-    /* daily.cld updated (version: 27556, sigs: 1234567, f-level: 90, builder: xxx) */
+    /* daily.cld updated (version: 28212, sigs: 1234567, f-level: 90, builder: xxx)
+       界面上的「病毒库版本」就是 daily 库的版本号。main.cvd（62）/ bytecode.cvd（335）
+       的 version 字段是各自库的内部版本，位数完全不同，不能拿来覆盖，否则升级过程中
+       顶部「病毒库」会从 28212 闪成 335 这种三位数（升级结束前一直停在那里）。 */
     size_t p = t.find(L"(version:");
-    if (p != std::wstring::npos)
+    if (p != std::wstring::npos &&
+        (t.find(L"daily.") != std::wstring::npos || t.find(L"daily-") != std::wstring::npos))
     {
         int v = ParseIntAfter(t, p + 9);
         if (v > 0) g_scan.sigs = WInt(v);

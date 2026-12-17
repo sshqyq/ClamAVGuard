@@ -523,6 +523,7 @@ static void StartScan(int mode, const std::wstring& desc, const std::vector<std:
     if (!g_silentJob && mode != 5)
     {
         if (!chain) ScanWinCreate(g_hUi);
+        else ScanWinPhaseReset();      /* 8.0 修订：第二段把上一段的进度/结论清掉 */
         ScanWinRefresh();
         ScanListBegin(targets, fileList);
     }

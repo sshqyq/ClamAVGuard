@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 8.0  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 8.0  -  Antivirus Frontend"
-#define APP_VER     L"8.0"
+#define APP_TITLE   L"ClamAV Guard 8.0.1  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 8.0.1  -  Antivirus Frontend"
+#define APP_VER     L"8.0.1"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -642,6 +642,9 @@ bool ScanWinIsOpen();
 bool ScanWinIsShown();
 void ScanWinShow();
 void ScanWinHideToBack();
+void ScanWinHideForTray();
+bool ScanWinWasTrayHidden();
+void ScanWinPhaseReset();
 void ScanWinRestore();
 void ScanWinRefresh();
 void ScanWinFinish(bool ok, bool stopped, const std::wstring& err);

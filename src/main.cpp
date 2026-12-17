@@ -2347,8 +2347,18 @@ static void ShowMainWindow()
 
     g_shownTick = GetTickCount();
     HoverForceRescan();      /* 窗口刚显示：控件矩形重新问一遍 */
-    /* 8.0：扫描详情窗口随主界面一起回到台前（它只是被"收进后台"了） */
-    if (ScanWinIsOpen() && !ScanWinIsShown() && g_scan.running) ScanWinShow();
+    /* 8.0：扫描详情窗口随主界面一起回到台前（它只是被"收进后台"了）。
+       8.0 修订：不再只看 g_scan.running——扫描结束、结果态窗口被主界面收托盘带走后，
+       主界面回来时必须把结果窗一起叫回来（否则用户根本没机会看到结果）。 */
+    if (ScanWinIsOpen() && !ScanWinIsShown())
+    {
+        if (g_scan.running || ScanWinWasTrayHidden())
+        {
+            LogLine(LS(L"[窗口] 扫描窗口随主界面回到台前（运行中=", L"[Window] scan window restored (running=")
+                    + WInt(g_scan.running ? 1 : 0) + L")");
+            ScanWinShow();
+        }
+    }
 
     /* 7.6.2：不再在显示后立刻整窗重绘（那等于把刚贴好的首帧再擦一遍重画，
        重绘过程中就会露出底色）。只保留一次 900ms 后的轻量校正（不擦背景），
@@ -5375,12 +5385,12 @@ static int   s_swHover = -1;
 static int   s_swDown = -1;
 static int   s_swBtnN = 0;
 static RECT  s_swBtn[2];
-static RECT  s_swCloseRect;
 static int   s_swPct = 0;            /* 只增不减的百分比，避免清单变大时进度条倒退 */
 static int   s_swSpeed = 0;          /* 个/秒 */
 static DWORD s_swSpeedTick = 0;
 static int   s_swSpeedBase = 0;
 static int   s_swOutcome = 0;        /* 0 运行 / 1 完成 / 2 有问题 / 3 已停止 */
+static bool  s_swTrayHidden = false; /* 被主界面收托盘连带藏起（等主界面回来时叫回） */
 static std::wstring s_swErr;
 
 static const int SW_STAGE_N = 5;
@@ -5416,8 +5426,6 @@ static void SwLayoutButtons(int W, int H)
         s_swBtn[i].bottom = H - S(14);
         s_swBtn[i].top = s_swBtn[i].bottom - bh;
     }
-    s_swCloseRect.left = W - S(40); s_swCloseRect.right = W - S(10);
-    s_swCloseRect.top = S(8);       s_swCloseRect.bottom = S(44);
 }
 
 /* 一张指标卡：上面灰色小标题，下面深色数值 */
@@ -5500,17 +5508,17 @@ static void SwPaint(HDC hdc, const RECT& rc)
         if (s_swOutcome == 0) t = LS(L"正在扫描", L"Scanning");
         else if (s_swOutcome == 3) t = LS(L"扫描已停止", L"Scan stopped");
         else if (s_swOutcome == 2) t = LS(L"扫描结束 · 有问题", L"Scan finished with problems");
-        else t = LS(L"扫描完成", L"Scan finished");
+        else t = g_threats.empty() ? LS(L"扫描完成", L"Scan finished")
+                                   : LS(L"扫描完成 · 发现威胁", L"Scan finished with threats");
         HGDIOBJ of = SelectObject(hdc, fTitle);
         SetTextColor(hdc, RGB(255, 255, 255));
         SetBkMode(hdc, TRANSPARENT);
         RECT tr;
-        tr.left = S(54); tr.right = W - S(44); tr.top = 0; tr.bottom = S(52);
+        tr.left = S(54); tr.right = W - S(12); tr.top = 0; tr.bottom = S(52);
         DrawTextW(hdc, t.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
         SelectObject(hdc, of);
     }
-    SwDraw(hdc, g_fUI, L"×", s_swCloseRect.left, s_swCloseRect.top, s_swCloseRect.right, s_swCloseRect.bottom,
-           RGB(226, 238, 252), DT_CENTER);
+    /* 8.0 修订：标题条不再画 ×（关闭一律走窗口下部按钮，运行期的 ×/Esc 语义容易误触） */
 
     /* 正文面板 */
     RECT panel;
@@ -5543,7 +5551,18 @@ static void SwPaint(HDC hdc, const RECT& rc)
         std::wstring line;
         COLORREF lc = cGreen;
         if (s_swOutcome == 1)
-            line = LS(L"扫描完成，未发现威胁", L"Scan finished, no threats found");
+        {
+            /* 8.0 修订：clamscan 发现威胁时退出码是 1，以前被归到"完成"，结论却写
+               "未发现威胁"；现在按实际命中数给措辞 */
+            if (!g_threats.empty())
+            {
+                line = LS(L"扫描完成，发现 ", L"Scan finished, ") + WInt((int)g_threats.size())
+                     + LS(L" 个威胁，需要处理", L" threat(s) found");
+                lc = cRed;
+            }
+            else
+                line = LS(L"扫描完成，未发现威胁", L"Scan finished, no threats found");
+        }
         else if (s_swOutcome == 3) { line = LS(L"已按你的要求停止本次扫描", L"Stopped at your request"); lc = cAmber; }
         else { line = LS(L"扫描结束，有问题需要处理", L"Scan finished with problems"); lc = cRed; }
         SwDraw(hdc, fTitle, line, x0, S(126), xr, S(152), lc, DT_LEFT);
@@ -5643,7 +5662,12 @@ static void SwPaint(HDC hdc, const RECT& rc)
                 val = WInt((int)g_threats.size());
                 if (!g_threats.empty()) vc = cRed;
             }
-            else if (i == 3) { k = LS(L"扫描速度", L"Speed"); val = WInt(s_swSpeed) + LS(L" 个/秒", L" /s"); }
+            else if (i == 3)
+            {
+                k = LS(L"扫描速度", L"Speed");
+                /* 小样本下"0 个/秒"没有意义（单文件扫描必然为 0），显"—"更诚实 */
+                val = (s_swSpeed > 0) ? (WInt(s_swSpeed) + LS(L" 个/秒", L" /s")) : std::wstring(L"—");
+            }
             else if (i == 4)
             {
                 k = LS(L"已用时", L"Elapsed");
@@ -5692,7 +5716,12 @@ static void SwPaint(HDC hdc, const RECT& rc)
             else
             {
                 k = LS(L"平均速度", L"Average speed");
-                val = elapsed > 0 ? (WInt((int)(g_scan.scannedFiles / (int)elapsed)) + LS(L" 个/秒", L" /s")) : std::wstring(L"—");
+                /* 样本太小时不显示 0 个/秒：文件数 <10 或整除为 0 一律显"—" */
+                {
+                    int avg = (elapsed > 0) ? (int)(g_scan.scannedFiles / (int)elapsed) : 0;
+                    if (g_scan.scannedFiles < 10 || avg <= 0) val = L"—";
+                    else val = WInt(avg) + LS(L" 个/秒", L" /s");
+                }
             }
             SwCard(hdc, cr, fSmall, fBodyB, k, val, vc);
         }
@@ -5874,6 +5903,34 @@ void ScanWinRefresh()
     InvalidateRect(s_swWnd, NULL, FALSE);
 }
 
+/* 8.0 修订：全面查杀是两段串行（常用位置 → 全盘），第二段复用同一个窗口。
+   以前只 Refresh，窗口里还留着上一段的 100%、速度、完成结论；现在每段开头
+   把运行态指标复位，并把窗口高度从结果态收回运行态。 */
+void ScanWinPhaseReset()
+{
+    if (!ScanWinIsOpen()) return;
+    s_swOutcome = 0;
+    s_swErr.clear();
+    s_swPct = 0;
+    s_swSpeed = 0;
+    s_swSpeedBase = g_scan.scannedFiles;
+    s_swSpeedTick = GetTickCount();
+    s_swDown = -1;
+    s_swHover = -1;
+
+    RECT wr;
+    GetWindowRect(s_swWnd, &wr);
+    int W = wr.right - wr.left, H = SwHeight();
+    SwLayoutButtons(W, H);
+    SetWindowPos(s_swWnd, NULL, 0, 0, W, H, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    {
+        HRGN rg = CreateRoundRectRgn(0, 0, W + 1, H + 1, S(16), S(16));
+        SetWindowRgn(s_swWnd, rg, TRUE);
+    }
+    InvalidateRect(s_swWnd, NULL, FALSE);
+    SwSyncAnim();
+}
+
 void ScanWinShow()
 {
     if (!ScanWinIsOpen()) return;
@@ -5885,8 +5942,34 @@ void ScanWinShow()
 void ScanWinHideToBack()
 {
     if (!ScanWinIsShown()) return;
+    s_swTrayHidden = false;      /* 用户主动"后台运行"：主界面回来时不要强行弹回 */
     ShowWindow(s_swWnd, SW_HIDE);
     SwSyncAnim();
+}
+
+/* 主界面收托盘时连带藏起扫描窗：记住这次是"被主界面带走的"，
+   主界面回来时要把结果态窗口一起叫回来（8.0 修订：以前只按 g_scan.running 判断，
+   扫描结束后结果窗就再也不回来了） */
+void ScanWinHideForTray()
+{
+    if (!ScanWinIsShown()) return;
+    s_swTrayHidden = true;
+    ShowWindow(s_swWnd, SW_HIDE);
+    LogLine(LS(L"[窗口] 扫描窗口随主界面收进后台（结果态=", L"[Window] scan window hidden with tray (result=")
+            + WInt(s_swOutcome != 0 ? 1 : 0) + L")");
+    SwSyncAnim();
+}
+
+bool ScanWinWasTrayHidden()
+{
+    return s_swTrayHidden;
+}
+
+void ScanWinShowIfTrayHidden()
+{
+    if (!s_swTrayHidden) return;
+    s_swTrayHidden = false;
+    if (ScanWinIsOpen() && !ScanWinIsShown()) ScanWinShow();
 }
 
 void ScanWinRestore()
@@ -5944,7 +6027,7 @@ static LRESULT CALLBACK ScanWinProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             ScreenToClient(h, &p);
             RECT rc;
             GetClientRect(h, &rc);
-            if (p.y < S(52) && p.x < rc.right - S(36)) return HTCAPTION;
+            if (p.y < S(52)) return HTCAPTION;   /* ×已去掉：整条标题栏都可拖动 */
         }
         return r;
     }
@@ -6002,7 +6085,6 @@ static LRESULT CALLBACK ScanWinProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 ScanWinClose();
             return 0;
         }
-        if (s_swOutcome != 0 && PtInRect(&s_swCloseRect, p)) { ScanWinClose(); return 0; }
         InvalidateRect(h, NULL, FALSE);
         return 0;
     }
@@ -6023,6 +6105,8 @@ static LRESULT CALLBACK ScanWinProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         return 0;
 
     case WM_DESTROY:
+        LogLine(LS(L"[窗口] 扫描窗口关闭（结果态=", L"[Window] scan window destroyed (result=")
+                + WInt(s_swOutcome != 0 ? 1 : 0) + L")");
         KillTimer(h, 1);
         if (s_swWnd == h) s_swWnd = NULL;
         return 0;
@@ -6060,6 +6144,7 @@ void ScanWinCreate(HWND owner)
         s_swSpeedBase = 0;
         s_swHover = -1;
         s_swDown = -1;
+        s_swTrayHidden = false;
         RECT wr;
         GetWindowRect(s_swWnd, &wr);
         int W = wr.right - wr.left, H = SwHeight();
@@ -8673,8 +8758,9 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (!g_exiting && g_cfg.minimizeToTray && g_trayAdded)
         {
             ShowWindow(h, SW_HIDE);
-            /* 8.0：主界面收进托盘时，扫描窗口一并收走，别让它单独悬在桌面上 */
-            if (ScanWinIsShown()) ScanWinHideToBack();
+            /* 8.0：主界面收进托盘时，扫描窗口一并收走，别让它单独悬在桌面上；
+               8.0 修订：用 HideForTray 记一笔，主界面回来时把结果窗也带回来 */
+            if (ScanWinIsShown()) ScanWinHideForTray();
             return 0;
         }
         if (JobRunning())

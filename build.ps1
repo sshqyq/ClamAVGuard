@@ -1,5 +1,5 @@
 # =====================================================================
-#  ClamAV Guard 8.2.0 - PowerShell 编译脚本（推荐，产物 bin\ClamAVGuard.exe）
+#  ClamAV Guard 8.2.2 - PowerShell 编译脚本（推荐，产物 bin\ClamAVGuard.exe）
 #  适用于 Dev-C++ 4.9.9.2 / GCC 3.4.2 这类老工具链：
 #  其 g++ 驱动与 collect2 在新版 Windows 上会崩溃，
 #  这里绕过 g++/collect2，直接用 gcc -c 与 ld 完成编译链接。
@@ -57,7 +57,7 @@ if ($LASTEXITCODE -ne 0) { Pop-Location; throw "windres 失败" }
 Pop-Location
 
 Write-Host "[2/3] 编译源文件 ..."
-$units = @("main", "scan", "dialogs", "settings", "proc", "util", "skin", "rtprotect", "engine")
+$units = @("main", "scan", "dialogs", "settings", "proc", "util", "skin", "skinui", "rtprotect", "engine")
 $objs = @()
 foreach ($u in $units) {
     Write-Host "    src\$u.cpp"

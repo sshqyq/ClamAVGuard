@@ -32,9 +32,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 8.2.0  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 8.2.0  -  Antivirus Frontend"
-#define APP_VER     L"8.2.0"
+#define APP_TITLE   L"ClamAV Guard 8.2.2  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 8.2.2  -  Antivirus Frontend"
+#define APP_VER     L"8.2.2"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -362,6 +362,53 @@ extern HFONT g_fUI;
 extern HFONT g_fBold;
 extern HFONT g_fBig;
 extern HFONT g_fMono;
+
+/* ==================================================================
+   8.2.2 skinui.cpp：设置 / 引擎管理 / 升级配置 / 隔离区 / 引擎进度
+   这五个窗口原来是系统标题栏 + COLOR_BTNFACE + 原生控件的"系统对话框"，
+   和主界面、扫描窗、升级窗的蓝色皮肤完全两个风格。
+   这里把公共的画法抽出来：渐变、圆角面板、标题条、按钮、输入框边框、
+   页签条、列表美化，以及**每类窗口自己的左上角图标**。
+   坐标一律由调用方按 DPI 换算好再传进来（和 main.cpp 的 S() 同一套）。
+   ================================================================== */
+enum {
+    SKIN_IC_SHIELD = 0,   /* 盾牌：主界面品牌 */
+    SKIN_IC_SETTINGS,     /* 滑杆：选项设置 */
+    SKIN_IC_ENGINE,       /* 六角螺母：引擎管理器 */
+    SKIN_IC_SWAP,         /* 循环箭头：引擎切换/安装进度 */
+    SKIN_IC_DOC,          /* 文档：升级配置 */
+    SKIN_IC_FOLDER,       /* 文件夹：隔离区 */
+    SKIN_IC_DOWNLOAD,     /* 下载箭头：病毒库升级 */
+    SKIN_IC_SEARCH,       /* 放大镜：扫描详情 */
+    SKIN_IC_INFO,         /* 圈 i */
+    SKIN_IC_WARN,         /* 三角 ! */
+    SKIN_IC_QUESTION,     /* 圈 ? */
+    SKIN_IC_ERROR         /* 圈 × */
+};
+enum { SKIN_BTN_PRIMARY = 0, SKIN_BTN_SECONDARY, SKIN_BTN_DANGER };
+enum { SKIN_ST_NORMAL = 0, SKIN_ST_HOT, SKIN_ST_DOWN, SKIN_ST_DISABLED };
+
+void SkinGradRect(HDC dc, const RECT& rc, COLORREF top, COLORREF bottom);
+void SkinRoundBox(HDC dc, const RECT& rc, int rad, COLORREF fill, COLORREF border);
+void SkinPanel(HDC dc, const RECT& rc, int rad);
+void SkinTitleBar(HDC dc, const RECT& rc, int icon, const wchar_t* title,
+                  HFONT font, bool closeHot, int radTop);
+void SkinIcon(HDC dc, int x, int y, int size, int icon, COLORREF col);
+void SkinButton(HDC dc, const RECT& rc, const wchar_t* text, int kind, int state,
+                HFONT font, int rad);
+void SkinFieldFrame(HDC dc, const RECT& rc, int rad, bool focused);
+int  SkinTabStrip(HDC dc, int x, int y, int h, const wchar_t* const* labels, int n,
+                  int active, HFONT font);
+int  SkinTabHit(int x, int y, int h, const wchar_t* const* labels, int n,
+                HFONT font, int px, int py);
+void SkinStyleList(HWND lv);
+bool SkinListHeaderDraw(LPNMLVCUSTOMDRAW cd);
+void SkinRoundWindow(HWND h, int w, int hgt, int rad);
+HDC  SkinPaintBegin(HWND h);
+void SkinPaintEnd(HWND h);
+void SkinPaintFree(HWND h);
+void SkinSetCloseHot(HWND h, bool hot);
+bool SkinGetCloseHot(HWND h);
 
 /* ---------------- engine.cpp（7.0 引擎目录 / 状态 / 能力） ---------------- */
 std::wstring EngineDirPath();        /* <程序目录>\engine            */

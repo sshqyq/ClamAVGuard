@@ -4472,8 +4472,10 @@ static void NtPaint(HDC hdc, const RECT& rc)
         DeleteObject(hb);
     }
 
-    if (g_ntWarn) DrawWarnIcon(hdc, S(16), S(13), S(26));
-    else          DrawShieldSmooth(hdc, S(16), S(12), S(28));
+    /* 8.2.2：提示/确认框按类型给不同图标：警告三角 / 询问圆圈 / 信息圆圈 */
+    if (g_ntWarn) SkinIcon(hdc, S(18), S(14), S(26), SKIN_IC_WARN, RGB(255, 255, 255));
+    else if (g_ntBtnN > 1) SkinIcon(hdc, S(18), S(13), S(28), SKIN_IC_QUESTION, RGB(255, 255, 255));
+    else SkinIcon(hdc, S(18), S(13), S(28), SKIN_IC_INFO, RGB(255, 255, 255));
 
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, RGB(255, 255, 255));
@@ -4966,7 +4968,8 @@ static void UwPaint(HDC hdc, const RECT& rc)
         FillRect(hdc, &hl, hb);
         DeleteObject(hb);
     }
-    DrawShieldSmooth(hdc, S(16), S(12), S(28));
+    /* 8.2.2：各类窗各用各的图标，不再一律盾牌 */
+    SkinIcon(hdc, S(16), S(12), S(28), SKIN_IC_DOWNLOAD, RGB(255, 255, 255));
     SetBkMode(hdc, TRANSPARENT);
     SetTextColor(hdc, RGB(255, 255, 255));
     {
@@ -5691,7 +5694,7 @@ static void SwPaint(HDC hdc, const RECT& rc)
         FillRect(hdc, &hl, hb);
         DeleteObject(hb);
     }
-    DrawShieldSmooth(hdc, S(16), S(12), S(28));
+    SkinIcon(hdc, S(16), S(12), S(28), SKIN_IC_SEARCH, RGB(255, 255, 255));
     {
         std::wstring t;
         if (s_swOutcome == 0) t = LS(L"正在扫描", L"Scanning");
@@ -8146,8 +8149,14 @@ static void OnTimerTick(HWND h, WPARAM wp)
         return;
 
     case TMR_DBG_SETTINGS:
-        /* 调试开关：CLAMV_OPEN_SETTINGS=1 启动后自动打开设置窗口（离屏核对用） */
+        /* 调试开关：CLAMV_OPEN_SETTINGS=1 启动后自动打开设置窗口（离屏核对用）
+           8.2.2：CLAMV_OPEN_MGR=1 改为打开引擎管理器 */
         KillTimer(h, TMR_DBG_SETTINGS);
+        if (GetEnvironmentVariableW(L"CLAMV_OPEN_MGR", NULL, 0) > 0)
+        {
+            SendMessageW(h, WM_COMMAND, IDM_ENGINE_MGR, 0);
+            return;
+        }
         SendMessageW(h, WM_COMMAND, IDM_TOOL_SETTINGS, 0);
         return;
 

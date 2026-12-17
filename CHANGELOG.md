@@ -3,6 +3,35 @@
 本文件记录本项目的所有重要变更，格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)，
 版本号遵循 [语义化版本](https://semver.org/lang/zh-CN/)。
 
+## [8.2.2] - 2026-12-17
+
+把最后 5 个还带系统标题栏和外框的窗口收进统一皮肤：**选项设置、引擎管理器、引擎切换进度、升级配置（freshclam.conf）、隔离区**。这一版只动外观，功能、字段、按钮语义一个不改。
+
+### 新增
+
+- **`src/skinui.cpp`（皮肤绘制模块）**：把散在扫描窗、升级窗里的自绘逻辑抽成公共件——渐变标题条（`SkinTitleBar`，含右侧 × 与悬停红底）、白色圆角面板（`SkinPanel`）、三档按钮（`SkinButton`：主蓝渐变 / 白底勾边 / 红字危险 / 灰置灰）、圆角字段框、下划线页签（`SkinTabStrip` / `SkinTabHit`）、列表白底浅蓝表头（`SkinStyleList` / `SkinListHeaderDraw`）、窗口圆角（`SkinRoundWindow`）、双缓冲（`SkinPaintBegin/End`，按窗口属性缓存内存 DC）。
+- **12 种纯 GDI 小图标**（`SkinIcon`）：盾牌、滑杆、螺母、换向箭头、文档、文件夹、下载、放大镜、信息、警告、问号、错误。**每个窗口用不同图标**：主界面盾牌、扫描窗放大镜、升级窗下载箭头、提示框按语义取警告 / 问号 / 信息，设置=滑杆、引擎管理器=螺母、引擎切换=换向箭头、升级配置=下载箭头、隔离区=文件夹。
+- **外壳统一管道**（`dialogs.cpp`）：`SkinShellPaint` 画底 + 标题条 + 面板 + 各窗口自己的装饰（`SkinDeco`）；`SkinShellMsg` 接管 `WM_ERASEBKGND / WM_PAINT / WM_NCHITTEST / WM_LBUTTONDOWN / WM_MOUSEMOVE / WM_KEYDOWN / WM_DRAWITEM / WM_CTLCOLOR*`，拖动走 `HTCAPTION`、ESC 关闭、回车触发默认按钮；`DlgCtl` 统一给控件加偏移、把 `BS_PUSHBUTTON` 换成 `BS_OWNERDRAW`、把 `BS_GROUPBOX` 降级成粗体小标题。
+
+### 改变
+
+- 5 个窗口一律去掉 `WS_CAPTION / WS_SYSMENU`，窗口类 `hbrBackground = NULL` + `CS_DROPSHADOW` + `WS_CLIPCHILDREN`，圆角重绘由 `SkinRoundWindow` 负责。
+- 原生 Tab 控件全部删除，改自绘下划线页签（设置 5 页、引擎管理器 3 页、升级配置 2 页），命中测试 `SkinTabHit` 按文字宽度算热区。
+- 引擎切换进度条弃用 `msctls_progress32`（系统主题下颜色改不动），改为自绘：底部浅蓝槽 + 蓝色填充 + 右侧百分比。
+- 三个 ListView 统一样式（白底、浅蓝表头、行高不变、去掉网格线），表头走 `NM_CUSTOMDRAW` 自绘。
+- 输入框、下拉框、列表框、列表控件**保留原生内核**，只用系统 1px 边框 + 白底，输入法、拖选、右键菜单、无障碍全部照旧（不自绘输入框内部）。
+- 状态卡里的三行文字用 `CgOnCard` 标记取卡片色刷子，避免每行一块白条把卡片切成几段。
+- 布局按新外壳重排：设置 680×456、引擎管理器 820×600、升级配置 780×744、隔离区 920×470、引擎切换 480×170；底部按钮与信息行不再压到面板边框上。
+
+### 修复
+
+- 主按钮类型寄存器用 `kind + 1` 存（`SKIN_BTN_PRIMARY` 的值是 0，用 `NULL` 当"未设置"会把主按钮误判成次要样式，"保存"一度画成白底）。
+- 64 位构建：`SetWindowLongW` 换窗口过程在 LLP64 下截断函数指针，改 `SetWindowLongPtrW` + `INT_PTR` 中转。
+
+### 说明
+
+- 老 `comctl32` 导入库没有 `DefSubclassProc`，按钮悬停因此用经典 `GWLP_WNDPROC` + `GWLP_USERDATA` 存旧过程 + `CallWindowProcW` 转发，不用 `SetWindowSubclass`。
+
 ## [8.2.0] - 2026-12-17
 
 按上一轮对 8.0.1 全量源码（约 2.2 万行）做的健壮性体检清单落地：4 条 P0、5 条 P1、5 条 P2，外加 3 项弹窗视觉对齐。全部改动不改功能、不改布局，只解决"偶发但很难复现"的那一类问题。

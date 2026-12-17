@@ -67,13 +67,303 @@ static void DlgDpi()
     if (g_dpi < 96) g_dpi = 96;
 }
 
+/* 8.2.2：五个"系统对话框"的公共外壳变量（声明要早于 DlgCtl） */
+static int s_offX = 0;
+static int s_offY = 0;
+static void SkinAttachButton(HWND b);
+
 static HWND DlgCtl(HWND parent, const wchar_t* cls, const wchar_t* text, DWORD style,
                    int x, int y, int w, int h, int id, HFONT font)
 {
+    /* 8.2.2：控件统一偏移 —— 自绘标题条和页签条占了顶部，内容整体下移 */
+    x += s_offX;
+    y += s_offY;
+
+    bool isEdit = (lstrcmpiW(cls, L"EDIT") == 0);
+    bool isList = (lstrcmpiW(cls, L"LISTBOX") == 0);
+    bool isLv   = (lstrcmpiW(cls, L"SysListView32") == 0);
+    if (isEdit || isList || isLv)
+    {
+        /* 8.2.2：输入框保留系统 1px 边框（内层内核不动，输入法 / 拖选 / 右键菜单都是系统的），
+           白底白字由 CTLCOLOR 统一给，视觉上就是"白面板上的细线框" */
+        style |= WS_BORDER;
+    }
+
+    DWORD type = style & 0x0F;
+    if (lstrcmpiW(cls, L"BUTTON") == 0 && type == BS_GROUPBOX)
+    {
+        /* 8.2.2：GROUPBOX 的立体刻线框在白面板上很"Windows 95"，
+           改成一行粗体小标题，分组靠间距表达 */
+        cls = L"STATIC";
+        style = SS_LEFT | SS_NOPREFIX;
+        font = g_fBold;
+    }
+    else if (lstrcmpiW(cls, L"BUTTON") == 0 && (type == BS_PUSHBUTTON || type == BS_DEFPUSHBUTTON))
+    {
+        /* 普通按钮改 owner-draw，外观由 SkinButton 统一画 */
+        style = (style & ~(DWORD)0x0F) | BS_OWNERDRAW;
+    }
+
     HWND c = CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style,
                              S(x), S(y), S(w), S(h), parent, (HMENU)(INT_PTR)id, g_hInst, NULL);
     if (font) SendMessageW(c, WM_SETFONT, (WPARAM)font, TRUE);
+    if (lstrcmpiW(cls, L"BUTTON") == 0 && (style & 0x0F) == BS_OWNERDRAW)
+        SkinAttachButton(c);
     return c;
+}
+
+/* ==================================================================
+   8.2.2：五个"系统对话框"统一换皮
+   ------------------------------------------------------------------
+   标题条自绘、底色渐变、白色圆角面板、按钮 owner-draw、输入框圆角边、
+   页签自绘。窗口类不再带 WS_CAPTION，拖动交给 WM_NCHITTEST 返回 HTCAPTION。
+   ================================================================== */
+#define SK_TITLE_H 54
+
+static RECT R4(int l, int t, int r, int b)
+{
+    RECT x;
+    x.left = l; x.top = t; x.right = r; x.bottom = b;
+    return x;
+}
+
+/* 按钮悬停：owner-draw 按钮不会自己告诉我们鼠标在不在上面。
+   老 comctl32 导入库没有 DefSubclassProc，所以用经典的 GWLP_WNDPROC 换过程 +
+   GWLP_USERDATA 存旧过程，转发时走 CallWindowProcW。 */
+static LRESULT CALLBACK SkinBtnSub(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    WNDPROC old = (WNDPROC)GetWindowLongW(h, GWLP_USERDATA);
+    switch (msg)
+    {
+    case WM_MOUSEMOVE:
+        if (!GetPropW(h, L"CgHot"))
+        {
+            SetPropW(h, L"CgHot", (HANDLE)1);
+            TRACKMOUSEEVENT t;
+            t.cbSize = sizeof(t);
+            t.dwFlags = TME_LEAVE;
+            t.hwndTrack = h;
+            t.dwHoverTime = 0;
+            TrackMouseEvent(&t);
+            InvalidateRect(h, NULL, FALSE);
+        }
+        break;
+    case WM_MOUSELEAVE:
+        RemovePropW(h, L"CgHot");
+        InvalidateRect(h, NULL, FALSE);
+        break;
+    }
+    return old ? CallWindowProcW(old, h, msg, wp, lp) : DefWindowProcW(h, msg, wp, lp);
+}
+
+static void SkinAttachButton(HWND b)
+{
+    if (!b) return;
+    WNDPROC old = (WNDPROC)(INT_PTR)SetWindowLongPtrW(b, GWLP_WNDPROC, (LONG_PTR)(INT_PTR)SkinBtnSub);
+    SetWindowLongPtrW(b, GWLP_USERDATA, (LONG_PTR)(INT_PTR)old);
+}
+
+/* R4 返回的是临时对象，取不了地址，包一层 */
+static void InvalR(HWND h, int l, int t, int r, int b)
+{
+    RECT rc = R4(l, t, r, b);
+    InvalidateRect(h, &rc, FALSE);
+}
+
+static void SkinBtnKind(HWND b, int kind)
+{
+    if (b) SetPropW(b, L"CgBtnKind", (HANDLE)(INT_PTR)(kind + 1));   /* +1：0 也可能是有效类型，不能拿 NULL 当"未设置" */
+}
+
+/* 各窗口自己的装饰（页签条、状态卡等）在面板之后画 */
+typedef void (*SkinDeco)(HWND h, HDC dc, int W, int H);
+
+static void SkinShellPaint(HWND h, HDC dc, int icon, const wchar_t* title, SkinDeco deco)
+{
+    RECT rc;
+    GetClientRect(h, &rc);
+    int W = rc.right, H = rc.bottom;
+
+    SkinGradRect(dc, R4(0, 0, W, H), RGB(228, 241, 253), RGB(252, 254, 255));
+    SkinTitleBar(dc, R4(0, 0, W, S(SK_TITLE_H)), icon, title, g_fBold,
+                 SkinGetCloseHot(h), S(10));
+    SkinPanel(dc, R4(S(14), S(66), W - S(14), H - S(14)), S(10));
+
+    if (deco) deco(h, dc, W, H);
+}
+
+static bool SkinCloseHit(int x, int y, int W)
+{
+    RECT cr = R4(W - S(40), S(15), W - S(16), S(39));
+    return (x >= cr.left && x <= cr.right && y >= cr.top && y <= cr.bottom);
+}
+
+static void SkinTrackClose(HWND h, int x, int y)
+{
+    RECT rc;
+    GetClientRect(h, &rc);
+    bool hot = SkinCloseHit(x, y, rc.right);
+    if (hot != SkinGetCloseHot(h))
+    {
+        SkinSetCloseHot(h, hot);
+        InvalR(h, rc.right - S(44), S(11), rc.right - S(12), S(43));
+    }
+}
+
+/* 通用外壳消息。返回 true 表示这条消息已经处理完，调用方直接返回 *res。 */
+static bool SkinShellMsg(HWND h, UINT msg, WPARAM wp, LPARAM lp, LRESULT* res,
+                         int icon, const wchar_t* title, SkinDeco deco)
+{
+    *res = 0;
+    switch (msg)
+    {
+    case WM_ERASEBKGND:
+        return true;
+
+    case WM_PAINT:
+    {
+        PAINTSTRUCT ps;
+        HDC dc0 = BeginPaint(h, &ps);
+        (void)dc0;
+        HDC dc = SkinPaintBegin(h);
+        SkinShellPaint(h, dc, icon, title, deco);
+        SkinPaintEnd(h);
+        EndPaint(h, &ps);
+        return true;
+    }
+
+    case WM_NCHITTEST:
+    {
+        POINT p;
+        p.x = (short)LOWORD(lp);
+        p.y = (short)HIWORD(lp);
+        ScreenToClient(h, &p);
+        RECT rc;
+        GetClientRect(h, &rc);
+        if (p.y < S(SK_TITLE_H) && !SkinCloseHit(p.x, p.y, rc.right))
+            *res = HTCAPTION;
+        else
+            *res = HTCLIENT;
+        return true;
+    }
+
+    case WM_NCLBUTTONDBLCLK:
+        return true;                     /* 双击标题条不最大化 */
+
+    case WM_MOUSEMOVE:
+        SkinTrackClose(h, (short)LOWORD(lp), (short)HIWORD(lp));
+        if (!GetPropW(h, L"CgTrack"))
+        {
+            SetPropW(h, L"CgTrack", (HANDLE)1);
+            TRACKMOUSEEVENT t;
+            t.cbSize = sizeof(t);
+            t.dwFlags = TME_LEAVE;
+            t.hwndTrack = h;
+            t.dwHoverTime = 0;
+            TrackMouseEvent(&t);
+        }
+        return true;
+
+    case WM_MOUSELEAVE:
+        RemovePropW(h, L"CgTrack");
+        if (SkinGetCloseHot(h))
+        {
+            SkinSetCloseHot(h, false);
+            InvalidateRect(h, NULL, FALSE);
+        }
+        return true;
+
+    case WM_LBUTTONDOWN:
+    {
+        RECT rc;
+        GetClientRect(h, &rc);
+        int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+        if (SkinCloseHit(x, y, rc.right))
+        {
+            PostMessageW(h, WM_CLOSE, 0, 0);
+            return true;
+        }
+        return false;                    /* 页签点击留给各窗口自己判断 */
+    }
+
+    case WM_KEYDOWN:
+        if (wp == VK_ESCAPE)
+        {
+            PostMessageW(h, WM_CLOSE, 0, 0);
+            return true;
+        }
+        if (wp == VK_RETURN)
+        {
+            HWND b = (HWND)GetPropW(h, L"CgDefBtn");
+            if (b && IsWindow(b))
+            {
+                SendMessageW(b, BM_CLICK, 0, 0);
+                return true;
+            }
+        }
+        return false;
+
+    case WM_DRAWITEM:
+    {
+        LPDRAWITEMSTRUCT dis = (LPDRAWITEMSTRUCT)lp;
+        if (!dis || dis->CtlType != ODT_BUTTON) return false;
+        INT_PTR kv = (INT_PTR)GetPropW(dis->hwndItem, L"CgBtnKind");
+        int kind = (kv > 0) ? (int)(kv - 1) : SKIN_BTN_SECONDARY;   /* 未登记的按钮一律次要样式 */
+        int st = SKIN_ST_NORMAL;
+        if (dis->itemState & ODS_DISABLED) st = SKIN_ST_DISABLED;
+        else if (dis->itemState & ODS_SELECTED) st = SKIN_ST_DOWN;
+        else if (GetPropW(dis->hwndItem, L"CgHot")) st = SKIN_ST_HOT;
+        wchar_t txt[256];
+        txt[0] = 0;
+        GetWindowTextW(dis->hwndItem, txt, 255);
+        SkinButton(dis->hDC, dis->rcItem, txt, kind, st, g_fUI, S(7));
+        return true;
+    }
+
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN:
+    {
+        HDC dc = (HDC)wp;
+        SetBkMode(dc, TRANSPARENT);
+        SetTextColor(dc, RGB(51, 71, 91));
+        static HBRUSH wb = NULL;
+        if (!wb) wb = CreateSolidBrush(RGB(255, 255, 255));
+        /* 8.2.2：画在浅蓝状态卡上的文字（CgOnCard=1）底色要跟卡片一致，
+           否则每行都会是一块白条，卡片看起来像被切成几段 */
+        static HBRUSH cb = NULL;
+        if (!cb) cb = CreateSolidBrush(RGB(240, 247, 255));
+        if (GetPropW((HWND)lp, L"CgOnCard")) { *res = (LRESULT)cb; return true; }
+        *res = (LRESULT)wb;
+        return true;
+    }
+
+    case WM_CTLCOLOREDIT:
+    case WM_CTLCOLORLISTBOX:
+    {
+        HDC dc = (HDC)wp;
+        SetBkColor(dc, RGB(255, 255, 255));
+        SetTextColor(dc, RGB(31, 42, 58));
+        static HBRUSH eb = NULL;
+        if (!eb) eb = CreateSolidBrush(RGB(255, 255, 255));
+        *res = (LRESULT)eb;
+        return true;
+    }
+
+    case WM_DESTROY:
+        SkinPaintFree(h);
+        return false;
+    }
+    return false;
+}
+
+/* 列表表头自绘：NM_CUSTOMDRAW 的通用转发 */
+static LRESULT SkinListCustomDraw(LPARAM lp)
+{
+    LPNMLVCUSTOMDRAW cd = (LPNMLVCUSTOMDRAW)lp;
+    if (!cd) return CDRF_DODEFAULT;
+    if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+    if (SkinListHeaderDraw(cd)) return CDRF_SKIPDEFAULT;
+    return CDRF_DODEFAULT;
 }
 
 static std::wstring GetTxt(HWND h)
@@ -403,7 +693,6 @@ enum {
 
 #define MGR_PAGES 3
 static HWND g_mgr = NULL;
-static HWND g_mgrTab = NULL;
 static HWND g_mgrL1 = NULL, g_mgrL2 = NULL, g_mgrL3 = NULL, g_mgrWarn = NULL, g_mgrHint = NULL;
 static HWND g_mgrInfo = NULL;
 static HWND g_mgrPkgList = NULL, g_mgrBakList = NULL, g_mgrHistList = NULL;
@@ -530,19 +819,48 @@ static void EngFillMgr();
 static void EngReloadBakList();
 static void HistReload();
 
+/* 8.2.2：进度条不再用 msctls_progress32（系统主题下改不了颜色，和蓝皮肤打架），
+   改成外壳自绘一条；g_engPct 是唯一的状态源 */
+static int g_engPct = 0;
+
+static void EngProgDeco(HWND h, HDC dc, int W, int H)
+{
+    (void)h; (void)W; (void)H;
+    RECT r = R4(S(20), S(50), S(460), S(68));
+    SkinRoundBox(dc, r, S(6), RGB(232, 242, 252), RGB(214, 229, 245));
+    int inner = r.right - r.left - S(4);
+    int w = inner * (g_engPct < 0 ? 0 : (g_engPct > 100 ? 100 : g_engPct)) / 100;
+    if (g_engPct > 0 && w < S(10)) w = S(10);
+    if (w > 0)
+    {
+        RECT f = R4(r.left + S(2), r.top + S(2), r.left + S(2) + w, r.bottom - S(2));
+        SkinRoundBox(dc, f, S(4), RGB(34, 100, 176), RGB(34, 100, 176));
+    }
+
+    wchar_t pb[16];
+    wsprintfW(pb, L"%d%%", g_engPct < 0 ? 0 : (g_engPct > 100 ? 100 : g_engPct));
+    SetBkMode(dc, TRANSPARENT);
+    RECT tr = R4(r.left, r.top, r.right - S(10), r.bottom);
+    SetTextColor(dc, (w > inner - S(46)) ? RGB(255, 255, 255) : RGB(107, 127, 148));
+    DrawTextW(dc, pb, -1, &tr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+}
+
 static LRESULT CALLBACK EngProgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+    LRESULT skr;
+    if (SkinShellMsg(h, msg, wp, lp, &skr, SKIN_IC_SWAP,
+                     LS(L"切换引擎", L"Switch engine"), EngProgDeco))
+        return skr;
+
     switch (msg)
     {
     case WM_CREATE:
         g_engLbl = DlgCtl(h, L"STATIC", LS(L"准备…", L"Preparing..."), SS_LEFT | SS_NOPREFIX,
-                          20, 16, 440, 44, -1, g_fUI);
-        g_engBar = DlgCtl(h, L"msctls_progress32", L"", PBS_SMOOTH, 20, 68, 440, 18, -1, NULL);
-        SendMessageW(g_engBar, PBM_SETRANGE, 0, MAKELPARAM(0, 100));
-        SendMessageW(g_engBar, PBM_SETPOS, 0, 0);
+                          20, 6, 440, 40, -1, g_fUI);
+        g_engBar = NULL;
         DlgCtl(h, L"STATIC", LS(L"切换前会先停止扫描与实时防护；校验不通过会自动回滚到原引擎。",
                                L"Scan and real-time protection are stopped first; on failure it rolls back."),
-               SS_LEFT, 20, 94, 440, 20, -1, g_fUI);
+               SS_LEFT, 20, 74, 440, 20, -1, g_fUI);
         return 0;
 
     case WM_APP_ENGPROG:
@@ -553,7 +871,8 @@ static LRESULT CALLBACK EngProgProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             SetWindowTextW(g_engLbl, s->c_str());
             delete s;
         }
-        SendMessageW(g_engBar, PBM_SETPOS, (WPARAM)wp, 0);
+        g_engPct = (int)wp;
+        InvalR(h, S(16), S(46), S(464), S(72));
         return 0;
     }
 
@@ -574,21 +893,24 @@ static void EngRunSwitch(HWND h, int mode, const std::wstring& pathOrDir, const 
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
+    wc.style = CS_DROPSHADOW;
     wc.lpfnWndProc = EngProgProc;
     wc.hInstance = g_hInst;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hbrBackground = NULL;
     wc.lpszClassName = L"ClamAVGuardEngProg";
     RegisterClassExW(&wc);
 
     g_engRes = NULL;
     g_engBar = NULL;
     g_engLbl = NULL;
+    g_engPct = 0;
     HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardEngProg",
         (mode == 1) ? LS(L"回退引擎", L"Roll back engine") : LS(L"切换引擎", L"Switch engine"),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(480), S(140), h, NULL, g_hInst, NULL);
+        WS_POPUP | WS_CLIPCHILDREN, 0, 0, S(480), S(170), h, NULL, g_hInst, NULL);
     if (!dlg) return;
-    CenterDialogClient(dlg, h, 480, 140);
+    CenterDialog(dlg, h, 480, 170);
+    SkinRoundWindow(dlg, S(480), S(170), S(10));
     ShowWindow(dlg, SW_SHOW);
 
     if (mode == 1) EngineRollbackAsync(dlg, pathOrDir, label);
@@ -723,33 +1045,19 @@ static void MgrLayout(HWND h)
 {
     int W = 820;
 
-    /* ---- 顶部：在用引擎状态卡 ---- */
-    MgrCtl(-1, h, L"BUTTON", LS(L" 在用引擎 ", L" Engine in use "), BS_GROUPBOX, 16, 8, W - 32, 84, -1, g_fUI);
+    /* ---- 顶部：在用引擎状态卡（框线由 MgrDeco 自绘，这里只要三行文字） ---- */
     g_mgrL1 = MgrCtl(-1, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 30, 26, 600, 18, IDG_L1, g_fUI);
     g_mgrL2 = MgrCtl(-1, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 30, 46, 600, 18, IDG_L2, g_fUI);
     g_mgrL3 = MgrCtl(-1, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 30, 66, 600, 18, IDG_L3, g_fUI);
     MgrCtl(-1, h, L"BUTTON", LS(L"检查官方版本", L"Check official version"),
            WS_TABSTOP | BS_PUSHBUTTON, 642, 34, 150, 28, IDG_CHECK, g_fUI);
     g_mgrWarn = MgrCtl(-1, h, L"STATIC", L"", SS_LEFT | SS_NOPREFIX, 16, 94, W - 32, 18, IDG_WARN, g_fUI);
+    /* 卡片底色是浅蓝，这三行要跟着卡片走（CTLCOLORSTATIC 里按这个标记换刷子） */
+    SetPropW(g_mgrL1, L"CgOnCard", (HANDLE)1);
+    SetPropW(g_mgrL2, L"CgOnCard", (HANDLE)1);
+    SetPropW(g_mgrL3, L"CgOnCard", (HANDLE)1);
 
-    /* ---- 中部：三个子页 ---- */
-    HWND tab = MgrCtl(-1, h, WC_TABCONTROLW, L"", WS_TABSTOP | TCS_FOCUSNEVER, 16, 114, W - 32, 350, IDG_TAB, g_fUI);
-    g_mgrTab = tab;
-    {
-        const wchar_t* names[MGR_PAGES] = {
-            LS(L"引擎包", L"Packages"),
-            LS(L"备份", L"Backups"),
-            LS(L"历史", L"History")
-        };
-        for (int p = 0; p < MGR_PAGES; p++)
-        {
-            TCITEMW it;
-            ZeroMemory(&it, sizeof(it));
-            it.mask = TCIF_TEXT;
-            it.pszText = (LPWSTR)names[p];
-            SendMessageW(tab, TCM_INSERTITEMW, (WPARAM)p, (LPARAM)&it);
-        }
-    }
+    /* ---- 中部：三个子页（8.2.2：页签改为自绘，见 MgrDeco） ---- */
     int LW = W - 64;   /* 列表宽 756 */
 
     /* ---- 子页 0：引擎包 ---- */
@@ -883,8 +1191,35 @@ static int MgrSelRow(HWND lv)
     return (int)SendMessageW(lv, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
 }
 
+/* 引擎管理器：状态卡 + 三页签全部自绘 */
+static void MgrDeco(HWND h, HDC dc, int W, int H)
+{
+    (void)h; (void)H;
+    RECT card = R4(S(16), S(74), W - S(16), S(158));
+    SkinRoundBox(dc, card, S(8), RGB(240, 247, 255), RGB(214, 229, 245));
+
+    HGDIOBJ of = SelectObject(dc, g_fBold);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(34, 100, 176));
+    RECT tr = R4(S(30), S(76), S(300), S(92));
+    DrawTextW(dc, LS(L"在用引擎", L"Engine in use"), -1, &tr,
+              DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(dc, of);
+
+    const wchar_t* tabs[MGR_PAGES];
+    tabs[0] = LS(L"引擎包", L"Packages");
+    tabs[1] = LS(L"备份", L"Backups");
+    tabs[2] = LS(L"历史", L"History");
+    SkinTabStrip(dc, S(32), S(176), S(38), tabs, MGR_PAGES, g_mgrPgCur, g_fUI);
+}
+
 static LRESULT CALLBACK MgrProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+    LRESULT skr;
+    if (SkinShellMsg(h, msg, wp, lp, &skr, SKIN_IC_ENGINE,
+                     LS(L"引擎管理器", L"Engine manager"), MgrDeco))
+        return skr;
+
     switch (msg)
     {
     case WM_CREATE:
@@ -925,25 +1260,52 @@ static LRESULT CALLBACK MgrProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             {
                 int pg = (int)wcstol(pgb, NULL, 10);
                 if (pg >= 0 && pg < MGR_PAGES)
-                {
-                    SendMessageW(g_mgrTab, TCM_SETCURSEL, (WPARAM)pg, 0);
                     MgrShowPage(pg);
-                }
             }
         }
+        /* 列表统一成白底浅蓝表头 */
+        SkinStyleList(g_mgrPkgList);
+        SkinStyleList(g_mgrBakList);
+        SkinStyleList(g_histList);
+        SkinBtnKind(GetDlgItem(h, IDG_PKG_INSTALL), SKIN_BTN_PRIMARY);
+        SkinBtnKind(GetDlgItem(h, IDG_BAK_ROLLBACK), SKIN_BTN_PRIMARY);
+        SkinBtnKind(GetDlgItem(h, IDG_HIS_ROLLBACK), SKIN_BTN_PRIMARY);
+        SkinBtnKind(GetDlgItem(h, IDG_BAK_DEL), SKIN_BTN_DANGER);
+        SetPropW(h, L"CgDefBtn", (HANDLE)GetDlgItem(h, IDG_PKG_INSTALL));
         return 0;
     }
 
     case WM_NOTIFY:
     {
         LPNMHDR nh = (LPNMHDR)lp;
-        if (nh && nh->idFrom == IDG_TAB && nh->code == TCN_SELCHANGE)
+        if (nh && nh->code == NM_CUSTOMDRAW)
         {
-            int sel = (int)SendMessageW(g_mgrTab, TCM_GETCURSEL, 0, 0);
-            if (sel >= 0) MgrShowPage(sel);
-            return 0;
+            /* 表头也会发 NM_CUSTOMDRAW（hwndFrom = 表头，父 = 列表），
+               只接管表头那一条，列表本体的绘制仍交给系统 */
+            HWND par = GetParent(nh->hwndFrom);
+            wchar_t pc[40];
+            pc[0] = 0;
+            if (par) GetClassNameW(par, pc, 40);
+            if (lstrcmpiW(pc, L"SysListView32") == 0)
+                return SkinListCustomDraw(lp);
         }
         break;
+    }
+
+    case WM_LBUTTONDOWN:
+    {
+        int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+        const wchar_t* tabs[MGR_PAGES];
+        tabs[0] = LS(L"引擎包", L"Packages");
+        tabs[1] = LS(L"备份", L"Backups");
+        tabs[2] = LS(L"历史", L"History");
+        int hit = SkinTabHit(S(32), S(176), S(38), tabs, MGR_PAGES, g_fUI, x, y);
+        if (hit >= 0)
+        {
+            MgrShowPage(hit);
+            InvalR(h, S(24), S(168), S(560), S(218));
+        }
+        return 0;
     }
 
     case WM_COMMAND:
@@ -1198,7 +1560,6 @@ static LRESULT CALLBACK MgrProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         g_mgrPkgList = g_mgrBakList = NULL;
         g_mgrL1 = g_mgrL2 = g_mgrL3 = g_mgrWarn = g_mgrInfo = NULL;
         g_mgrKeep = NULL;
-        g_mgrTab = NULL;
         return 0;
     }
     return DefWindowProcW(h, msg, wp, lp);
@@ -1216,24 +1577,27 @@ static void ShowEngineManagerPage(HWND owner, int page)
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
+    wc.style = CS_DROPSHADOW;
     wc.lpfnWndProc = MgrProc;
     wc.hInstance = g_hInst;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hbrBackground = NULL;
     wc.lpszClassName = L"ClamAVGuardEngMgr";
     RegisterClassExW(&wc);
 
+    /* 8.2.2：内容坐标整体下移 66px（54 标题条 + 12 内边），窗口高度同步加高 */
+    s_offX = 0;
+    s_offY = 66;
     HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardEngMgr",
         LS(L"引擎管理器", L"Engine manager"),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(820), S(536), owner, NULL, g_hInst, NULL);
+        WS_POPUP | WS_CLIPCHILDREN, 0, 0, S(820), S(600), owner, NULL, g_hInst, NULL);
+    s_offX = 0;
+    s_offY = 0;
     if (!h) return;
 
-    if (page > 0 && g_mgrTab)
-    {
-        SendMessageW(g_mgrTab, TCM_SETCURSEL, (WPARAM)page, 0);
-        MgrShowPage(page);
-    }
-    CenterDialogClient(h, owner, 820, 536);
+    if (page > 0 && g_mgr) MgrShowPage(page);
+    CenterDialog(h, owner, 820, 600);
+    SkinRoundWindow(h, S(820), S(600), S(10));
     ShowWindow(h, SW_SHOW);
     RunModal(h, owner);
 }
@@ -1249,8 +1613,31 @@ void ShowEngineHistoryDialog(HWND owner)
     ShowEngineManagerPage(owner, 2);
 }
 
+static void SettingsTabNames(const wchar_t* out[SET_PAGES])
+{
+    out[0] = LS(L"程序与目录", L"Program && folders");
+    out[1] = LS(L"扫描设置", L"Scan settings");
+    out[2] = LS(L"自动化", L"Automation");
+    out[3] = LS(L"实时防护", L"Real-time protection");
+    out[4] = LS(L"排除文件", L"Exclusions");
+}
+
+static void SettingsDeco(HWND h, HDC dc, int W, int H)
+{
+    (void)h; (void)H;
+    const wchar_t* tabs[SET_PAGES];
+    SettingsTabNames(tabs);
+    SkinTabStrip(dc, S(24), S(80), S(38), tabs, SET_PAGES, g_pgCur, g_fUI);
+    (void)W;
+}
+
 static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+    LRESULT skr;
+    if (SkinShellMsg(h, msg, wp, lp, &skr, SKIN_IC_SETTINGS,
+                     LS(L"选项设置", L"Options"), SettingsDeco))
+        return skr;
+
     switch (msg)
     {
     case WM_CREATE:
@@ -1259,26 +1646,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         int W = 660;
         for (int p = 0; p < SET_PAGES; p++) g_pgCtl[p].clear();
         g_pgCur = 0;
-
-        /* 页签：把"程序与目录 / 扫描设置 / 自动化 / 实时防护"分成四页 */
-        u->tab = DlgCtl(h, WC_TABCONTROLW, L"", WS_TABSTOP | TCS_FOCUSNEVER, 10, 6, W - 20, 292, IDS_TAB, g_fUI);
-        {
-            const wchar_t* names[SET_PAGES] = {
-                LS(L"程序与目录", L"Program && folders"),
-                LS(L"扫描设置", L"Scan settings"),
-                LS(L"自动化", L"Automation"),
-                LS(L"实时防护", L"Real-time protection"),
-                LS(L"排除文件", L"Exclusions")
-            };
-            for (int p = 0; p < SET_PAGES; p++)
-            {
-                TCITEMW it;
-                ZeroMemory(&it, sizeof(it));
-                it.mask = TCIF_TEXT;
-                it.pszText = (LPWSTR)names[p];
-                SendMessageW(u->tab, TCM_INSERTITEMW, (WPARAM)p, (LPARAM)&it);
-            }
-        }
+        /* 8.2.2：页签改为 SettingsDeco 自绘，这里不再创建 Tab 控件 */
 
         /* ---------- 页 0：ClamAV 程序与目录 ---------- */
         {
@@ -1412,6 +1780,10 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
         DlgCtl(h, L"BUTTON", LS(L"保存", L"Save"), WS_TABSTOP | BS_DEFPUSHBUTTON, W - 226, 310, 96, 30, IDS_OK, g_fUI);
         DlgCtl(h, L"BUTTON", LS(L"取消", L"Cancel"), WS_TABSTOP | BS_PUSHBUTTON, W - 120, 310, 96, 30, IDS_CANCEL, g_fUI);
+        SkinBtnKind(GetDlgItem(h, IDS_OK), SKIN_BTN_PRIMARY);
+        SkinBtnKind(GetDlgItem(h, IDS_EXDEL), SKIN_BTN_DANGER);
+        SkinBtnKind(GetDlgItem(h, IDS_EXCLR), SKIN_BTN_DANGER);
+        SetPropW(h, L"CgDefBtn", (HANDLE)GetDlgItem(h, IDS_OK));
 
         /* 7.2：引擎页已拆到引擎管理器；这里只按在用引擎的能力给「扫压缩包」置灰 */
         EngApplyGate(u);
@@ -1423,27 +1795,28 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             if (n > 0 && n < 16)
             {
                 int pg = (int)wcstol(pgb, NULL, 10);
-                if (pg >= 0 && pg < SET_PAGES)
-                {
-                    SendMessageW(u->tab, TCM_SETCURSEL, (WPARAM)pg, 0);
-                    SettingsShowPage(pg);
-                }
+                if (pg >= 0 && pg < SET_PAGES) SettingsShowPage(pg);
             }
         }
         return 0;
     }
 
-    case WM_NOTIFY:
+    case WM_LBUTTONDOWN:
     {
-        LPNMHDR nh = (LPNMHDR)lp;
-        if (nh && nh->idFrom == IDS_TAB && nh->code == TCN_SELCHANGE)
+        int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+        const wchar_t* tabs[SET_PAGES];
+        SettingsTabNames(tabs);
+        int hit = SkinTabHit(S(24), S(80), S(38), tabs, SET_PAGES, g_fUI, x, y);
+        if (hit >= 0)
         {
-            int sel = (int)SendMessageW(g_su ? g_su->tab : NULL, TCM_GETCURSEL, 0, 0);
-            if (sel >= 0) SettingsShowPage(sel);
-            return 0;
+            SettingsShowPage(hit);
+            InvalR(h, S(16), S(72), S(676), S(124));
         }
-        break;
+        return 0;
     }
+
+    case WM_NOTIFY:
+        break;
 
     case WM_COMMAND:
     {
@@ -1668,10 +2041,11 @@ void ShowSettingsDialog(HWND owner)
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
+    wc.style = CS_DROPSHADOW;
     wc.lpfnWndProc = SettingsProc;
     wc.hInstance = g_hInst;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hbrBackground = NULL;
     wc.lpszClassName = L"ClamAVGuardSettings";
     RegisterClassExW(&wc);
 
@@ -1679,8 +2053,13 @@ void ShowSettingsDialog(HWND owner)
     ZeroMemory(&u, sizeof(u));
     g_su = &u;
 
+    /* 8.2.2：内容整体下移 86px（54 标题条 + 页签条 32），窗口加宽到 680 给面板留白 */
+    s_offX = 6;
+    s_offY = 86;
     HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardSettings", LS(L"选项设置", L"Options"),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(660), S(352), owner, NULL, g_hInst, NULL);
+        WS_POPUP | WS_CLIPCHILDREN, 0, 0, S(680), S(456), owner, NULL, g_hInst, NULL);
+    s_offX = 0;
+    s_offY = 0;
     if (!h) { g_su = NULL; return; }
 
     /* 填入当前值 */
@@ -1733,8 +2112,10 @@ void ShowSettingsDialog(HWND owner)
         SetTxt(u.rtDirs, rd);
     }
 
-    CenterDialogClient(h, owner, 660, 352);
+    CenterDialog(h, owner, 680, 456);
+    SkinRoundWindow(h, S(680), S(456), S(10));
     ShowWindow(h, SW_SHOW);
+    UpdateWindow(h);
     SetFocus(u.clamscan);
     RunModal(h, owner);
     g_su = NULL;
@@ -2077,11 +2458,13 @@ static void ConfBuildPages(ConfUi* u, HWND h)
     DlgCtl(h, L"STATIC", LS(L"校验结果", L"Verification result"), SS_LEFT, 16, 168, 300, 20, IDF_OFF_LABEL, g_fUI);
     u->offResult = DlgCtl(h, L"EDIT", L"",
         WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_READONLY,
-        16, 190, 748, 410, IDF_OFF_RESULT, g_fMono);
-    u->offState = DlgCtl(h, L"STATIC", LS(L"状态：未校验", L"Status: not verified"), SS_LEFT, 16, 612, 620, 22, IDF_OFF_STATE, g_fUI);
-    u->offClose = DlgCtl(h, L"BUTTON", LS(L"关闭", L"Close"), WS_TABSTOP | BS_PUSHBUTTON, 664, 606, 96, 30, IDF_OFF_CLOSE, g_fUI);
+        16, 190, 748, 380, IDF_OFF_RESULT, g_fMono);
+    u->offState = DlgCtl(h, L"STATIC", LS(L"状态：未校验", L"Status: not verified"), SS_LEFT, 16, 582, 620, 22, IDF_OFF_STATE, g_fUI);
+    u->offClose = DlgCtl(h, L"BUTTON", LS(L"关闭", L"Close"), WS_TABSTOP | BS_PUSHBUTTON, 664, 576, 96, 30, IDF_OFF_CLOSE, g_fUI);
 
-    /* ---- 分组：第 1 页控件整体下移 S(36)，避开页签 ---- */
+    /* ---- 分组：第 2 页单列，其余归第 1 页 ----
+       8.2.2：页签挪进标题下方（ConfDeco 自绘），内容整体已由 s_offY 下移，
+       这里不再额外抬 36px，否则第一页会离页签过远 */
     for (HWND c = GetWindow(h, GW_CHILD); c; c = GetWindow(c, GW_HWNDNEXT))
     {
         int id = GetDlgCtrlID(c);
@@ -2091,10 +2474,6 @@ static void ConfBuildPages(ConfUi* u, HWND h)
             if (u->n2 < 16) u->p2[u->n2++] = c;
             continue;
         }
-        RECT r;
-        GetWindowRect(c, &r);
-        MapWindowPoints(NULL, h, (POINT*)&r, 2);
-        SetWindowPos(c, NULL, r.left, r.top + S(36), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
         if (u->n1 < 48) u->p1[u->n1++] = c;
     }
 
@@ -2106,13 +2485,31 @@ static void ConfShowPage(ConfUi* u, int page)
 {
     if (!u) return;
     u->page = page;
-    TabCtrl_SetCurSel(u->tab, page);
     for (int i = 0; i < u->n1; i++) ShowWindow(u->p1[i], page == 0 ? SW_SHOW : SW_HIDE);
     for (int i = 0; i < u->n2; i++) ShowWindow(u->p2[i], page == 1 ? SW_SHOW : SW_HIDE);
 }
 
+static void ConfTabNames(const wchar_t* out[2])
+{
+    out[0] = LS(L"在线升级配置", L"Online update");
+    out[1] = LS(L"离线更新", L"Offline update");
+}
+
+static void ConfDeco(HWND h, HDC dc, int W, int H)
+{
+    (void)h; (void)H; (void)W;
+    const wchar_t* tabs[2];
+    ConfTabNames(tabs);
+    SkinTabStrip(dc, S(24), S(66), S(34), tabs, 2, g_cu ? g_cu->page : 0, g_fUI);
+}
+
 static LRESULT CALLBACK ConfProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+    LRESULT skr;
+    if (SkinShellMsg(h, msg, wp, lp, &skr, SKIN_IC_DOWNLOAD,
+                     LS(L"升级配置（freshclam.conf）", L"Update settings (freshclam.conf)"), ConfDeco))
+        return skr;
+
     switch (msg)
     {
     case WM_CREATE:
@@ -2122,20 +2519,7 @@ static LRESULT CALLBACK ConfProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         u->dlg = h;
         u->page = 0;
 
-        /* 顶部页签：在线升级配置 / 离线更新 */
-        u->tab = DlgCtl(h, WC_TABCONTROLW, L"", WS_TABSTOP | WS_CLIPSIBLINGS,
-                        10, 8, 760, 28, IDC_CONF_TAB, g_fUI);
-        {
-            std::wstring t0 = LS(L"在线升级配置", L"Online update");
-            std::wstring t1 = LS(L"离线更新", L"Offline update");
-            TCITEMW ti;
-            ZeroMemory(&ti, sizeof(ti));
-            ti.mask = TCIF_TEXT;
-            ti.pszText = (LPWSTR)t0.c_str();
-            SendMessageW(u->tab, TCM_INSERTITEMW, 0, (LPARAM)&ti);
-            ti.pszText = (LPWSTR)t1.c_str();
-            SendMessageW(u->tab, TCM_INSERTITEMW, 1, (LPARAM)&ti);
-        }
+        /* 8.2.2：页签改为 ConfDeco 自绘，原先压在提示行上的原生 Tab 去掉了 */
         DlgCtl(h, L"STATIC", LS(L"修改下表后点击“应用表单到文本”，确认下方配置内容无误再“保存配置”。",
                                  L"Edit the fields, click \"Apply form to text\", then check the text and click \"Save config\"."),
                SS_LEFT, 16, 10, W - 32, 20, -1, g_fUI);
@@ -2181,10 +2565,13 @@ static LRESULT CALLBACK ConfProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         DlgCtl(h, L"STATIC", LS(L"配置文件内容（可直接编辑）：", L"freshclam.conf content (editable):"), SS_LEFT, 16, 338, 300, 20, -1, g_fUI);
         u->text = DlgCtl(h, L"EDIT", L"",
             WS_BORDER | WS_VSCROLL | ES_MULTILINE | ES_AUTOVSCROLL | ES_WANTRETURN | WS_HSCROLL | ES_AUTOHSCROLL,
-            16, 360, W - 32, 270, IDF_TEXT, g_fMono);
+            16, 360, W - 32, 240, IDF_TEXT, g_fMono);
 
         ConfBuildPages(u, h);
         ConfShowPage(u, 0);
+        SkinBtnKind(GetDlgItem(h, IDF_SAVE), SKIN_BTN_PRIMARY);
+        SkinBtnKind(GetDlgItem(h, IDF_OFF_APPLY), SKIN_BTN_PRIMARY);
+        SetPropW(h, L"CgDefBtn", (HANDLE)GetDlgItem(h, IDF_SAVE));
         /* 调试开关：CLAMV_CONF_PAGE=1 直接切到离线更新页（离屏核对用） */
         {
             wchar_t buf[8];
@@ -2314,16 +2701,19 @@ static LRESULT CALLBACK ConfProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         break;
     }
 
-    case WM_NOTIFY:
+    case WM_LBUTTONDOWN:
     {
-        LPNMHDR nh = (LPNMHDR)lp;
-        if (nh && nh->idFrom == IDC_CONF_TAB && nh->code == TCN_SELCHANGE && g_cu)
+        if (!g_cu) return 0;
+        int x = (short)LOWORD(lp), y = (short)HIWORD(lp);
+        const wchar_t* tabs[2];
+        ConfTabNames(tabs);
+        int hit = SkinTabHit(S(24), S(66), S(34), tabs, 2, g_fUI, x, y);
+        if (hit >= 0)
         {
-            int sel = TabCtrl_GetCurSel(g_cu->tab);
-            ConfShowPage(g_cu, sel == 1 ? 1 : 0);
-            return 0;
+            ConfShowPage(g_cu, hit);
+            InvalR(h, S(16), S(58), S(770), S(106));
         }
-        break;
+        return 0;
     }
 
     case WM_CLOSE:
@@ -2345,10 +2735,11 @@ void ShowFreshclamDialog(HWND owner)
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
+    wc.style = CS_DROPSHADOW;
     wc.lpfnWndProc = ConfProc;
     wc.hInstance = g_hInst;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hbrBackground = NULL;
     wc.lpszClassName = L"ClamAVGuardFreshclam";
     RegisterClassExW(&wc);
 
@@ -2356,8 +2747,13 @@ void ShowFreshclamDialog(HWND owner)
     ZeroMemory(&u, sizeof(u));
     g_cu = &u;
 
+    /* 8.2.2：内容下移 100px（54 标题条 + 页签条 46） */
+    s_offX = 0;
+    s_offY = 100;
     HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardFreshclam", LS(L"升级配置（freshclam.conf）", L"Update settings (freshclam.conf)"),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(780), S(712), owner, NULL, g_hInst, NULL);
+        WS_POPUP | WS_CLIPCHILDREN, 0, 0, S(780), S(744), owner, NULL, g_hInst, NULL);
+    s_offX = 0;
+    s_offY = 0;
     if (!h) { g_cu = NULL; return; }
 
     std::wstring text = ReadTextFileW(g_cfg.freshclamConf);
@@ -2367,7 +2763,8 @@ void ShowFreshclamDialog(HWND owner)
     if (TrimW(GetTxt(u.db)).empty()) SetTxt(u.db, g_cfg.dbDir);
     if (TrimW(GetTxt(u.log)).empty()) SetTxt(u.log, JoinPath(g_cfg.logDir, L"freshclam.log"));
 
-    CenterDialog(h, owner, 780, 712);
+    CenterDialog(h, owner, 780, 744);
+    SkinRoundWindow(h, S(780), S(744), S(10));
     ShowWindow(h, SW_SHOW);
     RunModal(h, owner);
     g_cu = NULL;
@@ -2445,16 +2842,21 @@ static bool QuarAddExclude(const std::wstring& path)
 }
 static LRESULT CALLBACK QuarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
+    LRESULT skr;
+    if (SkinShellMsg(h, msg, wp, lp, &skr, SKIN_IC_FOLDER,
+                     LS(L"隔离区", L"Quarantine"), NULL))
+        return skr;
+
     switch (msg)
     {
     case WM_CREATE:
     {
         g_qList = DlgCtl(h, WC_LISTVIEWW, L"",
-            WS_BORDER | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-            16, 16, 868, 330, IDQ_LIST, g_fUI);
+            WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            16, 16, 888, 270, IDQ_LIST, g_fUI);
         SendMessageW(g_qList, LVM_SETEXTENDEDLISTVIEWSTYLE,
-                     LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES,
-                     LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_GRIDLINES);
+                     LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER,
+                     LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
         const wchar_t* heads[4] = { LS(L"编号", L"ID"), LS(L"原始路径", L"Original path"), LS(L"威胁名称", L"Threat name"), LS(L"隔离时间", L"Quarantined") };
         int widths[4] = { 120, g_lang == LANG_EN ? 330 : 350, g_lang == LANG_EN ? 190 : 160, 140 };
         for (int i = 0; i < 4; i++)
@@ -2467,18 +2869,39 @@ static LRESULT CALLBACK QuarProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             col.iSubItem = i;
             SendMessageW(g_qList, LVM_INSERTCOLUMNW, (WPARAM)i, (LPARAM)&col);
         }
+        SkinStyleList(g_qList);
 
-        g_qInfo = DlgCtl(h, L"STATIC", L"", SS_LEFT, 16, 356, 560, 22, IDQ_INFO, g_fUI);
+        g_qInfo = DlgCtl(h, L"STATIC", L"", SS_LEFT, 16, 292, 640, 22, IDQ_INFO, g_fUI);
 
-        DlgCtl(h, L"BUTTON", LS(L"恢复选中文件", L"Restore"), WS_TABSTOP | BS_PUSHBUTTON, 16, 388, 130, 32, IDQ_RESTORE, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"恢复并排除", L"Restore + exclude"), WS_TABSTOP | BS_PUSHBUTTON, 156, 388, 130, 32, IDQ_RESTEXCL, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"删除选中文件", L"Delete file"), WS_TABSTOP | BS_PUSHBUTTON, 296, 388, 130, 32, IDQ_DELETE, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"刷新", L"Refresh"), WS_TABSTOP | BS_PUSHBUTTON, 436, 388, 80, 32, IDQ_REFRESH, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"打开隔离区目录", L"Open folder"), WS_TABSTOP | BS_PUSHBUTTON, 526, 388, 140, 32, IDQ_OPEN, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"清空隔离区", L"Clear all"), WS_TABSTOP | BS_PUSHBUTTON, 676, 388, 100, 32, IDQ_CLEAR, g_fUI);
-        DlgCtl(h, L"BUTTON", LS(L"关闭", L"Close"), WS_TABSTOP | BS_DEFPUSHBUTTON, 794, 388, 90, 32, IDQ_CLOSE, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"恢复选中文件", L"Restore"), WS_TABSTOP | BS_PUSHBUTTON, 16, 318, 130, 32, IDQ_RESTORE, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"恢复并排除", L"Restore + exclude"), WS_TABSTOP | BS_PUSHBUTTON, 156, 318, 130, 32, IDQ_RESTEXCL, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"删除选中文件", L"Delete file"), WS_TABSTOP | BS_PUSHBUTTON, 296, 318, 130, 32, IDQ_DELETE, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"刷新", L"Refresh"), WS_TABSTOP | BS_PUSHBUTTON, 436, 318, 80, 32, IDQ_REFRESH, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"打开隔离区目录", L"Open folder"), WS_TABSTOP | BS_PUSHBUTTON, 526, 318, 140, 32, IDQ_OPEN, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"清空隔离区", L"Clear all"), WS_TABSTOP | BS_PUSHBUTTON, 676, 318, 100, 32, IDQ_CLEAR, g_fUI);
+        DlgCtl(h, L"BUTTON", LS(L"关闭", L"Close"), WS_TABSTOP | BS_PUSHBUTTON, 814, 318, 90, 32, IDQ_CLOSE, g_fUI);
+
+        SkinBtnKind(GetDlgItem(h, IDQ_RESTORE), SKIN_BTN_PRIMARY);
+        SkinBtnKind(GetDlgItem(h, IDQ_DELETE), SKIN_BTN_DANGER);
+        SkinBtnKind(GetDlgItem(h, IDQ_CLEAR), SKIN_BTN_DANGER);
+        SetPropW(h, L"CgDefBtn", (HANDLE)GetDlgItem(h, IDQ_CLOSE));
 
         return 0;
+    }
+
+    case WM_NOTIFY:
+    {
+        LPNMHDR nh = (LPNMHDR)lp;
+        if (nh && nh->code == NM_CUSTOMDRAW)
+        {
+            HWND par = GetParent(nh->hwndFrom);
+            wchar_t pc[40];
+            pc[0] = 0;
+            if (par) GetClassNameW(par, pc, 40);
+            if (lstrcmpiW(pc, L"SysListView32") == 0)
+                return SkinListCustomDraw(lp);
+        }
+        break;
     }
 
     case WM_COMMAND:
@@ -2562,19 +2985,26 @@ void ShowQuarantineDialog(HWND owner)
     WNDCLASSEXW wc;
     ZeroMemory(&wc, sizeof(wc));
     wc.cbSize = sizeof(wc);
+    wc.style = CS_DROPSHADOW;
     wc.lpfnWndProc = QuarProc;
     wc.hInstance = g_hInst;
     wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
-    wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+    wc.hbrBackground = NULL;
     wc.lpszClassName = L"ClamAVGuardQuarantine";
     RegisterClassExW(&wc);
 
     EnsureDirW(g_cfg.quarantineDir);
+    /* 8.2.2：内容下移 66px，列表压到 270 高，窗口不再占满屏幕 */
+    s_offX = 0;
+    s_offY = 66;
     HWND h = CreateWindowExW(WS_EX_DLGMODALFRAME, L"ClamAVGuardQuarantine", LS(L"隔离区", L"Quarantine"),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU, 0, 0, S(900), S(470), owner, NULL, g_hInst, NULL);
+        WS_POPUP | WS_CLIPCHILDREN, 0, 0, S(920), S(470), owner, NULL, g_hInst, NULL);
+    s_offX = 0;
+    s_offY = 0;
     if (!h) return;
 
-    CenterDialog(h, owner, 900, 470);
+    CenterDialog(h, owner, 920, 470);
+    SkinRoundWindow(h, S(920), S(470), S(10));
     ShowWindow(h, SW_SHOW);
     QuarReload();
     RunModal(h, owner);

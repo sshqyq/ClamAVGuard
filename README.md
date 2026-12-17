@@ -1,4 +1,4 @@
-# ClamAV Guard 8.2.4
+# ClamAV Guard 8.2.5
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Platform](https://img.shields.io/badge/platform-Windows%207%2B-blue.svg)](#系统要求)
@@ -157,7 +157,7 @@
 
 ## 系统要求
 
-- Windows 7 及以上（同时提供 32 位与 64 位两个 exe，任选其一运行；两者版本同为 8.2.4，共享同一单实例）
+- Windows 7 及以上（同时提供 32 位与 64 位两个 exe，任选其一运行；两者版本同为 8.2.5，共享同一单实例）
 - ClamAV for Windows 的引擎文件与病毒库：可以放在程序目录 `engine\`（推荐，7.0 起由引擎管理器安装切换），也可以指向任意已安装的 ClamAV 目录（需要 `clamscan.exe`、`freshclam.exe` 与 `database\`；开启实时防护还需要同目录下的 `clamd.exe`）
 - 无需 .NET Framework、无 VC 运行库依赖
 

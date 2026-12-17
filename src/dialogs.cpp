@@ -442,6 +442,11 @@ static void RunModal(HWND hDlg, HWND owner)
         return;
     }
     EnableWindow(owner, FALSE);
+    /* 8.2.5：模态窗口要自己抢到前台与激活。以前只 ShowWindow + SetFocus，
+       进程前台权还在主窗体身上，弹窗只是"画在前面"，键盘和第一次点击
+       都还给主窗体 —— 用户看到的就是"弹出设置后主窗体还是焦点"。 */
+    SetForegroundWindow(hDlg);
+    SetActiveWindow(hDlg);
     MSG msg;
     while (IsWindow(hDlg) && GetMessageW(&msg, NULL, 0, 0) > 0)
     {
@@ -550,6 +555,22 @@ static HWND PCtl(int page, HWND parent, const wchar_t* cls, const wchar_t* text,
     return c;
 }
 
+/* 8.2.5：设置窗句柄，供切页后统一请子控件重画用 */
+static HWND g_setWnd = NULL;
+static HWND g_confWnd = NULL;
+static HWND g_mgrWnd = NULL;
+
+/* 切页后把整页子控件真正重画一遍。
+   ShowWindow + InvalidateRect 只是"挂个待重画"，碰上父窗口的贴图正好排在
+   这条 WM_PAINT 前面，子控件就被白底盖住，要等鼠标移进去才现出来。
+   RDW_ALLCHILDREN | RDW_UPDATENOW 是同步把每个子窗口都画掉，不再留给消息队列。 */
+static void PageRepaintAll(HWND h)
+{
+    if (!h || !IsWindow(h)) return;
+    RedrawWindow(h, NULL, NULL,
+                 RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+}
+
 static void SettingsShowPage(int page)
 {
     if (page < 0 || page >= SET_PAGES) return;
@@ -565,6 +586,16 @@ static void SettingsShowPage(int page)
             if (show) InvalidateRect(g_pgCtl[p][i], NULL, TRUE);
         }
     }
+    /* 8.2.5：排除文件页的列表框压到最上层。
+       这一页开头有个"分组框"（实为铺白底的 STATIC），它比列表框先建、却排在
+       z 序前面，某些机器上会整块盖住列表框，看上去就是"这一页只有一个空白框"。 */
+    if (page == 4 && g_setWnd)
+    {
+        HWND lb = GetDlgItem(g_setWnd, IDS_EXLIST);
+        if (lb) SetWindowPos(lb, HWND_TOP, 0, 0, 0, 0,
+                             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    PageRepaintAll(g_setWnd);
 }
 
 static void SettingsRow(int page, HWND h, const wchar_t* label, int y, int idEdit, int idBrowse, HWND* outEdit)
@@ -733,6 +764,7 @@ static void MgrShowPage(int page)
             if (show) InvalidateRect(g_mgrPg[p][i], NULL, TRUE);
         }
     }
+    PageRepaintAll(g_mgrWnd);
 }
 
 /* 顶部状态卡：只读缓存，不启动任何进程，打开窗口是即时的 */
@@ -1235,6 +1267,7 @@ static LRESULT CALLBACK MgrProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
     {
         g_mgr = h;
+        g_mgrWnd = h;
         for (int p = 0; p < MGR_PAGES; p++) g_mgrPg[p].clear();
         g_mgrPgCur = 0;
         g_mgrL1 = g_mgrL2 = g_mgrL3 = g_mgrWarn = g_mgrInfo = NULL;
@@ -1653,6 +1686,7 @@ static LRESULT CALLBACK SettingsProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
     {
         SetUi* u = g_su;
+        g_setWnd = h;
         int W = 660;
         for (int p = 0; p < SET_PAGES; p++) g_pgCtl[p].clear();
         g_pgCur = 0;
@@ -2487,8 +2521,10 @@ static void ConfBuildPages(ConfUi* u, HWND h)
         if (u->n1 < 48) u->p1[u->n1++] = c;
     }
 
-    /* 第 1 页的内容框缩短一点，给“关闭”留位置（宽度必须显式给，否则会被设成 0 而看不见） */
-    if (u->text) SetWindowPos(u->text, NULL, 0, 0, S(780 - 32), S(236), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    /* 第 1 页的内容框缩短一点，给“关闭”留位置（宽度必须显式给，否则会被设成 0 而看不见）
+       8.2.5：宽度从 780-32 收到 780-44，右侧不再压在白色卡片边缘上
+       （原来文本框的竖滚动条正好贴着卡片右边，看起来像"内容溢出到卡片外面"） */
+    if (u->text) SetWindowPos(u->text, NULL, 0, 0, S(780 - 44), S(236), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
 static void ConfShowPage(ConfUi* u, int page)
@@ -2505,6 +2541,7 @@ static void ConfShowPage(ConfUi* u, int page)
         ShowWindow(u->p2[i], page == 1 ? SW_SHOW : SW_HIDE);
         if (page == 1) InvalidateRect(u->p2[i], NULL, TRUE);
     }
+    PageRepaintAll(g_confWnd);
 }
 
 static void ConfTabNames(const wchar_t* out[2])
@@ -2533,6 +2570,7 @@ static LRESULT CALLBACK ConfProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     case WM_CREATE:
     {
         ConfUi* u = g_cu;
+        g_confWnd = h;
         int W = 780;
         u->dlg = h;
         u->page = 0;
@@ -2540,9 +2578,12 @@ static LRESULT CALLBACK ConfProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         /* 8.2.2：页签改为 ConfDeco 自绘，原先压在提示行上的原生 Tab 去掉了 */
         DlgCtl(h, L"STATIC", LS(L"修改下表后点击“应用表单到文本”，确认下方配置内容无误再“保存配置”。",
                                  L"Edit the fields, click \"Apply form to text\", then check the text and click \"Save config\"."),
-               SS_LEFT, 16, 10, W - 32, 20, -1, g_fUI);
+               SS_LEFT, 20, 10, W - 40, 20, -1, g_fUI);
 
-        DlgCtl(h, L"BUTTON", LS(L" 常用参数 ", L" Common settings "), BS_GROUPBOX, 10, 34, W - 20, 292, -1, g_fUI);
+        /* 8.2.5：这个"常用参数"分组框会降级成 STATIC 铺底色，原来给的是 10..W-10，
+           比白色卡片（14..W-14）还宽，右侧就露出一条压在卡片圆角外面的色块。
+           往里收 10px，和卡片留出余量。 */
+        DlgCtl(h, L"BUTTON", LS(L" 常用参数 ", L" Common settings "), BS_GROUPBOX, 20, 34, W - 40, 292, -1, g_fUI);
 
         DlgCtl(h, L"STATIC", LS(L"病毒库目录", L"Database"), SS_LEFT, 22, 62, 92, 20, -1, g_fUI);
         u->db = DlgCtl(h, L"EDIT", L"", WS_BORDER | ES_AUTOHSCROLL, 116, 58, 540, 24, IDF_DB, g_fUI);

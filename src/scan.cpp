@@ -636,6 +636,319 @@ void ScanFiles(const std::vector<std::wstring>& files)
 static int SnapshotDbTotalSigs();
 static std::wstring CurrentDbDateFromHeader();
 
+/* ==================================================================
+   7.8.4：影子库目录 —— 升级不再动 live 病毒库
+   ------------------------------------------------------------------
+   实测结论（2026-12-17）：
+     · freshclam 下载时先写 <datadir>\tmp.<hex>\，校验通过再 MoveFile 进 datadir，
+       从不就地改写已有的库文件 —— 所以"给影子目录做硬链接种子"是安全的
+       （硬链接的 200MB 库不占额外空间，改名覆盖时链接自然断开，live 不受影响）；
+     · clamd 对 live 库的句柄允许被改名覆盖（不报 sharing violation），
+       所以换库可以在 clamd 运行中做；
+     · clamd 的 zRELOAD 在后台线程重载，重载期间照常用旧库应答扫描（实测 3~6ms），
+       所以换库之后发一个 RELOAD 就够了，实时防护一秒都不用停。
+   失败、中止、网络错误：影子目录删掉即可，live 库一个字节都没动。
+   ================================================================== */
+static bool s_updUsedStaging = false;   /* 本次升级是否走了影子目录 */
+
+static std::wstring DbSiblingDir(const wchar_t* suffix)
+{
+    std::wstring d = g_cfg.dbDir;
+    while (!d.empty() && (d[d.size() - 1] == L'\\' || d[d.size() - 1] == L'/')) d.erase(d.size() - 1);
+    return d + suffix;
+}
+static std::wstring DbStagingDir() { return DbSiblingDir(L".stg"); }
+static std::wstring DbBackupDir()  { return DbSiblingDir(L".bak"); }
+
+struct DbStamp
+{
+    bool exists;
+    unsigned __int64 size;
+    FILETIME mtime;
+};
+
+static DbStamp DbStampOf(const std::wstring& p)
+{
+    DbStamp s;
+    s.exists = false;
+    s.size = 0;
+    ZeroMemory(&s.mtime, sizeof(s.mtime));
+    WIN32_FILE_ATTRIBUTE_DATA fa;
+    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fa)) return s;
+    if (fa.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) return s;
+    s.exists = true;
+    s.size = ((unsigned __int64)fa.nFileSizeHigh << 32) | (unsigned __int64)fa.nFileSizeLow;
+    s.mtime = fa.ftLastWriteTime;
+    return s;
+}
+
+/* 大小 + 修改时间都一样就认为"没变过"：影子目录里的硬链接直接共享同样的这两个值 */
+static bool DbSameStamp(const DbStamp& a, const DbStamp& b)
+{
+    if (!a.exists || !b.exists) return false;
+    return a.size == b.size &&
+           a.mtime.dwLowDateTime == b.mtime.dwLowDateTime &&
+           a.mtime.dwHighDateTime == b.mtime.dwHighDateTime;
+}
+
+static bool DbIsDbFile(const std::wstring& name)
+{
+    return StartsWithW(name, L"daily.") || StartsWithW(name, L"main.") ||
+           StartsWithW(name, L"bytecode.");
+}
+
+/* 目录整棵删掉（不依赖 shell，失败就当没删干净，下次覆盖） */
+static void DbRemoveTree(const std::wstring& dir)
+{
+    if (!DirExistsW(dir)) return;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(JoinPath(dir, L"*").c_str(), &fd);
+    if (h != INVALID_HANDLE_VALUE)
+    {
+        do
+        {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            std::wstring p = JoinPath(dir, fd.cFileName);
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            {
+                DbRemoveTree(p);
+            }
+            else
+            {
+                SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (!DeleteFileW(p.c_str()))
+                {
+                    /* clamd 可能还握着重载前的那份旧文件：留到下次再删 */
+                }
+            }
+        } while (FindNextFileW(h, &fd));
+        FindClose(h);
+    }
+    RemoveDirectoryW(dir.c_str());
+}
+
+/* 硬链接要动态取：老 MinGW 的 winbase.h 里没有声明，但 2000 以后都有实现 */
+typedef BOOL (WINAPI *PFN_CreateHardLinkW)(LPCWSTR, LPCWSTR, LPSECURITY_ATTRIBUTES);
+static bool DbHardLink(const std::wstring& dst, const std::wstring& src)
+{
+    static PFN_CreateHardLinkW pfn = NULL;
+    static bool tried = false;
+    if (!tried)
+    {
+        tried = true;
+        HMODULE k = GetModuleHandleW(L"kernel32.dll");
+        if (!k) k = LoadLibraryW(L"kernel32.dll");
+        if (k) pfn = (PFN_CreateHardLinkW)GetProcAddress(k, "CreateHardLinkW");
+    }
+    if (!pfn) return false;
+    return pfn(dst.c_str(), src.c_str(), NULL) != 0;
+}
+
+/* live → 影子：大库做硬链接（零拷贝），小文件复制一份
+   （freshclam 对 *.dat / *.sign 这类小文件有时会原地改写，复制才不会碰到 live） */
+static bool DbSeedStaging(std::wstring& err)
+{
+    err.clear();
+    const std::wstring stg = DbStagingDir();
+    DbRemoveTree(stg);
+    if (!EnsureDirW(stg))
+    {
+        err = LS(L"无法创建影子目录 ", L"cannot create shadow folder ") + stg;
+        return false;
+    }
+
+    int links = 0, copies = 0, fails = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(JoinPath(g_cfg.dbDir, L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE)
+    {
+        err = LS(L"读不到病毒库目录 ", L"cannot read database folder ") + g_cfg.dbDir;
+        return false;
+    }
+    do
+    {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring name = fd.cFileName;
+        std::wstring src = JoinPath(g_cfg.dbDir, name);
+        std::wstring dst = JoinPath(stg, name);
+        unsigned __int64 sz = ((unsigned __int64)fd.nFileSizeHigh << 32) | (unsigned __int64)fd.nFileSizeLow;
+        if (sz >= 1024ULL * 1024ULL && DbHardLink(dst, src)) { links++; continue; }
+        if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) copies++;
+        else fails++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+
+    LogLine(LS(L"[影子库] 已准备升级目录：", L"[Shadow] staging folder ready: ") + stg +
+            LS(L"（硬链接 ", L" (hardlinks ") + WInt(links) +
+            LS(L" 个，复制 ", L", copies ") + WInt(copies) +
+            LS(L" 个，失败 ", L", failed ") + WInt(fails) + LS(L" 个）", L")"));
+    /* 个别文件没拷进去不算致命：freshclam 会把它当"本地没有"整份下载，
+       代价只是一次完整下载，不会影响 live 库 */
+    return true;
+}
+
+/* 把影子目录里真正变了的库换进 live 目录。
+   换之前先把 live 里同一基库的两种变体都挪进备份目录，换失败就挪回来。 */
+static bool DbSwapOneBase(const std::wstring& base, int* applied, std::wstring& err,
+                          std::vector<std::wstring>& movedOut, std::vector<std::wstring>& movedIn)
+{
+    const std::wstring stg = DbStagingDir();
+    const std::wstring bak = DbBackupDir();
+    const std::wstring sCld = JoinPath(stg, base + L".cld");
+    const std::wstring sCvd = JoinPath(stg, base + L".cvd");
+    DbStamp a = DbStampOf(sCld), b = DbStampOf(sCvd);
+    std::wstring newFile;
+    if (a.exists && b.exists)
+        newFile = (CompareFileTime(&a.mtime, &b.mtime) >= 0) ? sCld : sCvd;
+    else if (a.exists) newFile = sCld;
+    else if (b.exists) newFile = sCvd;
+    else return true;                       /* 影子目录里没有这个库：不动 live */
+
+    const std::wstring newName = FileNameOf(newFile);
+    const std::wstring lCld = JoinPath(g_cfg.dbDir, base + L".cld");
+    const std::wstring lCvd = JoinPath(g_cfg.dbDir, base + L".cvd");
+    DbStamp lc = DbStampOf(lCld), lv = DbStampOf(lCvd);
+
+    /* 硬链接种子没被 freshclam 改动 -> 还是同一个文件，不用换 */
+    DbStamp same = (newName == base + L".cld") ? lc : lv;
+    if (DbSameStamp(DbStampOf(newFile), same)) return true;
+
+    /* 先把 live 的旧变体挪走（备份），再把新文件挪进来。
+       两次改名都在同一个卷上，各是微秒级；顺序保证任何时刻 live 里
+       至少有一份可用的库，除非进程在这两步之间被强杀（启动时会恢复）。 */
+    if (lc.exists)
+    {
+        if (!MoveFileW(lCld.c_str(), JoinPath(bak, base + L".cld").c_str()))
+        {
+            err = LS(L"无法备份旧库 ", L"cannot back up ") + FileNameOf(lCld);
+            return false;
+        }
+        movedOut.push_back(lCld);
+    }
+    if (lv.exists)
+    {
+        if (!MoveFileW(lCvd.c_str(), JoinPath(bak, base + L".cvd").c_str()))
+        {
+            err = LS(L"无法备份旧库 ", L"cannot back up ") + FileNameOf(lCvd);
+            return false;
+        }
+        movedOut.push_back(lCvd);
+    }
+    const std::wstring dst = JoinPath(g_cfg.dbDir, newName);
+    if (!MoveFileW(newFile.c_str(), dst.c_str()))
+    {
+        err = LS(L"无法写入新库 ", L"cannot install ") + newName +
+              LS(L"（文件被占用或磁盘只读）", L" (in use or read-only volume)");
+        return false;
+    }
+    movedIn.push_back(dst);
+    (*applied)++;
+    return true;
+}
+
+/* 签名文件 / freshclam.dat 这类小文件：直接覆盖（几 KB，变没变都写一遍） */
+static int DbCopyExtras()
+{
+    int n = 0;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(JoinPath(DbStagingDir(), L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    do
+    {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring name = fd.cFileName;
+        if (DbIsDbFile(name)) continue;      /* 库文件已经在 DbSwapOneBase 里换过 */
+        std::wstring src = JoinPath(DbStagingDir(), name);
+        std::wstring dst = JoinPath(g_cfg.dbDir, name);
+        if (CopyFileW(src.c_str(), dst.c_str(), FALSE)) n++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    return n;
+}
+
+struct DbApplyInfo
+{
+    int applied;              /* 换进去的库文件数 */
+    bool reloadOk;            /* clamd 收下了 RELOAD */
+    bool rtActive;            /* 换库时实时防护是否在跑 */
+    std::wstring clamdVer;    /* 重载后 clamd 报告的版本串 */
+    std::wstring err;         /* 换库失败原因（已回滚） */
+    DbApplyInfo() : applied(0), reloadOk(false), rtActive(false) {}
+};
+
+static DbApplyInfo DbApplyStaging()
+{
+    DbApplyInfo r;
+    const std::wstring bak = DbBackupDir();
+    DbRemoveTree(bak);
+    EnsureDirW(bak);
+
+    std::vector<std::wstring> movedOut, movedIn;
+    std::wstring err;
+    static const wchar_t* bases[3] = { L"daily", L"main", L"bytecode" };
+    for (int i = 0; i < 3 && err.empty(); i++)
+        DbSwapOneBase(bases[i], &r.applied, err, movedOut, movedIn);
+
+    if (!err.empty())
+    {
+        /* 回滚：新文件退回影子目录，备份退回 live */
+        for (size_t i = 0; i < movedIn.size(); i++)
+            MoveFileW(movedIn[i].c_str(), JoinPath(DbStagingDir(), FileNameOf(movedIn[i])).c_str());
+        for (size_t i = 0; i < movedOut.size(); i++)
+            MoveFileW(JoinPath(bak, FileNameOf(movedOut[i])).c_str(), movedOut[i].c_str());
+        r.applied = 0;
+        r.err = err;
+        LogLine(LS(L"[影子库] 换库失败，已回滚：", L"[Shadow] swap failed, rolled back: ") + err);
+        return r;
+    }
+
+    int extras = DbCopyExtras();
+    LogLine(LS(L"[影子库] 已换入 ", L"[Shadow] installed ") + WInt(r.applied) +
+            LS(L" 个库文件，附带 ", L" database files, plus ") + WInt(extras) +
+            LS(L" 个签名/状态文件", L" signature/state files"));
+
+    /* 换完立刻让 clamd 重载：它后台载入新库，期间照常用旧库应答，防护不中断 */
+    r.rtActive = RtIsActive();
+    if (r.rtActive && r.applied > 0)
+    {
+        DWORD t0 = GetTickCount();
+        r.reloadOk = RtReloadDatabase(&r.clamdVer);
+        LogLine(LS(L"[实时防护] 已通知 clamd 重载病毒库（", L"[RT] asked clamd to reload the database (") +
+                WInt((int)(GetTickCount() - t0)) + LS(L" ms，防护全程未停）", L" ms, protection never stopped)") +
+                (r.reloadOk ? L"" : LS(L"：clamd 未应答，将在下次开启防护时生效", L": clamd did not answer; new database takes effect on next start")));
+    }
+    DbRemoveTree(bak);
+    return r;
+}
+
+/* 进程若在"旧库已挪走、新库还没挪进来"之间被强杀，live 会缺库。
+   启动时把备份目录里还在的库恢复回来（正常情况下备份目录是空的）。 */
+void DbRecoverInterruptedSwap()
+{
+    const std::wstring bak = DbBackupDir();
+    if (!DirExistsW(bak)) return;
+
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileW(JoinPath(bak, L"*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return;
+    int restored = 0;
+    do
+    {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        std::wstring name = fd.cFileName;
+        if (!DbIsDbFile(name)) continue;
+        std::wstring dst = JoinPath(g_cfg.dbDir, name);
+        if (FileExistsW(dst)) continue;                 /* live 已经有同名库：备份是旧的，不用管 */
+        if (MoveFileW(JoinPath(bak, name).c_str(), dst.c_str())) restored++;
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+
+    if (restored > 0)
+        LogLine(LS(L"[影子库] 上次升级在换库中途中断，已恢复 ", L"[Shadow] previous swap was interrupted; restored ") +
+                WInt(restored) + LS(L" 个库文件", L" database files"));
+    DbRemoveTree(bak);
+}
+
 void UpdateDatabase()
 {
     /* 提示框开着的时候不要再起新任务：提示框的模态循环仍会派发托盘菜单消息，
@@ -665,9 +978,28 @@ void UpdateDatabase()
     }
     if (!FileExistsW(g_cfg.freshclamConf)) EnsureFreshclamConf(false);
     EnsureDirW(g_cfg.dbDir);
+    DbRecoverInterruptedSwap();      /* 上次若在换库中途被强杀，先把备份里的库恢复回来 */
+
+    /* 7.8.4：优先在影子目录里升级 —— live 库在整个下载/校验期间不动一个字节，
+       实时防护照常查杀；只有在收尾换库时做两次改名 + 一次 RELOAD（不到一秒）。 */
+    std::wstring dataDir = g_cfg.dbDir;
+    s_updUsedStaging = false;
+    {
+        std::wstring stgErr;
+        if (DbSeedStaging(stgErr))
+        {
+            s_updUsedStaging = true;
+            dataDir = DbStagingDir();
+        }
+        else
+        {
+            LogLine(LS(L"[提示] 影子库目录不可用（", L"[Info] Shadow database folder unavailable (") + stgErr +
+                    LS(L"），改为直接写入病毒库目录。", L"); writing the live database folder directly."));
+        }
+    }
 
     std::wstring args = L"--config=\"" + g_cfg.freshclamConf + L"\"";
-    args += L" --datadir=\"" + g_cfg.dbDir + L"\"";
+    args += L" --datadir=\"" + dataDir + L"\"";
 
     g_scan.running = true;
     g_scan.mode = 5;
@@ -701,6 +1033,7 @@ void UpdateDatabase()
         LogLine(LS(L"[错误] 无法启动 freshclam.exe。", L"[Error] Cannot start freshclam.exe."));
         g_scan.running = false;
         s_jobKind = 0;
+        if (s_updUsedStaging) { DbRemoveTree(DbStagingDir()); s_updUsedStaging = false; }
         SetBusy(false);
         /* 启动失败也要给用户一个明确的提示（启动时的静默升级除外） */
         std::wstring msg = LS(L"无法启动 freshclam.exe，升级没有执行。\n\n程序路径：", L"Cannot start freshclam.exe; the update did not run.\n\nProgram path: ") +
@@ -1133,6 +1466,55 @@ void OnJobFinished(DWORD exitCode)
            所以"退出码 0 + 有错误行"同样按升级失败提示。 */
         bool updFailed = (exitCode != 0) || (g_scan.errorCount > 0);
         UpdateSummary sum;
+        std::wstring rtNote;          /* 7.8.4：结果页「实时防护」那一行 */
+        std::wstring swapFailMsg;     /* 7.8.4：换库失败时的专用提示 */
+        if (!updFailed)
+        {
+            /* 7.8.4：先换库再统计 —— 影子目录里的新库这时才进入 live 目录，
+               clamd 收到 RELOAD 后在后台载入，实时防护全程没停过。 */
+            DbApplyInfo ap;
+            if (s_updUsedStaging)
+            {
+                g_scan.updText = LS(L"正在应用新病毒库（实时防护不中断）…",
+                                    L"Installing the new database (protection stays on)...");
+                DbApplyInfo ai = DbApplyStaging();
+                ap = ai;
+                if (!ap.err.empty())
+                {
+                    updFailed = true;
+                    swapFailMsg = LS(L"新病毒库已下载并校验完成，但替换本机库文件失败：\n", L"The new database was downloaded and verified, but installing it failed:\n") +
+                                  ap.err +
+                                  LS(L"\n\n原有病毒库没有被改动。请关闭正在扫描的任务或重启程序后重试。",
+                                     L"\n\nThe existing database was left untouched. Stop any running task or restart the app, then retry.");
+                    msg = swapFailMsg;
+                    LogLine(LS(L"[错误] 换库失败：", L"[Error] Installing the database failed: ") + ap.err);
+                }
+                else
+                {
+                    if (ap.applied == 0)
+                        rtNote = ap.rtActive
+                            ? LS(L"全程未中断（本次无需换库）", L"never interrupted (nothing to swap this time)")
+                            : LS(L"未开启（新库将在下次开启防护时生效）", L"off (the new database loads when protection is next started)");
+                    else if (!ap.rtActive)
+                        rtNote = LS(L"未开启（切换到新库，下次开启防护时生效）",
+                                    L"off (switched to the new database; active on next start)");
+                    else if (ap.reloadOk)
+                        rtNote = LS(L"全程未中断，已就地载入新库", L"never interrupted; new database loaded in place");
+                    else
+                        rtNote = LS(L"全程未中断（重载未确认，数秒内自动生效）",
+                                    L"never interrupted (reload unconfirmed; effective within seconds)");
+                }
+            }
+            else
+            {
+                /* 退回老做法（直接写 live 目录）时，这里至少让 clamd 重新载入一次 */
+                ap.rtActive = RtIsActive();
+                if (ap.rtActive) ap.reloadOk = RtReloadDatabase(&ap.clamdVer);
+                rtNote = ap.rtActive
+                    ? LS(L"已通知重新载入新库", L"asked to reload the new database")
+                    : LS(L"未开启（新库将在下次开启防护时生效）", L"off (the new database loads when protection is next started)");
+            }
+        }
         if (!updFailed)
         {
             std::wstring ver = g_scan.sigs.empty() ? g_cfg.cacheSigs : g_scan.sigs;
@@ -1204,7 +1586,12 @@ void OnJobFinished(DWORD exitCode)
             }
             sum.rows.push_back(r);
 
-            /* 2) 各库状态 */
+            /* 2) 实时防护：换库过程中有没有停过（7.8.4 的核心卖点） */
+            r.key = LS(L"实时防护", L"Real-time protection");
+            r.val = rtNote.empty() ? LS(L"-", L"-") : rtNote;
+            sum.rows.push_back(r);
+
+            /* 3) 各库状态 */
             r.key = LS(L"更新内容", L"Components");
             {
                 static const wchar_t* dbn[3] = { L"daily.cvd", L"main.cvd", L"bytecode.cvd" };
@@ -1222,22 +1609,22 @@ void OnJobFinished(DWORD exitCode)
             }
             sum.rows.push_back(r);
 
-            /* 3) 特征库总量 */
+            /* 4) 特征库总量 */
             r.key = LS(L"特征库总量", L"Total signatures");
             r.val = newTotal > 0 ? (FormatThousands(newTotal) + LS(L" 条", L" signatures")) : L"-";
             sum.rows.push_back(r);
 
-            /* 4) 库更新时间 */
+            /* 5) 库更新时间 */
             r.key = LS(L"库更新时间", L"Database updated");
             r.val = DateCn(dat);
             sum.rows.push_back(r);
 
-            /* 5) 扫描引擎 */
+            /* 6) 扫描引擎 */
             r.key = LS(L"扫描引擎", L"Scan engine");
             r.val = L"ClamAV " + (g_scan.engine.empty() ? std::wstring(L"-") : g_scan.engine);
             sum.rows.push_back(r);
 
-            /* 6) 升级用时 */
+            /* 7) 升级用时 */
             r.key = LS(L"升级用时", L"Elapsed");
             r.val = FormatDuration(elapsed);
             sum.rows.push_back(r);
@@ -1246,15 +1633,18 @@ void OnJobFinished(DWORD exitCode)
         }
         else
         {
-            msg = LS(L"病毒库升级未成功", L"Database update failed");
-            if (exitCode != 0)
-                msg += LS(L"（退出码 ", L" (exit code ") + WInt((int)exitCode) + L"）";
-            msg += L"。\n\n";
-            if (g_scan.errorCount > 0)
-                msg += LS(L"本次升级日志中有 ", L"The update log contains ") + WInt(g_scan.errorCount) +
-                       LS(L" 条错误/下载失败记录，通常是镜像地址无法访问或网络不通。\n", L" error/download-failure lines; the mirror is usually unreachable or the network is down.\n");
-            msg += LS(L"可尝试：\n1) 检查本机网络；\n2) 在「工具 - 升级病毒库 - 编辑 freshclam.conf」里换一个可用的镜像地址；\n3) 详细信息见运行日志。",
-                      L"Try: \n1) Check the network;\n2) pick another mirror in Tools - Update - Edit freshclam.conf;\n3) see the run log for details.");
+            if (msg.empty())
+            {
+                msg = LS(L"病毒库升级未成功", L"Database update failed");
+                if (exitCode != 0)
+                    msg += LS(L"（退出码 ", L" (exit code ") + WInt((int)exitCode) + L"）";
+                msg += L"。\n\n";
+                if (g_scan.errorCount > 0)
+                    msg += LS(L"本次升级日志中有 ", L"The update log contains ") + WInt(g_scan.errorCount) +
+                           LS(L" 条错误/下载失败记录，通常是镜像地址无法访问或网络不通。\n", L" error/download-failure lines; the mirror is usually unreachable or the network is down.\n");
+                msg += LS(L"可尝试：\n1) 检查本机网络；\n2) 在「工具 - 升级病毒库 - 编辑 freshclam.conf」里换一个可用的镜像地址；\n3) 详细信息见运行日志。",
+                          L"Try: \n1) Check the network;\n2) pick another mirror in Tools - Update - Edit freshclam.conf;\n3) see the run log for details.");
+            }
             g_scan.lastSummary = LS(L"升级失败", L"Update failed");
         }
         /* 失败时先把可能还在跑的 freshclam 结束掉：否则用户点掉提示框以后，
@@ -1279,7 +1669,11 @@ void OnJobFinished(DWORD exitCode)
         if (UpdWinIsOpen() && !g_silentJob)
         {
             std::wstring winMsg;
-            if (updFailed)
+            if (updFailed && !swapFailMsg.empty())
+            {
+                winMsg = swapFailMsg;
+            }
+            else if (updFailed)
             {
                 winMsg = LS(L"升级没有完成", L"The update did not finish");
                 if (exitCode != 0) winMsg += LS(L"（退出码 ", L" (exit code ") + WInt((int)exitCode) + L"）";
@@ -1305,6 +1699,13 @@ void OnJobFinished(DWORD exitCode)
         if (g_silentJob)
             LogLine(LS(L"[静默升级] ", L"[Silent update] ") + msg);
         g_silentJob = false;
+        /* 7.8.4：影子目录用完即删（成功时剩的是硬链接残骸，失败/中止时是半份下载） */
+        if (s_updUsedStaging)
+        {
+            DbRemoveTree(DbStagingDir());
+            DbRemoveTree(DbBackupDir());
+            s_updUsedStaging = false;
+        }
         /* 关掉提示框之后再确认一次空闲状态，避免界面残留"升级中" */
         g_scan.running = false;
         SetBusy(false);

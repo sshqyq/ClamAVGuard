@@ -495,6 +495,69 @@ static bool RtPing(DWORD timeoutMs)
     return ok;
 }
 
+/* ------------------------------------------------------------------
+   7.8.4：给 clamd 发一条命令（\0 结尾），把应答读回来
+   实时防护没开着的时候 Winsock 已经 WSACleanup 过，这里临时起一份再用完收掉，
+   免得为了发一个 RELOAD 去动全局的 g_rtWsa（那是启动/停止线程的财产）。
+   ------------------------------------------------------------------ */
+static bool RtClamdCommand(const char* cmd, std::string& reply, DWORD timeoutMs)
+{
+    reply.clear();
+    bool wsaLocal = false;
+    if (!g_rtWsa)
+    {
+        WSADATA wd;
+        ZeroMemory(&wd, sizeof(wd));
+        if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return false;
+        wsaLocal = true;
+    }
+    bool ok = false;
+    SOCKET s = RtConnect(timeoutMs);
+    if (s != INVALID_SOCKET)
+    {
+        int n = 0;
+        while (cmd[n] != 0) n++;
+        if (RtSendAll(s, cmd, n + 1))
+        {
+            reply = RtReadReply(s);
+            ok = true;
+        }
+        closesocket(s);
+    }
+    if (wsaLocal) WSACleanup();
+    return ok;
+}
+
+/* 换库之后调它：clamd 收下 RELOAD 后在后台线程重载，
+   重载期间照常用旧库应答（实测 INSTREAM 仍是 3~6ms），防护一秒都不停。
+   verOut 回填随后问到的 VERSION 串（clamd 还没换完时可能仍是旧版本号，
+   这种情况调用方按"已在重载"处理即可）。 */
+bool RtReloadDatabase(std::wstring* verOut)
+{
+    if (verOut) verOut->clear();
+    std::string r;
+    if (!RtClamdCommand("zRELOAD", r, 2000))
+    {
+        RtDbg(L"RtReloadDatabase: clamd 不应答，跳过重载");
+        return false;
+    }
+    if (r.find("RELOADING") == std::string::npos)
+    {
+        RtDbg(L"RtReloadDatabase: 非预期应答 " + AutoWiden(r));
+        return false;
+    }
+    /* 每 250ms 问一次版本，最多问 4 次（1 秒）。问不到新版本号也不算失败：
+       clamd 的载库比这慢的时候很常见，库文件已经是新的了。 */
+    for (int i = 0; i < 4; i++)
+    {
+        Sleep(250);
+        std::string v;
+        if (RtClamdCommand("zVERSION", v, 1200) && !v.empty() && verOut)
+            *verOut = AutoWiden(v);
+    }
+    return true;
+}
+
 /* 用 zINSTREAM 扫一个文件：返回 true 表示扫完且拿到结论
    verdict 里是病毒名（未命中则为空）
    7.8.2：

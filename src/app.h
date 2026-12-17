@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 7.8.3  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 7.8.3  -  Antivirus Frontend"
-#define APP_VER     L"7.8.3"
+#define APP_TITLE   L"ClamAV Guard 7.8.4  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 7.8.4  -  Antivirus Frontend"
+#define APP_VER     L"7.8.4"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -615,6 +615,13 @@ void RtDefaultDirs(std::vector<std::wstring>& v);
 /* 7.6.7：把实时防护要用的配置拷进只读快照。只在 UI 线程调用
    （设置保存后、请求启动防护前），工作线程只读快照，不再碰 g_cfg。 */
 void RtRefreshCfg();
+/* 7.8.4：让常驻的 clamd 就地重载病毒库（zRELOAD）。
+   clamd 在后台线程里载入新库，期间照常用旧库应答扫描请求，
+   所以换库不需要停防护。返回 false 表示 clamd 不在/不接受重载。 */
+bool RtReloadDatabase(std::wstring* verOut);
+/* 7.8.4：升级在影子目录里做，换库是"改名"，进程若在两次改名之间被强杀，
+   下次启动用它把备份目录里的库恢复回来（不做就等于没有病毒库）。 */
+void DbRecoverInterruptedSwap();
 
 /* ---------------- dialogs.cpp ---------------- */
 void ShowSettingsDialog(HWND owner);

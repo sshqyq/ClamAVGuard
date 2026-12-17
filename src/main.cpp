@@ -4622,7 +4622,7 @@ static std::wstring UwStageLabel(int i)
     if (i == 1) return LS(L"检查 / 下载 daily 病毒库", L"Check / download the daily database");
     if (i == 2) return LS(L"检查 / 下载 main 病毒库", L"Check / download the main database");
     if (i == 3) return LS(L"检查 / 下载 bytecode 库", L"Check / download the bytecode database");
-    return LS(L"校验并启用新病毒库", L"Verify and activate the new database");
+    return LS(L"校验并启用新病毒库（实时防护不中断）", L"Verify and activate the new database (no protection gap)");
 }
 
 static int UwHeight()   /* 窗口客户区高度：运行期矮一些，出结果后加高放摘要 */
@@ -4887,8 +4887,8 @@ static void UwPaint(HDC hdc, const RECT& rc)
             tr.left = x0; tr.right = xr; tr.top = yPanel + S(72); tr.bottom = yPanel + S(96);
             std::wstring hint = g_uwAborting
                 ? LS(L"正在中止升级，等待 freshclam 退出…", L"Aborting; waiting for freshclam to exit...")
-                : LS(L"升级期间查杀功能暂不可用；需要中断请点右下角「中止升级」。",
-                     L"Scanning is unavailable during the update. Use \"Abort update\" to stop it.");
+                : LS(L"升级期间实时防护照常工作（下载在影子目录，换库时不停防护）；手动查杀暂不可用。",
+                     L"Real-time protection keeps running during the update (downloads go to a shadow folder). Manual scans are paused.");
             DrawTextW(hdc, hint.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(hdc, of);
         }
@@ -7993,6 +7993,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
     CoInitialize(NULL);
     InitKillJob();          /* 子进程守护：本进程一退出，clamscan/freshclam/clamd 一起收掉 */
     LoadSettings();
+    DbRecoverInterruptedSwap();   /* 7.8.4：上次升级若在换库中途被强杀，先把库恢复回来 */
     InitCrashHandler();     /* 7.6.7：崩溃时落 minidump（logs\crash-*.dmp） */
     CheckLastCrash();       /* 7.6.7：上次崩过就在日志里明确记一行 */
     RtRefreshCfg();         /* 7.6.7：先建好实时防护的只读配置快照，再让任何线程碰防护 */

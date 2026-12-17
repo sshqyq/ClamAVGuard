@@ -32,9 +32,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 8.2.3  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 8.2.3  -  Antivirus Frontend"
-#define APP_VER     L"8.2.3"
+#define APP_TITLE   L"ClamAV Guard 8.2.4  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 8.2.4  -  Antivirus Frontend"
+#define APP_VER     L"8.2.4"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -364,7 +364,7 @@ extern HFONT g_fBig;
 extern HFONT g_fMono;
 
 /* ==================================================================
-   8.2.3 skinui.cpp：设置 / 引擎管理 / 升级配置 / 隔离区 / 引擎进度
+   8.2.4 skinui.cpp：设置 / 引擎管理 / 升级配置 / 隔离区 / 引擎进度
    这五个窗口原来是系统标题栏 + COLOR_BTNFACE + 原生控件的"系统对话框"，
    和主界面、扫描窗、升级窗的蓝色皮肤完全两个风格。
    这里把公共的画法抽出来：渐变、圆角面板、标题条、按钮、输入框边框、

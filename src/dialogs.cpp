@@ -132,7 +132,10 @@ static RECT R4(int l, int t, int r, int b)
    GWLP_USERDATA 存旧过程，转发时走 CallWindowProcW。 */
 static LRESULT CALLBACK SkinBtnSub(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 {
-    WNDPROC old = (WNDPROC)GetWindowLongW(h, GWLP_USERDATA);
+    /* 8.2.4：这里原来用 GetWindowLongW 取旧过程。它在 64 位下只返回 32 位 LONG，
+       指针被截断后再 CallWindowProcW 就是跳到野地址 —— 64 位版一打开任何换皮窗口
+       （选项设置/隔离区/引擎管理器/升级配置）就 0xC000041D 崩掉。必须用 *Ptr 版本。 */
+    WNDPROC old = (WNDPROC)(INT_PTR)GetWindowLongPtrW(h, GWLP_USERDATA);
     switch (msg)
     {
     case WM_MOUSEMOVE:

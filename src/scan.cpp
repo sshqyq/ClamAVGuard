@@ -690,6 +690,11 @@ void UpdateDatabase()
     LogBeginSession(LS(L"升级病毒库", L"Update database"));
     LogLine(LS(L"==== 开始升级病毒库 ====", L"==== Database update started ===="));
     LogLine(LS(L"参数：", L"Arguments: ") + args);
+
+    /* 7.8.3：手动升级开一个独立窗口（阶段打勾 / 打叉 + 中止按钮）。
+       自动后台升级（启动 / 定时检查）不开窗，行为与 7.8.2 完全一致。 */
+    bool uwOpen = (!g_silentJob) ? UpdWinCreate(g_hUi) : false;
+
     SetBusy(true);
     if (!StartJob(g_cfg.freshclamPath, args))
     {
@@ -702,15 +707,32 @@ void UpdateDatabase()
                            g_cfg.freshclamPath +
                            LS(L"\n\n请检查文件是否存在、是否有执行权限，或到「工具 - 选项」里重新指定 ClamAV 路径。", L"\n\nCheck that the file exists and is executable, or set the ClamAV path again in Tools - Options.");
         if (!g_silentJob)
-            ShowNotice(g_hUi, LS(L"病毒库升级未启动", L"Database update not started"), msg, true);
+        {
+            if (uwOpen)
+            {
+                /* 升级窗口已经开着：把失败写在窗口里（第一个阶段就红叉），不再叠一个提示框 */
+                UpdateSummary none;
+                UpdWinFinish(false, none, LS(L"无法启动 freshclam.exe，升级没有执行。\n\n请检查文件是否存在、是否有执行权限，或在「工具 → 选项设置」里重新指定 ClamAV 路径。",
+                                            L"Cannot start freshclam.exe; the update did not run.\n\nCheck the file and permissions, or set the ClamAV path in Tools - Options."));
+                UpdWinRun();
+            }
+            else
+                ShowNotice(g_hUi, LS(L"病毒库升级未启动", L"Database update not started"), msg, true);
+        }
         else
             LogLine(LS(L"[静默升级] 无法启动 freshclam.exe，已跳过。", L"[Silent update] Cannot start freshclam.exe; skipped."));
         g_silentJob = false;
+        return;
     }
+    /* 升级已在跑：窗口进入自己的消息循环，直到用户点「关闭」。
+       任务结束时 OnJobFinished 会把各阶段定格（成功全勾 / 失败红叉），不会关窗。 */
+    if (uwOpen) UpdWinRun();
 }
 
 void StopScan()
 {
+    /* 7.8.3：升级的中止只走升级窗口里的按钮，主界面的停止/ Esc 一律不动升级 */
+    if (g_scan.running && g_scan.mode == 5) return;
     if (!JobRunning()) return;
     s_chainAfterMem = false;   /* 用户主动停止：全面查杀不要再自动接全盘 */
     LogLine(LS(L"[用户操作] 正在停止任务……", L"[User] Stopping the task..."));
@@ -766,7 +788,7 @@ static void UpdProgressSet(int stage, int innerPct, int full, const std::wstring
     g_scan.updText = text;
     g_scan.updTick = GetTickCount();
     if (changed && g_scan.running && g_scan.mode == 5 && !g_silentJob)
-        RefreshUpdateProgressUi();
+        UpdWinRefresh();      /* 7.8.3：进度画在独立的升级窗口里，主界面不再跟着刷 */
 }
 
 /* 升级输出里出现 daily / main / bytecode 三个库名之一时，给出阶段号 */
@@ -1242,7 +1264,9 @@ void OnJobFinished(DWORD exitCode)
             StopJob();
             LogLine(LS(L"[提示] 升级已失败，已终止仍在运行的 freshclam.exe。", L"[Info] Update failed; the running freshclam.exe was terminated."));
         }
-        /* 7.6.8：收尾进度条——成功推到 100% 显示「升级完成」，失败也停在 100% 但标红 */
+        /* 7.6.8：收尾进度条——成功推到 100% 显示「升级完成」，失败也停在 100% 但标红
+           7.8.3：主界面不再画进度条，这里只更新状态值供窗口取用 */
+        int stopStage = g_scan.updStage;   /* 7.8.3：记下真实停在哪一阶段，窗口用它标叉 */
         g_scan.updPct = 100;
         g_scan.updStage = 4;
         g_scan.updText = updFailed ? LS(L"升级失败", L"Update failed")
@@ -1250,12 +1274,34 @@ void OnJobFinished(DWORD exitCode)
         g_scan.updTick = GetTickCount();
         SetUpdateBarFailed(updFailed);
         RefreshUpdateProgressUi();
-        /* 失败一律弹框：启动时的静默升级失败也要让人知道，
-           否则用户会觉得"点了没反应"；成功时弹结构化升级总结确认页 */
-        if (updFailed)
-            ShowNotice(g_hUi, LS(L"病毒库升级未完成", L"Database update incomplete"), msg, true);
+        /* 7.8.3：手动升级开着自己的窗口时，把结果定格在窗口里（勾/叉 + 关键数字），不再叠提示框；
+           自动后台升级（没开窗）保持原来的行为：失败弹框，成功静默记日志。 */
+        if (UpdWinIsOpen() && !g_silentJob)
+        {
+            std::wstring winMsg;
+            if (updFailed)
+            {
+                winMsg = LS(L"升级没有完成", L"The update did not finish");
+                if (exitCode != 0) winMsg += LS(L"（退出码 ", L" (exit code ") + WInt((int)exitCode) + L"）";
+                winMsg += LS(L"。\n", L".\n");
+                if (g_scan.errorCount > 0)
+                    winMsg += LS(L"本次输出里有 ", L"The output contains ") + WInt(g_scan.errorCount) +
+                               LS(L" 条错误 / 下载失败记录，通常是镜像地址不可用或网络不通。\n",
+                                  L" error / download-failure lines; the mirror is usually unreachable or the network is down.\n");
+                winMsg += LS(L"建议：检查网络，或在「更新 → 编辑 freshclam.conf」里换一个镜像；详细记录见今日日志。",
+                             L"Try: check the network, or pick another mirror in Update - Edit freshclam.conf; see today's log for details.");
+            }
+            UpdWinFinish(!updFailed, sum, winMsg, stopStage);
+        }
         else
-            ShowUpdateSummaryNotice(g_hUi, sum);
+        {
+            /* 失败一律弹框：启动时的静默升级失败也要让人知道，
+               否则用户会觉得"点了没反应"；成功时弹结构化升级总结确认页 */
+            if (updFailed)
+                ShowNotice(g_hUi, LS(L"病毒库升级未完成", L"Database update incomplete"), msg, true);
+            else
+                ShowUpdateSummaryNotice(g_hUi, sum);
+        }
         if (g_silentJob)
             LogLine(LS(L"[静默升级] ", L"[Silent update] ") + msg);
         g_silentJob = false;

@@ -32,6 +32,7 @@
 #define TMR_DBG_CONF    16
 #define TMR_DBG_CSV     17
 #define TMR_SUMFLUSH    18
+#define TMR_DBG_UPD     19   /* 调试：CLAMV_UPD_NOW 自动跑一次在线升级 */
 
 /* ---------------- 全局 ---------------- */
 HWND g_hMain = NULL;
@@ -662,13 +663,11 @@ static bool StatusHoldActive()
     return false;
 }
 
-/* 7.6.8：运行中的状态栏第 0 段文字。在线升级时附带当前阶段与百分比，
-   让状态栏与底部进度条说的是同一件事；其余任务保持原来的「运行中 · 已用时 …」。 */
+/* 7.6.8：运行中的状态栏第 0 段文字。
+   7.8.3：升级不再写阶段与百分比（那些搬到独立的升级窗口里了），只留通用运行信息。 */
 static std::wstring RunningStatusLine()
 {
     std::wstring s = std::wstring(LS(L"运行中", L"Working")) + L" · ";
-    if (g_scan.running && g_scan.mode == 5 && !g_silentJob && !g_scan.updText.empty())
-        s += g_scan.updText + L" " + WInt(g_scan.updPct) + L"% · ";
     s += LSW(L"已用时 ", L"Elapsed ") + FormatDuration((GetTickCount() - g_scan.startTick) / 1000);
     return s;
 }
@@ -1008,25 +1007,25 @@ static void UiAnimHold(bool on)
 void SetBusy(bool busy)
 {
     g_stopActive = busy;
+    /* 7.8.3：升级的中止搬到独立的升级窗口里了，主界面的「停止」只管查杀。
+       所以升级期间这个按钮直接置灰，不再变成"停止（中止升级）"。 */
+    bool updBusy = (busy && g_scan.mode == 5);
     int i;
     for (i = 0; i < 5; i++) if (g_hBtn[i]) EnableWindow(g_hBtn[i], !busy);
-    if (g_hBtn[5]) EnableWindow(g_hBtn[5], busy);
-    /* 停止按钮的第二行随任务类型变化：升级病毒库时是"中止升级"，其余是"中止扫描" */
+    if (g_hBtn[5]) EnableWindow(g_hBtn[5], busy && !updBusy);
     if (g_hBtn[5])
     {
-        const wchar_t* stopText = (busy && g_scan.mode == 5)
-            ? LS(L"停止（中止升级）", L"Stop (Abort update)")
-            : LS(L"停止（中止扫描）", L"Stop (Abort scan)");
+        const wchar_t* stopText = LS(L"停止（中止扫描）", L"Stop (Abort scan)");
         SetWindowTextW(g_hBtn[5], stopText);
         InvalidateRect(g_hBtn[5], NULL, FALSE);
     }
     /* 任务开始/结束时"停止"行的悬停资格随之变化：光标正停在该行上时立刻补/收效果 */
     if (g_hMain) { HoverForceRescan(); UpdateHoverByCursor(); }
     if (g_hBig) EnableWindow(g_hBig, !busy);
-    /* 7.6.8：底部绿色进度条只在「手动在线升级病毒库」时显示为阶段进度条；
-       查杀任务仍隐藏它、改用右下角插画上的旋转放大镜；启动时的静默升级不弹条。
-       升级时屏幕上浮的箭头动效照旧保留（品牌动效），与进度条不冲突。 */
-    bool updBar = busy && g_scan.running && g_scan.mode == 5 && !g_silentJob;
+    /* 7.8.3：升级进度已经不在主界面画了（独立窗口里），这里一律不显示底部进度条；
+       查杀任务仍是原来的样子（右下角插画上的旋转放大镜）。 */
+    bool updBar = false;
+    (void)updBusy;
     if (!updBar)
     {
         s_updBarOn = false;
@@ -1037,24 +1036,14 @@ void SetBusy(bool busy)
     {
         if (updBar)
         {
-            int pct = g_scan.updPct;
-            if (pct < 0) pct = 0;
-            if (pct > 100) pct = 100;
+            /* 7.8.3：主界面不再显示升级进度条（dead branch，保留结构便于回退） */
             s_updBarOn = true;
-            s_updMarquee = false;
-            s_updBarFailed = false;
-            if (g_hProgress) { ShowWindow(g_hProgress, SW_HIDE); SendMessageW(g_hProgress, PBM_SETMARQUEE, 0, 0); }
-            if (g_hProgressPct)
-            {
-                SendMessageW(g_hProgressPct, PBM_SETRANGE32, 0, 100);
-                SendMessageW(g_hProgressPct, PBM_SETBARCOLOR, 0, (LPARAM)CLR_DEFAULT);
-                SendMessageW(g_hProgressPct, PBM_SETSTATE, PBST_NORMAL, 0);
-                SendMessageW(g_hProgressPct, PBM_SETPOS, (WPARAM)pct, 0);
-                ShowWindow(g_hProgressPct, SW_SHOW);
-            }
         }
         else
         {
+            s_updBarOn = false;
+            s_updMarquee = false;
+            s_updBarFailed = false;
             if (g_hProgressPct) ShowWindow(g_hProgressPct, SW_HIDE);
             if (g_hProgress)
             {
@@ -1070,7 +1059,7 @@ void SetBusy(bool busy)
     if (m)
     {
         UINT f1 = MF_BYCOMMAND | (busy ? MF_GRAYED : MF_ENABLED);
-        UINT f2 = MF_BYCOMMAND | (busy ? MF_ENABLED : MF_GRAYED);
+        UINT f2 = MF_BYCOMMAND | ((busy && !updBusy) ? MF_ENABLED : MF_GRAYED);
         EnableMenuItem(m, IDM_SCAN_QUICK, f1);
         EnableMenuItem(m, IDM_SCAN_FULL, f1);
         EnableMenuItem(m, IDM_SCAN_FOLDER, f1);
@@ -4600,6 +4589,691 @@ void ShowUpdateSummaryNotice(HWND owner, const UpdateSummary& s)
     g_ntSumOn = false;
 }
 
+/* ==================================================================
+   7.8.3：手动在线升级的独立阶段窗口
+   ------------------------------------------------------------------
+   以前升级复用主界面：底部绿色进度条当百分比、状态栏改写成阶段文字。
+   但升级本身是一串"有先后、可能中途失败"的环节，一条线加一句话看不出
+   卡在哪一步，而且它把主界面从"防护状态显示"变成了"升级进度显示"。
+   现在改成独立小窗：五个阶段逐个打勾 ✓ / 打叉 ✗，失败就停在那一步；
+   「中止升级」也搬进这个窗口，主界面的停止按钮只管查杀。
+   自动后台升级（启动检查 / 定时检查）不开窗，行为与以前完全一致。
+   ================================================================== */
+static HWND         g_uwWnd = NULL;
+static HWND         g_uwOwner = NULL;
+static int          g_uwMaxStage = 0;      /* 已推进到的最远阶段 0..4 */
+static bool         g_uwDone = false;      /* 任务已结束（成功 / 失败 / 中止） */
+static bool         g_uwOk = false;
+static bool         g_uwAborting = false;  /* 已点「中止升级」，等任务真正退出 */
+static std::wstring g_uwFailMsg;
+static UpdateSummary g_uwSum;
+static bool         g_uwHasSum = false;
+static int          g_uwHover = -1;
+static int          g_uwDown = -1;
+static int          g_uwBtnN = 0;
+static RECT         g_uwBtn[2];
+static RECT         g_uwCloseRect;
+
+static const int UW_STAGE_N = 5;
+
+static std::wstring UwStageLabel(int i)
+{
+    if (i == 0) return LS(L"连接升级服务器", L"Connect to the update server");
+    if (i == 1) return LS(L"检查 / 下载 daily 病毒库", L"Check / download the daily database");
+    if (i == 2) return LS(L"检查 / 下载 main 病毒库", L"Check / download the main database");
+    if (i == 3) return LS(L"检查 / 下载 bytecode 库", L"Check / download the bytecode database");
+    return LS(L"校验并启用新病毒库", L"Verify and activate the new database");
+}
+
+static int UwHeight()   /* 窗口客户区高度：运行期矮一些，出结果后加高放摘要 */
+{
+    return g_uwDone ? (g_uwOk ? S(588) : S(512)) : S(520);
+}
+
+static void UwCloseWin()
+{
+    HWND h = g_uwWnd;
+    g_uwWnd = NULL;
+    if (h && IsWindow(h)) DestroyWindow(h);
+}
+
+/* 一个圆底图标：✓ / ✗ / 进行中 / 待执行 */
+static void UwDrawMark(HDC hdc, int cx, int cy, int st)
+{
+    int r = S(12);
+    COLORREF fill, edge;
+    if (st == 1)      { fill = RGB(46, 166, 110); edge = RGB(34, 138, 90); }   /* 完成 */
+    else if (st == 2) { fill = RGB(214, 64, 72);  edge = RGB(184, 44, 52); }    /* 失败 */
+    else if (st == 3) { fill = RGB(58, 132, 208); edge = RGB(40, 106, 176); }   /* 进行中 */
+    else              { fill = RGB(240, 245, 251); edge = RGB(196, 210, 226); } /* 待执行 */
+
+    HBRUSH b = CreateSolidBrush(fill);
+    HPEN   p = CreatePen(PS_SOLID, 1, edge);
+    HGDIOBJ ob = SelectObject(hdc, b);
+    HGDIOBJ op = SelectObject(hdc, p);
+    Ellipse(hdc, cx - r, cy - r, cx + r, cy + r);
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(b);
+    DeleteObject(p);
+
+    if (st == 1)
+    {
+        HPEN cp = CreatePen(PS_SOLID, S(3) > 0 ? S(3) : 1, RGB(255, 255, 255));
+        HGDIOBJ oc = SelectObject(hdc, cp);
+        MoveToEx(hdc, cx - S(6), cy, NULL);
+        LineTo(hdc, cx - S(1), cy + S(5));
+        LineTo(hdc, cx + S(6), cy - S(5));
+        SelectObject(hdc, oc);
+        DeleteObject(cp);
+    }
+    else if (st == 2)
+    {
+        HPEN cp = CreatePen(PS_SOLID, S(3) > 0 ? S(3) : 1, RGB(255, 255, 255));
+        HGDIOBJ oc = SelectObject(hdc, cp);
+        MoveToEx(hdc, cx - S(4), cy - S(4), NULL);
+        LineTo(hdc, cx + S(5), cy + S(5));
+        MoveToEx(hdc, cx + S(4), cy - S(4), NULL);
+        LineTo(hdc, cx - S(5), cy + S(5));
+        SelectObject(hdc, oc);
+        DeleteObject(cp);
+    }
+    else if (st == 3)
+    {
+        HBRUSH wb = CreateSolidBrush(RGB(255, 255, 255));
+        HGDIOBJ ob2 = SelectObject(hdc, wb);
+        HGDIOBJ op2 = SelectObject(hdc, GetStockObject(NULL_PEN));
+        int ir = S(4);
+        Ellipse(hdc, cx - ir, cy - ir, cx + ir, cy + ir);
+        SelectObject(hdc, ob2);
+        SelectObject(hdc, op2);
+        DeleteObject(wb);
+    }
+}
+
+static void UwPaint(HDC hdc, const RECT& rc)
+{
+    const COLORREF cDark  = RGB(30, 52, 84);
+    const COLORREF cGray  = RGB(120, 136, 156);
+    const COLORREF cBlue  = RGB(34, 100, 176);
+    const COLORREF cGreen = RGB(24, 138, 92);
+    const COLORREF cRed   = RGB(200, 52, 60);
+
+    int W = rc.right, H = rc.bottom;
+    GradRect(hdc, rc, RGB(228, 241, 253), RGB(252, 254, 255));
+
+    /* 标题条 */
+    RECT hdr;
+    hdr.left = 0; hdr.right = W; hdr.top = 0; hdr.bottom = S(54);
+    GradRect(hdc, hdr, RGB(104, 176, 234), RGB(32, 112, 184));
+    {
+        RECT hl = hdr;
+        hl.top = hdr.bottom - S(1);
+        HBRUSH hb = CreateSolidBrush(RGB(240, 248, 255));
+        FillRect(hdc, &hl, hb);
+        DeleteObject(hb);
+    }
+    DrawShieldSmooth(hdc, S(16), S(12), S(28));
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(255, 255, 255));
+    {
+        HGDIOBJ of = SelectObject(hdc, g_fBold);
+        RECT tr;
+        tr.left = S(54); tr.right = W - S(44); tr.top = 0; tr.bottom = S(52);
+        DrawTextW(hdc, g_uwDone ? LS(L"病毒库升级结果", L"Database update result")
+                                : LS(L"正在升级病毒库", L"Updating virus database"),
+                  -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, of);
+    }
+    SelectObject(hdc, g_fUI);
+    SetTextColor(hdc, RGB(226, 238, 252));
+    DrawTextW(hdc, L"×", -1, &g_uwCloseRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+
+    /* 正文面板 */
+    RECT panel;
+    panel.left = S(14); panel.right = W - S(14);
+    panel.top = S(62); panel.bottom = H - S(56);
+    DrawPanel(hdc, panel);
+
+    int x0 = S(34), xr = W - S(34);
+
+    /* 顶部一行说明 + 当前库版本 */
+    {
+        HGDIOBJ of = SelectObject(hdc, NtFontPx(15, true));
+        SetTextColor(hdc, cDark);
+        RECT tr;
+        tr.left = x0; tr.right = xr; tr.top = S(76); tr.bottom = S(102);
+        std::wstring t = g_uwDone
+            ? (g_uwOk ? (g_uwHasSum && g_uwSum.updated
+                          ? LS(L"病毒库已更新到最新版本", L"Database updated to the latest version")
+                          : LS(L"病毒库已是最新版本", L"Database is already up to date"))
+                      : (g_uwAborting ? LS(L"本次升级已中止", L"Update aborted")
+                                      : LS(L"本次升级未完成", L"Update did not complete")))
+            : LS(L"按阶段执行的升级过程", L"Update progress by stage");
+        DrawTextW(hdc, t.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(hdc, of);
+
+        HGDIOBJ of2 = SelectObject(hdc, NtFontPx(12, false));
+        SetTextColor(hdc, cGray);
+        RECT vr;
+        vr.left = x0; vr.right = xr; vr.top = S(102); vr.bottom = S(124);
+        std::wstring v = LS(L"当前病毒库 ", L"Current database ");
+        v += g_scan.sigs.empty() ? std::wstring(L"-") : g_scan.sigs;
+        v += L"  ·  ClamAV ";
+        v += g_scan.engine.empty() ? std::wstring(L"-") : g_scan.engine;
+        if (g_uwDone && g_uwOk && g_uwHasSum && !g_uwSum.newVer.empty() && g_uwSum.oldVer != g_uwSum.newVer)
+        {
+            v += L"  ·  ";
+            v += g_uwSum.oldVer + L" → " + g_uwSum.newVer;
+        }
+        DrawTextW(hdc, v.c_str(), -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        SelectObject(hdc, of2);
+    }
+
+    /* 阶段清单 */
+    {
+        int y = S(140);
+        for (int i = 0; i < UW_STAGE_N; i++)
+        {
+            int st;   /* 0 待执行 1 完成 2 失败 3 进行中 */
+            if (g_uwDone)
+            {
+                if (g_uwOk) st = 1;
+                else
+                {
+                    st = (i < g_uwMaxStage) ? 1 : ((i == g_uwMaxStage) ? 2 : 0);
+                    /* 失败收尾时，某个库连状态都没拿到（0=未知）就别画绿勾，避免"下载失败还显示完成" */
+                    if (st == 1 && i >= 1 && i <= 3 && g_scan.updDbStatus[i - 1] <= 0) st = 0;
+                }
+            }
+            else
+            {
+                if (i < g_uwMaxStage) st = 1;
+                else if (i == g_uwMaxStage) st = 3;
+                else st = 0;
+            }
+
+            UwDrawMark(hdc, x0 + S(12), y + S(14), st);
+
+            HGDIOBJ of = SelectObject(hdc, NtFontPx(13, st == 1 || st == 2 || st == 3));
+            SetTextColor(hdc, st == 2 ? cRed : (st == 3 ? cBlue : (st == 0 ? cGray : cDark)));
+            RECT tr;
+            tr.left = x0 + S(34); tr.right = xr - S(120); tr.top = y; tr.bottom = y + S(28);
+            DrawTextW(hdc, UwStageLabel(i).c_str(), -1, &tr,
+                      DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(hdc, of);
+
+            /* 右侧小字：三个库各自的结论（已更新 / 已是最新） */
+            std::wstring note;
+            if (g_uwDone && !g_uwOk && i == g_uwMaxStage) note = g_uwAborting ? LS(L"已中止", L"aborted")
+                                                                              : LS(L"失败", L"failed");
+            else if (st == 1 && i >= 1 && i <= 3)
+            {
+                int k = i - 1;
+                if (g_scan.updDbStatus[k] == 2) note = LS(L"已更新", L"updated");
+                else if (g_scan.updDbStatus[k] == 1) note = LS(L"已是最新", L"up to date");
+            }
+            else if (st == 3) note = LS(L"进行中…", L"running...");
+            else if (g_uwDone && !g_uwOk && st == 0 && i >= 1 && i <= 3 && i < g_uwMaxStage)
+                note = LS(L"未完成", L"not completed");
+            if (!note.empty())
+            {
+                HGDIOBJ of3 = SelectObject(hdc, NtFontPx(12, false));
+                SetTextColor(hdc, st == 2 ? cRed : cGray);
+                RECT nr;
+                nr.left = xr - S(120); nr.right = xr; nr.top = y; nr.bottom = y + S(28);
+                DrawTextW(hdc, note.c_str(), -1, &nr,
+                          DT_RIGHT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                SelectObject(hdc, of3);
+            }
+            y += S(44);
+        }
+    }
+
+    int yPanel = S(140) + UW_STAGE_N * S(44);   /* 阶段清单结束位置 */
+
+    if (!g_uwDone)
+    {
+        /* 进度条 */
+        int pct = g_scan.updPct;
+        if (pct < 0) pct = 0;
+        if (pct > 100) pct = 100;
+        RECT bar;
+        bar.left = x0; bar.right = xr; bar.top = yPanel + S(14); bar.bottom = yPanel + S(14) + S(12);
+        HBRUSH tb = CreateSolidBrush(RGB(226, 235, 246));
+        HPEN   tp = CreatePen(PS_SOLID, 1, RGB(206, 220, 238));
+        HGDIOBJ ob = SelectObject(hdc, tb);
+        HGDIOBJ op = SelectObject(hdc, tp);
+        RoundRect(hdc, bar.left, bar.top, bar.right, bar.bottom, S(12), S(12));
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(tb);
+        DeleteObject(tp);
+        if (pct > 0)
+        {
+            RECT fillr = bar;
+            fillr.right = bar.left + (bar.right - bar.left) * pct / 100;
+            if (fillr.right < fillr.left + S(4)) fillr.right = fillr.left + S(4);
+            HBRUSH fb = CreateSolidBrush(s_updBarFailed ? RGB(214, 64, 72) : RGB(58, 132, 208));
+            HGDIOBJ ob2 = SelectObject(hdc, fb);
+            HGDIOBJ op2 = SelectObject(hdc, GetStockObject(NULL_PEN));
+            RoundRect(hdc, fillr.left, fillr.top, fillr.right, fillr.bottom, S(12), S(12));
+            SelectObject(hdc, ob2);
+            SelectObject(hdc, op2);
+            DeleteObject(fb);
+        }
+
+        /* 当前阶段文字 + 百分比 */
+        {
+            HGDIOBJ of = SelectObject(hdc, g_fUI);
+            SetTextColor(hdc, RGB(44, 92, 148));
+            RECT tr;
+            tr.left = x0; tr.right = xr - S(60); tr.top = bar.bottom + S(14); tr.bottom = bar.bottom + S(38);
+            std::wstring line = g_scan.updText.empty() ? LS(L"正在准备…", L"Preparing...") : g_scan.updText;
+            DrawTextW(hdc, line.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            RECT pr;
+            pr.left = xr - S(60); pr.right = xr; pr.top = bar.bottom + S(14); pr.bottom = bar.bottom + S(38);
+            SetTextColor(hdc, cBlue);
+            HGDIOBJ of2 = SelectObject(hdc, NtFontPx(13, true));
+            DrawTextW(hdc, (WInt(pct) + L"%").c_str(), -1, &pr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+            SelectObject(hdc, of2);
+            SelectObject(hdc, of);
+        }
+
+        {
+            HGDIOBJ of = SelectObject(hdc, NtFontPx(12, false));
+            SetTextColor(hdc, cGray);
+            RECT tr;
+            tr.left = x0; tr.right = xr; tr.top = yPanel + S(72); tr.bottom = yPanel + S(96);
+            std::wstring hint = g_uwAborting
+                ? LS(L"正在中止升级，等待 freshclam 退出…", L"Aborting; waiting for freshclam to exit...")
+                : LS(L"升级期间查杀功能暂不可用；需要中断请点右下角「中止升级」。",
+                     L"Scanning is unavailable during the update. Use \"Abort update\" to stop it.");
+            DrawTextW(hdc, hint.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+            SelectObject(hdc, of);
+        }
+    }
+    else
+    {
+        /* 结果区：分隔线 + 关键数字 */
+        {
+            HPEN sp = CreatePen(PS_SOLID, 1, RGB(224, 234, 246));
+            HGDIOBJ os = SelectObject(hdc, sp);
+            MoveToEx(hdc, x0, yPanel + S(10), NULL);
+            LineTo(hdc, xr, yPanel + S(10));
+            SelectObject(hdc, os);
+            DeleteObject(sp);
+        }
+        int y = yPanel + S(24);
+        if (!g_uwOk)
+        {
+            HGDIOBJ of = SelectObject(hdc, NtFontPx(12, false));
+            SetTextColor(hdc, RGB(150, 60, 66));
+            RECT tr;
+            tr.left = x0; tr.right = xr; tr.top = y; tr.bottom = H - S(70);
+            std::wstring m = g_uwFailMsg.empty() ? LS(L"升级没有完成，详情见运行日志。", L"The update did not finish; see the run log.") : g_uwFailMsg;
+            DrawTextW(hdc, m.c_str(), -1, &tr, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS);
+            SelectObject(hdc, of);
+        }
+        else if (g_uwHasSum)
+        {
+            HFONT fk = NtFontPx(12, false);
+            HFONT fv = NtFontPx(12, true);
+            int n = (int)g_uwSum.rows.size();
+            if (n > 4) n = 4;
+            for (int i = 0; i < n; i++)
+            {
+                HGDIOBJ ofk = SelectObject(hdc, fk);
+                SetTextColor(hdc, cGray);
+                RECT kr;
+                kr.left = x0; kr.right = x0 + S(120); kr.top = y; kr.bottom = y + S(26);
+                DrawTextW(hdc, g_uwSum.rows[i].key.c_str(), -1, &kr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                SelectObject(hdc, fv);
+                SetTextColor(hdc, (i == 0 && g_uwSum.highlightFirst) ? cGreen : cDark);
+                RECT vr;
+                vr.left = x0 + S(128); vr.right = xr; vr.top = y; vr.bottom = y + S(26);
+                DrawTextW(hdc, g_uwSum.rows[i].val.c_str(), -1, &vr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+                SelectObject(hdc, ofk);
+                y += S(30);
+            }
+            DeleteObject(fk);
+            DeleteObject(fv);
+        }
+    }
+
+    /* 按钮：运行期只有「中止升级」，结束后是「查看日志」+「关闭」 */
+    for (int i = 0; i < g_uwBtnN; i++)
+    {
+        RECT br = g_uwBtn[i];
+        bool hot = (i == g_uwHover);
+        bool primary = (i == g_uwBtnN - 1) && g_uwDone;      /* 结束后的「关闭」是主按钮 */
+        if (primary)
+        {
+            COLORREF bt = (g_uwDown == i && hot) ? RGB(30, 86, 152) : (hot ? RGB(88, 156, 228) : RGB(74, 142, 216));
+            COLORREF bb = (g_uwDown == i && hot) ? RGB(22, 68, 126) : (hot ? RGB(44, 112, 188) : RGB(34, 100, 176));
+            FillGradRound(hdc, br, bt, bb, (br.bottom - br.top) / 2, true);
+            SetTextColor(hdc, RGB(255, 255, 255));
+        }
+        else
+        {
+            HBRUSH wb = CreateSolidBrush(hot ? RGB(232, 242, 253) : RGB(255, 255, 255));
+            HPEN pn = CreatePen(PS_SOLID, S(1) > 0 ? S(1) : 1, hot ? RGB(120, 176, 226) : RGB(170, 200, 230));
+            HGDIOBJ ob = SelectObject(hdc, wb);
+            HGDIOBJ op = SelectObject(hdc, pn);
+            int rr0 = br.bottom - br.top;
+            RoundRect(hdc, br.left, br.top, br.right, br.bottom, rr0, rr0);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            DeleteObject(wb);
+            DeleteObject(pn);
+            SetTextColor(hdc, RGB(46, 110, 178));
+        }
+        SelectObject(hdc, g_fBold);
+        const wchar_t* cap = L"";
+        if (!g_uwDone) cap = g_uwAborting ? LS(L"正在中止…", L"Aborting...") : LS(L"中止升级", L"Abort update");
+        else           cap = (i == 0 && g_uwBtnN > 1) ? LS(L"查看日志", L"Open log") : LS(L"关闭", L"Close");
+        DrawTextW(hdc, cap, -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+}
+
+static void UwPaintWindow(HWND h)
+{
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+    if (rc.right > 0 && rc.bottom > 0)
+    {
+        HDC mem = CreateCompatibleDC(hdc);
+        HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, rc.right, rc.bottom) : NULL;
+        if (mem && bmp)
+        {
+            HGDIOBJ ob = SelectObject(mem, bmp);
+            UwPaint(mem, rc);
+            RECT r = ps.rcPaint;
+            if (r.right <= r.left || r.bottom <= r.top) r = rc;
+            BitBlt(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, r.left, r.top, SRCCOPY);
+            SelectObject(mem, ob);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+        else
+        {
+            UwPaint(hdc, rc);
+            if (bmp) DeleteObject(bmp);
+            if (mem) DeleteDC(mem);
+        }
+    }
+    EndPaint(h, &ps);
+}
+
+/* 按钮排布：运行期一个「中止升级」；结束后「查看日志」「关闭」 */
+static void UwLayoutButtons(int W, int H)
+{
+    int bw = S(112), bh = S(34), gap = S(10);
+    g_uwBtnN = 0;
+    if (g_uwDone)
+    {
+        int right = W - S(20);
+        g_uwBtn[1].right = right; g_uwBtn[1].left = right - bw;
+        g_uwBtn[0].right = g_uwBtn[1].left - gap; g_uwBtn[0].left = g_uwBtn[0].right - bw;
+        g_uwBtnN = 2;
+    }
+    else
+    {
+        int right = W - S(20);
+        g_uwBtn[0].right = right; g_uwBtn[0].left = right - bw;
+        g_uwBtnN = 1;
+    }
+    for (int i = 0; i < g_uwBtnN; i++)
+    {
+        g_uwBtn[i].bottom = H - S(14);
+        g_uwBtn[i].top = g_uwBtn[i].bottom - bh;
+    }
+    g_uwCloseRect.left = W - S(40); g_uwCloseRect.right = W - S(10);
+    g_uwCloseRect.top = S(8);       g_uwCloseRect.bottom = S(44);
+}
+
+static void UwAbort()
+{
+    if (g_uwDone || g_uwAborting) return;
+    g_uwAborting = true;
+    LogLine(LS(L"[用户操作] 在升级窗口中中止升级", L"[User] Abort update requested in the update window"));
+    g_uwFailMsg = LS(L"已按你的要求中止本次升级。", L"The update was aborted at your request.");
+    if (g_uwWnd) InvalidateRect(g_uwWnd, NULL, FALSE);
+    StopJob();
+}
+
+static LRESULT CALLBACK UpdateWinProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_PAINT:
+        UwPaintWindow(h);
+        return 0;
+
+    case WM_PRINTCLIENT:
+    {
+        RECT rc;
+        GetClientRect(h, &rc);
+        if (rc.right > 0 && rc.bottom > 0) UwPaint((HDC)wp, rc);
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_TIMER:
+        InvalidateRect(h, NULL, FALSE);
+        return 0;
+
+    case WM_NCHITTEST:
+    {
+        LRESULT r = DefWindowProcW(h, msg, wp, lp);
+        if (r == HTCLIENT)
+        {
+            POINT p;
+            p.x = (short)LOWORD(lp); p.y = (short)HIWORD(lp);
+            ScreenToClient(h, &p);
+            RECT rc;
+            GetClientRect(h, &rc);
+            if (p.y < S(52) && p.x < rc.right - S(36)) return HTCAPTION;
+        }
+        return r;
+    }
+
+    case WM_MOUSEMOVE:
+    {
+        POINT p;
+        p.x = (short)LOWORD(lp); p.y = (short)HIWORD(lp);
+        int hv = -1;
+        for (int i = 0; i < g_uwBtnN; i++)
+            if (PtInRect(&g_uwBtn[i], p)) { hv = i; break; }
+        if (hv != g_uwHover)
+        {
+            g_uwHover = hv;
+            InvalidateRect(h, NULL, FALSE);
+            TRACKMOUSEEVENT tme;
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = h;
+            tme.dwHoverTime = 0;
+            TrackMouseEvent(&tme);
+        }
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+        if (g_uwHover != -1) { g_uwHover = -1; InvalidateRect(h, NULL, FALSE); }
+        return 0;
+
+    case WM_LBUTTONDOWN:
+    {
+        POINT p;
+        p.x = (short)LOWORD(lp); p.y = (short)HIWORD(lp);
+        for (int i = 0; i < g_uwBtnN; i++)
+            if (PtInRect(&g_uwBtn[i], p)) { g_uwDown = i; InvalidateRect(h, NULL, FALSE); break; }
+        return 0;
+    }
+
+    case WM_LBUTTONUP:
+    {
+        POINT p;
+        p.x = (short)LOWORD(lp); p.y = (short)HIWORD(lp);
+        int down = g_uwDown;
+        g_uwDown = -1;
+        if (down >= 0 && down < g_uwBtnN && PtInRect(&g_uwBtn[down], p))
+        {
+            if (!g_uwDone)
+            {
+                UwAbort();
+            }
+            else if (down == 0 && g_uwBtnN > 1)
+            {
+                /* 查看日志：交给主界面同一套"打开今日日志" */
+                PostMessageW(g_hUi ? g_hUi : h, WM_COMMAND, IDM_TOOL_VIEWLOG, 0);
+            }
+            else
+            {
+                UwCloseWin();
+            }
+            return 0;
+        }
+        if (g_uwDone && PtInRect(&g_uwCloseRect, p)) { UwCloseWin(); return 0; }
+        InvalidateRect(h, NULL, FALSE);
+        return 0;
+    }
+
+    case WM_KEYDOWN:
+        /* 运行期不响应 Esc：中止升级要明确点按钮，避免误触 */
+        if (wp == VK_ESCAPE && g_uwDone) { UwCloseWin(); return 0; }
+        if (wp == VK_RETURN && g_uwDone) { UwCloseWin(); return 0; }
+        return 0;
+
+    case WM_CLOSE:
+        if (g_uwDone) { UwCloseWin(); return 0; }
+        return 0;   /* 升级还在跑：不关窗（要中止请点「中止升级」） */
+
+    case WM_DESTROY:
+        KillTimer(h, 1);
+        if (g_uwWnd == h) g_uwWnd = NULL;
+        return 0;
+    }
+    if (msg == WM_SYSCOMMAND) return 0;
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+bool UpdWinIsOpen()
+{
+    return g_uwWnd != NULL && IsWindow(g_uwWnd);
+}
+
+bool UpdWinCreate(HWND owner)
+{
+    if (UpdWinIsOpen()) return true;
+
+    static bool clsDone = false;
+    if (!clsDone)
+    {
+        WNDCLASSEXW wc;
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = UpdateWinProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hbrBackground = NULL;
+        wc.lpszClassName = L"ClamAVGuardUpdate";
+        RegisterClassExW(&wc);
+        clsDone = true;
+    }
+
+    g_uwDone = false;
+    g_uwOk = false;
+    g_uwAborting = false;
+    g_uwMaxStage = 0;
+    g_uwFailMsg.clear();
+    g_uwHasSum = false;
+    g_uwHover = -1;
+    g_uwDown = -1;
+
+    int W = S(680), H = UwHeight();
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int px = wa.left + ((wa.right - wa.left) - W) / 2;
+    int py = wa.top + ((wa.bottom - wa.top) - H) / 2;
+    UwLayoutButtons(W, H);
+
+    g_uwOwner = owner;
+    g_uwWnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"ClamAVGuardUpdate",
+        LS(L"在线升级病毒库", L"Update virus database"), WS_POPUP,
+        px, py, W, H, NULL, NULL, g_hInst, NULL);
+    if (!g_uwWnd) return false;
+    {
+        HRGN wr = CreateRoundRectRgn(0, 0, W + 1, H + 1, S(16), S(16));
+        SetWindowRgn(g_uwWnd, wr, TRUE);
+    }
+    if (owner) EnableWindow(owner, FALSE);
+    UiAnimHold(true);
+    SetTimer(g_uwWnd, 1, 400, NULL);
+    ShowWindow(g_uwWnd, SW_SHOW);
+    SetForegroundWindow(g_uwWnd);
+    UpdateWindow(g_uwWnd);
+    return true;
+}
+
+void UpdWinRefresh()
+{
+    if (!UpdWinIsOpen() || g_uwDone) return;
+    if (g_scan.updStage > g_uwMaxStage) g_uwMaxStage = g_scan.updStage;
+    InvalidateRect(g_uwWnd, NULL, FALSE);
+}
+
+void UpdWinFinish(bool ok, const UpdateSummary& sum, const std::wstring& failMsg, int stageHint)
+{
+    if (!UpdWinIsOpen()) return;
+    g_uwDone = true;
+    g_uwOk = ok;
+    /* 用户主动中止时不覆盖中止文案：freshclam 被结束后的退出码只会给出"网络失败"这类误导信息 */
+    if (!(g_uwAborting && !ok)) g_uwFailMsg = failMsg;
+    if (ok) { g_uwSum = sum; g_uwHasSum = true; g_uwMaxStage = UW_STAGE_N - 1; }
+    else if (g_uwAborting) { /* 中止：停在已到达的阶段 */ }
+    else if (stageHint >= 0 && stageHint < UW_STAGE_N) g_uwMaxStage = stageHint;
+    else if (g_scan.updStage < UW_STAGE_N && g_scan.updStage > g_uwMaxStage) g_uwMaxStage = g_scan.updStage;
+
+    /* 结束后加高窗口放摘要（保持左上角不动） */
+    RECT wr;
+    GetWindowRect(g_uwWnd, &wr);
+    int W = wr.right - wr.left, H = UwHeight();
+    UwLayoutButtons(W, H);
+    SetWindowPos(g_uwWnd, NULL, 0, 0, W, H, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    {
+        HRGN rg = CreateRoundRectRgn(0, 0, W + 1, H + 1, S(16), S(16));
+        SetWindowRgn(g_uwWnd, rg, TRUE);
+    }
+    InvalidateRect(g_uwWnd, NULL, FALSE);
+}
+
+void UpdWinRun()
+{
+    if (!UpdWinIsOpen()) return;
+    MSG msg;
+    while (UpdWinIsOpen())
+    {
+        int r = GetMessageW(&msg, NULL, 0, 0);
+        if (r == 0 || r == -1) break;
+        if (!IsDialogMessageW(g_uwWnd, &msg))
+        {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (UpdWinIsOpen()) UwCloseWin();
+    if (g_uwOwner) { EnableWindow(g_uwOwner, TRUE); SetForegroundWindow(g_uwOwner); }
+    g_uwOwner = NULL;
+    UiAnimHold(false);
+}
+
 /* 自绘提示框/确认框的模态循环里会继续派发消息（含托盘菜单、快捷键），
    所以任务入口要问一句"现在是不是有提示框开着"，避免在提示框之上又起一个任务 */
 bool NoticeActive()
@@ -5078,19 +5752,7 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
     {
         std::wstring st;
         std::wstring prot;
-        if (g_scan.running)
-        {
-            if (g_scan.mode == 5 && !g_silentJob)
-                /* 7.6.8：升级时把阶段文字和百分比写在底图状态前缀里 */
-                prot = std::wstring(LS(L"正在升级病毒库", L"Updating database")) + L" · " + g_scan.updText +
-                       L" " + WInt(g_scan.updPct) + L"%";
-            else
-                prot = LS(L"正在扫描", L"Scanning");
-        }
-        else if (s_updBarOn && g_scan.mode == 5 && !g_silentJob)
-            /* 7.6.8：升级刚结束、结果提示框还开着时，进度条还停在 100%（成功绿 / 失败红），
-               底部文字跟着它显示「病毒库升级完成 100%」或「升级失败 100%」，不要显示成「正常」 */
-            prot = g_scan.updText + L" " + WInt(g_scan.updPct) + L"%";
+        if (g_scan.running && g_scan.mode != 5) prot = LS(L"正在扫描", L"Scanning");
         else if (g_cfg.rtEnabled && RtIsActive()) prot = LS(L"安全", L"Safe");
         else if (g_cfg.rtEnabled) prot = LS(L"实时防护启动中", L"RT starting");
         else prot = LS(L"正常", L"Normal");
@@ -6235,11 +6897,7 @@ static void OnTimerTick(HWND h, WPARAM wp)
         {
             if (!StatusHoldActive())
                 SetStatusPart(0, RunningStatusLine());
-            /* 7.6.8：在线升级长时间没有新输出 → 进度条切成"不确定"流动条；
-               有新输出时 RefreshUpdateProgressUi 会切回百分比条 */
-            if (g_scan.mode == 5 && !g_silentJob && g_scan.updTick &&
-                (DWORD)(GetTickCount() - g_scan.updTick) > 15000)
-                UpdBarSetMarquee();
+            /* 7.8.3：升级的进度条已经从主界面搬到独立窗口，这里不再需要"流动条"兜场 */
         }
         CheckScheduled();
         return;
@@ -6366,6 +7024,12 @@ static void OnTimerTick(HWND h, WPARAM wp)
         /* 调试开关：CLAMV_OPEN_CONF=1 启动后自动打开升级配置（离屏核对用） */
         KillTimer(h, TMR_DBG_CONF);
         SendMessageW(h, WM_COMMAND, IDM_UPD_CONF, 0);
+        return;
+
+    case TMR_DBG_UPD:
+        /* 调试开关：CLAMV_UPD_NOW=1 启动后自动跑一次在线升级（离屏核对升级窗口用） */
+        KillTimer(h, TMR_DBG_UPD);
+        SendMessageW(h, WM_COMMAND, IDM_UPD_NOW, 0);
         return;
 
     case TMR_DBG_CSV:
@@ -7532,6 +8196,13 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR cmdLine, int nShow)
         SetTimer(g_hMain, 15, 900, NULL);
     if (g_hMain && GetEnvironmentVariableW(L"CLAMV_OPEN_CONF", NULL, 0) > 0)
         SetTimer(g_hMain, 16, 900, NULL);
+
+    /* 调试开关：CLAMV_UPD_NOW=1 启动后自动跑一次在线升级（离屏核对升级窗口用） */
+    if (g_hMain && GetEnvironmentVariableW(L"CLAMV_UPD_NOW", NULL, 0) > 0)
+    {
+        LogLine(L"[调试] 自动执行一次在线升级（CLAMV_UPD_NOW）");
+        SetTimer(g_hMain, TMR_DBG_UPD, 1200, NULL);
+    }
 
     /* 支持命令行直接扫描： ClamAVGuard.exe /scan "D:\某目录"  或  ClamAVGuard.exe "D:\某文件" */
     {

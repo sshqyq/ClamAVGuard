@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 7.8.2  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 7.8.2  -  Antivirus Frontend"
-#define APP_VER     L"7.8.2"
+#define APP_TITLE   L"ClamAV Guard 7.8.3  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 7.8.3  -  Antivirus Frontend"
+#define APP_VER     L"7.8.3"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -554,6 +554,15 @@ struct UpdateSummary {
     std::wstring footer;
 };
 void ShowUpdateSummaryNotice(HWND owner, const UpdateSummary& s);
+
+/* 7.8.3：手动在线升级的独立阶段窗口。
+   打开后各阶段逐个打勾 / 打叉，中止升级的按钮也在这个窗口里；
+   主界面不再显示升级进度（自动后台升级仍走原来的静默路径，不开窗）。 */
+bool UpdWinCreate(HWND owner);       /* 开窗并显示"正在连接"（失败返回 false，调用方退回旧提示） */
+void UpdWinRun();                    /* 模态循环，窗口关掉后返回 */
+void UpdWinRefresh();                /* 阶段/百分比推进时刷新（UI 线程） */
+void UpdWinFinish(bool ok, const UpdateSummary& sum, const std::wstring& failMsg, int stageHint = -1);
+bool UpdWinIsOpen();
 
 void ShowNotice(HWND owner, const wchar_t* title, const std::wstring& body, bool warn);
 bool NoticeActive();

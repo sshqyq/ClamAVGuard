@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <time.h>
 #include <winver.h>
+#include <process.h>
 
 #ifndef TH32CS_SNAPMODULE32
 #define TH32CS_SNAPMODULE32 0x00000010
@@ -18,6 +19,8 @@ static int s_jobKind = 0;   /* 1=扫描 2=升级 */
 /* 全面查杀：第 1 步（内存检查）结束后自动接第 2 步（全盘）。
    中途被用户停止或任务出错时置 false，就不再往下走。 */
 static bool s_chainAfterMem = false;
+/* 8.0：本次任务是不是被用户按"停止"叫停的（结束语要说"已停止"而不是"出错"） */
+static bool s_userStopped = false;
 /* 链式扫描时，上一步已经扫过的文件数（"Scanned files:" 是赋值不是累加，用它在解析时补基数） */
 static int  s_baseScanned = 0;
 
@@ -29,6 +32,11 @@ static int  s_baseScanned = 0;
 static int  s_fileLogCount = 0;
 static bool s_fileLogCapped = false;
 static const int kFileLogMax = 5000;
+
+/* 8.0：给扫描窗口用的实时计数。s_fileLogCount 只负责"日志限流"，
+   有 5000 条上限；这里不受限，界面上的"已扫描"始终是真实数字。 */
+static int  s_liveFiles = 0;
+static bool s_firstFileSeen = false;
 
 static std::vector<std::wstring> s_allProcPath;
 static std::vector<std::wstring> s_allProcDesc;
@@ -146,6 +154,18 @@ static bool TryFileResultLine(const std::wstring& t)
     std::wstring verdict = TrimW(t.substr(p + 2));
     if (verdict.empty()) return false;
 
+    /* 8.0：逐文件实时计数（给扫描窗口用，不设上限）。
+       第一条文件结果出现的时刻 ≈ clamscan 把引擎和病毒库都载好了，
+       这个耗时对用户判断"为什么还没开始扫"很有用。 */
+    if (!s_firstFileSeen)
+    {
+        s_firstFileSeen = true;
+        g_scan.loadMs = GetTickCount() - g_scan.startTick;
+    }
+    s_liveFiles++;
+    g_scan.scannedFiles = s_baseScanned + s_liveFiles;
+    g_scan.curFile = file;
+
     std::wstring pd;
     bool isProc = ProcDescOf(file, pd);
 
@@ -183,6 +203,173 @@ static bool TryFileResultLine(const std::wstring& t)
     }
     return true;
 }
+
+/* ==================================================================
+   8.0：扫描窗口的"文件清单"统计
+   ------------------------------------------------------------------
+   clamscan 只在结束时吐出 "Scanned files: N"，扫描过程中界面拿不到
+   "一共有多少个"。这里另起一个只读线程，按同样的目标与排除规则数一遍，
+   8 秒到点就停（全盘扫描通常数不完，数到的当"预计总数"）。
+   只计数、不建表，内存占用是常数；线程只读目标快照，不碰 g_cfg。
+   ================================================================== */
+static HANDLE s_listTh = NULL;
+static LONG s_listStop = 0;
+static LONG s_listFiles = 0;
+static LONG s_listDirs = 0;
+static LONG s_listState = 3;   /* 0 统计中 1 完成 2 到时限停止 3 未统计 */
+static LONG s_listGen = 0;     /* 代数：上一轮线程还没退干净时不污染新一轮计数 */
+static DWORD s_listT0 = 0;
+
+struct ScanListJob {
+    std::vector<std::wstring> roots;
+    std::vector<std::wstring> excl;
+    std::wstring fileList;
+    int gen;
+};
+
+static wchar_t ListLower(wchar_t c)
+{
+    return (c >= L'A' && c <= L'Z') ? (wchar_t)(c + 32) : c;
+}
+
+/* 与 --exclude-dir 的语义在这个粒度上对齐：大小写不敏感的路径片段匹配 */
+static bool ListPathExcluded(const std::wstring& p, const std::vector<std::wstring>& ex)
+{
+    for (size_t i = 0; i < ex.size(); i++)
+    {
+        if (ex[i].empty()) continue;
+        std::wstring a = p, b = ex[i];
+        for (size_t k = 0; k < a.size(); k++) a[k] = ListLower(a[k]);
+        for (size_t k = 0; k < b.size(); k++) b[k] = ListLower(b[k]);
+        if (a.find(b) != std::wstring::npos) return true;
+    }
+    return false;
+}
+
+static bool ListCapped(DWORD t0)
+{
+    return (int)(GetTickCount() - t0) > 8000;
+}
+
+static unsigned __stdcall ScanListThread(void* param)
+{
+    ScanListJob* j = (ScanListJob*)param;
+    std::vector<std::wstring> stack;
+    size_t i;
+
+    for (i = 0; i < j->roots.size(); i++)
+    {
+        std::wstring r = j->roots[i];
+        while (r.size() > 1 && (r[r.size() - 1] == L'\\' || r[r.size() - 1] == L'/')) r.erase(r.size() - 1);
+        if (r.empty()) continue;
+        DWORD at = GetFileAttributesW(r.c_str());
+        if (at == INVALID_FILE_ATTRIBUTES) continue;
+        if (at & FILE_ATTRIBUTE_DIRECTORY) { stack.push_back(r); InterlockedIncrement(&s_listDirs); }
+        else InterlockedIncrement(&s_listFiles);
+    }
+
+    bool capped = false;
+    while (!stack.empty())
+    {
+        if (s_listStop || j->gen != s_listGen) break;
+        if (ListCapped(s_listT0)) { capped = true; break; }
+
+        std::wstring d = stack.back();
+        stack.pop_back();
+
+        std::wstring pat = d + L"\\*";
+        WIN32_FIND_DATAW fd;
+        HANDLE hf = FindFirstFileW(pat.c_str(), &fd);
+        if (hf == INVALID_HANDLE_VALUE) continue;
+        do
+        {
+            if (fd.cFileName[0] == L'.' &&
+                (fd.cFileName[1] == 0 || (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0))) continue;
+            /* 重解析点（符号链接 / 挂载点）不跟，避免被链成环 */
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)
+            {
+                std::wstring full = d + L"\\" + fd.cFileName;
+                if (ListPathExcluded(full, j->excl)) continue;
+                InterlockedIncrement(&s_listDirs);
+                stack.push_back(full);
+            }
+            else
+                InterlockedIncrement(&s_listFiles);
+
+            if (ListCapped(s_listT0)) { capped = true; break; }
+            if (s_listStop || j->gen != s_listGen) break;
+        } while (FindNextFileW(hf, &fd));
+        FindClose(hf);
+        if (capped) break;
+    }
+
+    if (!j->fileList.empty() && !s_listStop && j->gen == s_listGen)
+    {
+        /* --file-list 清单：直接数换行，不必再走目录 */
+        HANDLE h = CreateFileW(j->fileList.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL,
+                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (h != INVALID_HANDLE_VALUE)
+        {
+            char buf[8192];
+            DWORD got = 0;
+            int lines = 0;
+            while (ReadFile(h, buf, sizeof(buf), &got, NULL) && got > 0)
+                for (DWORD k = 0; k < got; k++) if (buf[k] == '\n') lines++;
+            CloseHandle(h);
+            if (lines > 0) InterlockedExchange(&s_listFiles, lines);
+        }
+    }
+
+    if (j->gen == s_listGen)
+        InterlockedExchange(&s_listState, capped ? 2 : 1);
+    delete j;
+    return 0;
+}
+
+void ScanListBegin(const std::vector<std::wstring>& roots, const std::wstring& fileList)
+{
+    ScanListEnd();
+    if (roots.empty() && fileList.empty()) return;
+
+    InterlockedIncrement(&s_listGen);
+    InterlockedExchange(&s_listFiles, 0);
+    InterlockedExchange(&s_listDirs, 0);
+    InterlockedExchange(&s_listStop, 0);
+    InterlockedExchange(&s_listState, 0);
+    s_listT0 = GetTickCount();
+
+    ScanListJob* j = new ScanListJob;
+    j->roots = roots;
+    j->excl = g_cfg.excludeDirs;
+    j->fileList = fileList;
+    j->gen = (int)s_listGen;
+
+    unsigned id = 0;
+    uintptr_t h = _beginthreadex(NULL, 0, ScanListThread, j, 0, &id);
+    if (h == 0)
+    {
+        delete j;
+        InterlockedExchange(&s_listState, 3);
+        return;
+    }
+    if (s_listTh) CloseHandle(s_listTh);
+    s_listTh = (HANDLE)h;
+}
+
+/* 只发"停"信号并放开线程句柄：线程自己检查信号后退出并 delete 任务块，
+   不等它 —— 扫描收尾不能被一次目录遍历拖住 */
+void ScanListEnd()
+{
+    InterlockedExchange(&s_listStop, 1);
+    if (s_listTh) { CloseHandle(s_listTh); s_listTh = NULL; }
+}
+
+int ScanListFiles()   { return (int)s_listFiles; }
+int ScanListDirs()    { return (int)s_listDirs; }
+int ScanListState()   { return (int)s_listState; }
+int ScanListMs()      { return s_listT0 ? (int)(GetTickCount() - s_listT0) : 0; }
 
 /* ==================================================================
    命令行构造
@@ -324,6 +511,24 @@ static void StartScan(int mode, const std::wstring& desc, const std::vector<std:
         LogLine(LS(L"---- 以下为引擎逐个文件的扫描结果 ----", L"---- Per-file scan results from the engine ----"));
     }
 
+    /* 8.0：实时计数复位；手动扫描先开详情窗口，再并行数一遍文件清单 */
+    s_liveFiles = 0;
+    s_firstFileSeen = false;
+    s_userStopped = false;
+    if (!chain)
+    {
+        g_scan.curFile.clear();
+        g_scan.loadMs = 0;
+    }
+    if (!g_silentJob && mode != 5)
+    {
+        if (!chain) ScanWinCreate(g_hUi);
+        ScanWinRefresh();
+        ScanListBegin(targets, fileList);
+    }
+    else
+        ScanListEnd();
+
     SetBusy(true);
     if (!StartJob(g_cfg.clamscanPath, args))
     {
@@ -331,6 +536,9 @@ static void StartScan(int mode, const std::wstring& desc, const std::vector<std:
         g_scan.running = false;
         s_jobKind = 0;
         SetBusy(false);
+        ScanListEnd();
+        if (ScanWinIsOpen()) ScanWinFinish(false, false,
+            LS(L"无法启动 clamscan.exe，请检查路径与权限。", L"Cannot start clamscan.exe. Check the path and permissions."));
     }
 }
 
@@ -1127,6 +1335,7 @@ void StopScan()
     if (g_scan.running && g_scan.mode == 5) return;
     if (!JobRunning()) return;
     s_chainAfterMem = false;   /* 用户主动停止：全面查杀不要再自动接全盘 */
+    s_userStopped = true;
     LogLine(LS(L"[用户操作] 正在停止任务……", L"[User] Stopping the task..."));
     StopJob();
 }
@@ -1415,8 +1624,12 @@ void OnJobFinished(DWORD exitCode)
 {
     bool wasScan = (s_jobKind == 1);
     bool wasUpdate = (s_jobKind == 2);
+    bool userStopped = s_userStopped;
+    s_userStopped = false;
     s_jobKind = 0;
     g_scan.running = false;
+    /* 8.0：清单统计随任务收尾，不再继续走目录 */
+    ScanListEnd();
     /* 升级结束的提示框弹出期间，右下角的箭头动画继续播放，
        等用户点掉提示框再收工（见下面 wasUpdate 分支结尾的 SetBusy(false)） */
     if (!wasUpdate) SetBusy(false);
@@ -1486,7 +1699,9 @@ void OnJobFinished(DWORD exitCode)
         }
         else if (exitCode == 2)
         {
-            msg = LS(L"扫描过程中出现错误，未能完成。\n请到日志中查看详情。", L"The scan could not complete due to errors.\nSee the log for details.");
+            msg = userStopped
+                ? LS(L"已按你的要求停止本次扫描。", L"The scan was stopped at your request.")
+                : LS(L"扫描过程中出现错误，未能完成。\n请到日志中查看详情。", L"The scan could not complete due to errors.\nSee the log for details.");
             warn = true;
         }
         else
@@ -1504,12 +1719,18 @@ void OnJobFinished(DWORD exitCode)
         }
         else if (!warn)
         {
-            ShowNotice(g_hUi, LS(L"查杀完成", L"Scan finished"), msg, false);
+            if (!ScanWinIsOpen())
+                ShowNotice(g_hUi, LS(L"查杀完成", L"Scan finished"), msg, false);
         }
         else
         {
-            ShowNotice(g_hUi, LS(L"查杀完成 · 出现问题", L"Scan finished with problems"), msg, true);
+            if (!ScanWinIsOpen())
+                ShowNotice(g_hUi, LS(L"查杀完成 · 出现问题", L"Scan finished with problems"), msg, true);
         }
+        /* 8.0：有详情窗口时，结果统一呈现在窗口里（不再叠一个模态提示框） */
+        if (ScanWinIsOpen())
+            ScanWinFinish(exitCode != 2 || userStopped, userStopped,
+                          (exitCode == 2 && !userStopped) ? msg : std::wstring());
         RefreshVersionInfoAsync();
     }
     else if (wasUpdate)

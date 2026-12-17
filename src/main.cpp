@@ -663,12 +663,23 @@ static bool StatusHoldActive()
     return false;
 }
 
+/* 8.0：扫描详情窗口是否正在显示。
+   显示时主界面插画上的放大镜停转（数据就在窗口里滚，插画再转只会让人
+   以为两处都在动）；窗口收进后台时恢复，插画变成"点我回来"的入口。
+   声明放在前面：RunningStatusLine / UiAnimSync 都要看这个开关。 */
+static bool g_scanWinShown = false;
+static bool g_spinHot = false;      /* 光标是否停在可点击的插画上 */
+bool SwForceHot();                  /* 离屏核对用：CLAMV_FORCE_SCANHOT=1 强制显示气泡 */
+
 /* 7.6.8：运行中的状态栏第 0 段文字。
    7.8.3：升级不再写阶段与百分比（那些搬到独立的升级窗口里了），只留通用运行信息。 */
 static std::wstring RunningStatusLine()
 {
     std::wstring s = std::wstring(LS(L"运行中", L"Working")) + L" · ";
     s += LSW(L"已用时 ", L"Elapsed ") + FormatDuration((GetTickCount() - g_scan.startTick) / 1000);
+    /* 8.0：扫描窗口被收进后台时，告诉用户点插画能叫回来 */
+    if (!g_scanWinShown && ScanWinIsOpen() && g_scan.mode != 5)
+        s += LS(L" · 点击右下插画查看扫描详情", L" - click the illustration for scan details");
     return s;
 }
 
@@ -765,6 +776,69 @@ static RECT SpinRect()
     r.right = cx + half;
     r.bottom = cy + half;
     return r;
+}
+
+/* 8.0：插画上的"点我回来"热区 —— 只在扫描跑着、详情窗口收在后台时生效 */
+static bool ScanHotRect(RECT* out)
+{
+    if (!g_scan.running || g_scan.mode == 5) return false;
+    if (g_scanWinShown) return false;
+    if (!ScanWinIsOpen()) return false;
+    RECT r = SpinRect();
+    InflateRect(&r, DK(26), DK(26));
+    if (out) *out = r;
+    return true;
+}
+
+static bool HitScanIllustration(int mx, int my)
+{
+    RECT r;
+    if (!ScanHotRect(&r)) return false;
+    POINT p;
+    p.x = mx; p.y = my;
+    return PtInRect(&r, p) ? true : false;
+}
+
+static void DrawScanHotChip(HDC hdc)
+{
+    if (!g_spinHot && !SwForceHot()) return;
+    RECT r;
+    if (!ScanHotRect(&r)) return;
+    const wchar_t* txt = LS(L"点击查看扫描详情", L"Click for scan details");
+    int cx = (r.left + r.right) / 2;
+    int hi = DK(42);                        /* 气泡高度 */
+    int padx = DK(34);                      /* 左右内边距 */
+    /* 按文字实际宽度定气泡宽，避免文字撑出圆角之外 */
+    int tw = DK(120);
+    {
+        HGDIOBJ of0 = SelectObject(hdc, g_fUI);
+        SIZE sz;
+        sz.cx = 0; sz.cy = 0;
+        if (GetTextExtentPoint32W(hdc, txt, lstrlenW(txt), &sz)) tw = sz.cx;
+        SelectObject(hdc, of0);
+    }
+    RECT chip;
+    chip.left = cx - (tw / 2 + padx);
+    chip.right = cx + (tw / 2 + padx);
+    chip.top = r.top - DK(20) - hi;
+    chip.bottom = chip.top + hi;
+    if (chip.top < DK(60)) { chip.top += DK(150); chip.bottom += DK(150); }
+    {
+        HBRUSH cb = CreateSolidBrush(RGB(40, 118, 192));
+        HPEN cp = CreatePen(PS_SOLID, 1, RGB(28, 92, 158));
+        HGDIOBJ ob = SelectObject(hdc, cb);
+        HGDIOBJ op = SelectObject(hdc, cp);
+        RoundRect(hdc, chip.left, chip.top, chip.right, chip.bottom, hi, hi);
+        SelectObject(hdc, ob);
+        SelectObject(hdc, op);
+        DeleteObject(cb);
+        DeleteObject(cp);
+    }
+    HGDIOBJ of = SelectObject(hdc, g_fUI);
+    SetBkMode(hdc, TRANSPARENT);
+    SetTextColor(hdc, RGB(255, 255, 255));
+    DrawTextW(hdc, txt, -1, &chip, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    SelectObject(hdc, of);
 }
 
 static void DrawSpin(HDC hdc)
@@ -958,10 +1032,17 @@ static void UpdBarSetMarquee()
    一直盖在上面的模态小窗会跟着"闪"，停留时间越长越明显。 */
 static bool s_animHold = false;
 
+bool SwForceHot()
+{
+    static int on = -1;
+    if (on < 0) { wchar_t b[8]; on = (GetEnvironmentVariableW(L"CLAMV_FORCE_SCANHOT", b, 8) > 0) ? 1 : 0; }
+    return on == 1;
+}
+
 static void UiAnimSync(bool busy)
 {
     if (!g_hMain) return;
-    bool spinWanted = busy && !s_animHold && g_scan.running && g_scan.mode != 5;
+    bool spinWanted = busy && !s_animHold && g_scan.running && g_scan.mode != 5 && !g_scanWinShown;
     bool updWanted  = busy && !s_animHold && g_scan.running && g_scan.mode == 5;
     bool anyOn = s_spinOn || s_updOn;
 
@@ -2266,6 +2347,8 @@ static void ShowMainWindow()
 
     g_shownTick = GetTickCount();
     HoverForceRescan();      /* 窗口刚显示：控件矩形重新问一遍 */
+    /* 8.0：扫描详情窗口随主界面一起回到台前（它只是被"收进后台"了） */
+    if (ScanWinIsOpen() && !ScanWinIsShown() && g_scan.running) ScanWinShow();
 
     /* 7.6.2：不再在显示后立刻整窗重绘（那等于把刚贴好的首帧再擦一遍重画，
        重绘过程中就会露出底色）。只保留一次 900ms 后的轻量校正（不擦背景），
@@ -5274,6 +5357,781 @@ void UpdWinRun()
     UiAnimHold(false);
 }
 
+/* ==================================================================
+   8.0：手动扫描的独立详情窗口
+   ------------------------------------------------------------------
+   以前扫描的回显全挤在主界面：右下角插画转放大镜、状态栏一行"已扫描 N"。
+   问题是扫描过程中根本看不出"一共多少个、还剩多久"，而且 g_scan.scannedFiles
+   原先只在结束时由 clamscan 的汇总行回填，整个扫描期间那个数字一直是 0。
+   现在：手动扫描弹一个非模态窗口，三态（准备 / 扫描中 / 完成），逐文件
+   实时计数（scan.cpp 的 TryFileResultLine 里自增），文件清单由另一个线程
+   并行数一遍（8 秒到点就停，数到的当"预计总数"）。
+   关窗 ≠ 停止扫描：只是收进后台，主界面插画这时才转放大镜，点它把窗口
+   叫回来。自动 / 定时 / 命令行扫描不弹窗，行为与 7.8.5 完全一致。
+   ================================================================== */
+static HWND  s_swWnd = NULL;
+static HWND  s_swOwner = NULL;
+static int   s_swHover = -1;
+static int   s_swDown = -1;
+static int   s_swBtnN = 0;
+static RECT  s_swBtn[2];
+static RECT  s_swCloseRect;
+static int   s_swPct = 0;            /* 只增不减的百分比，避免清单变大时进度条倒退 */
+static int   s_swSpeed = 0;          /* 个/秒 */
+static DWORD s_swSpeedTick = 0;
+static int   s_swSpeedBase = 0;
+static int   s_swOutcome = 0;        /* 0 运行 / 1 完成 / 2 有问题 / 3 已停止 */
+static std::wstring s_swErr;
+
+static const int SW_STAGE_N = 5;
+
+static HFONT SwFont(int px, bool bold) { return NtFontPx(px, bold); }
+
+static void SwDraw(HDC hdc, HFONT f, const std::wstring& s, int l, int t, int r, int b,
+                   COLORREF col, UINT align)
+{
+    HGDIOBJ of = SelectObject(hdc, f);
+    SetTextColor(hdc, col);
+    SetBkMode(hdc, TRANSPARENT);
+    RECT rc;
+    rc.left = l; rc.top = t; rc.right = r; rc.bottom = b;
+    DrawTextW(hdc, s.c_str(), -1, &rc, align | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    SelectObject(hdc, of);
+}
+
+static int SwHeight()
+{
+    return (s_swOutcome != 0) ? S(566) : S(452);
+}
+
+static void SwLayoutButtons(int W, int H)
+{
+    int bw = S(112), bh = S(34), gap = S(10);
+    int right = W - S(20);
+    s_swBtn[1].right = right; s_swBtn[1].left = right - bw;
+    s_swBtn[0].right = s_swBtn[1].left - gap; s_swBtn[0].left = s_swBtn[0].right - bw;
+    s_swBtnN = 2;
+    for (int i = 0; i < s_swBtnN; i++)
+    {
+        s_swBtn[i].bottom = H - S(14);
+        s_swBtn[i].top = s_swBtn[i].bottom - bh;
+    }
+    s_swCloseRect.left = W - S(40); s_swCloseRect.right = W - S(10);
+    s_swCloseRect.top = S(8);       s_swCloseRect.bottom = S(44);
+}
+
+/* 一张指标卡：上面灰色小标题，下面深色数值 */
+static void SwCard(HDC hdc, const RECT& rc, HFONT fk, HFONT fv,
+                   const std::wstring& key, const std::wstring& val, COLORREF vcol)
+{
+    DrawPanel(hdc, rc);
+    SwDraw(hdc, fk, key, rc.left + S(12), rc.top + S(6), rc.right - S(10), rc.top + S(26),
+           RGB(120, 136, 156), DT_LEFT);
+    SwDraw(hdc, fv, val, rc.left + S(12), rc.top + S(24), rc.right - S(10), rc.bottom - S(4),
+           vcol, DT_LEFT);
+}
+
+static void SwBar(HDC hdc, const RECT& bar, int pct, COLORREF fill)
+{
+    HBRUSH tb = CreateSolidBrush(RGB(226, 235, 246));
+    HPEN   tp = CreatePen(PS_SOLID, 1, RGB(206, 220, 238));
+    HGDIOBJ ob = SelectObject(hdc, tb);
+    HGDIOBJ op = SelectObject(hdc, tp);
+    RoundRect(hdc, bar.left, bar.top, bar.right, bar.bottom, S(12), S(12));
+    SelectObject(hdc, ob);
+    SelectObject(hdc, op);
+    DeleteObject(tb);
+    DeleteObject(tp);
+    if (pct <= 0) return;
+    RECT fr = bar;
+    fr.right = bar.left + (bar.right - bar.left) * pct / 100;
+    if (fr.right < fr.left + S(4)) fr.right = fr.left + S(4);
+    HBRUSH fb = CreateSolidBrush(fill);
+    HGDIOBJ ob2 = SelectObject(hdc, fb);
+    HGDIOBJ op2 = SelectObject(hdc, GetStockObject(NULL_PEN));
+    RoundRect(hdc, fr.left, fr.top, fr.right, fr.bottom, S(12), S(12));
+    SelectObject(hdc, ob2);
+    SelectObject(hdc, op2);
+    DeleteObject(fb);
+}
+
+static std::wstring SwStageLabel(int i)
+{
+    if (i == 0) return LS(L"检查扫描引擎", L"Check the scan engine");
+    if (i == 1) return LS(L"加载病毒库", L"Load the virus database");
+    if (i == 2) return LS(L"统计文件清单", L"Count the file list");
+    if (i == 3) return LS(L"逐个文件检查", L"Inspect files one by one");
+    return LS(L"汇总扫描结果", L"Collect the results");
+}
+
+static void SwPaint(HDC hdc, const RECT& rc)
+{
+    const COLORREF cDark  = RGB(30, 52, 84);
+    const COLORREF cGray  = RGB(120, 136, 156);
+    const COLORREF cBlue  = RGB(34, 100, 176);
+    const COLORREF cGreen = RGB(24, 138, 92);
+    const COLORREF cRed   = RGB(200, 52, 60);
+    const COLORREF cAmber = RGB(186, 118, 24);
+
+    int W = rc.right, H = rc.bottom;
+    GradRect(hdc, rc, RGB(228, 241, 253), RGB(252, 254, 255));
+
+    HFONT fSmall = SwFont(11, false);
+    HFONT fBody  = SwFont(12, false);
+    HFONT fBodyB = SwFont(12, true);
+    HFONT fMid   = SwFont(13, true);
+    HFONT fTitle = SwFont(15, true);
+    HFONT fBig   = SwFont(28, true);
+
+    /* 标题条 */
+    RECT hdr;
+    hdr.left = 0; hdr.right = W; hdr.top = 0; hdr.bottom = S(54);
+    GradRect(hdc, hdr, RGB(104, 176, 234), RGB(32, 112, 184));
+    {
+        RECT hl = hdr;
+        hl.top = hdr.bottom - S(1);
+        HBRUSH hb = CreateSolidBrush(RGB(240, 248, 255));
+        FillRect(hdc, &hl, hb);
+        DeleteObject(hb);
+    }
+    DrawShieldSmooth(hdc, S(16), S(12), S(28));
+    {
+        std::wstring t;
+        if (s_swOutcome == 0) t = LS(L"正在扫描", L"Scanning");
+        else if (s_swOutcome == 3) t = LS(L"扫描已停止", L"Scan stopped");
+        else if (s_swOutcome == 2) t = LS(L"扫描结束 · 有问题", L"Scan finished with problems");
+        else t = LS(L"扫描完成", L"Scan finished");
+        HGDIOBJ of = SelectObject(hdc, fTitle);
+        SetTextColor(hdc, RGB(255, 255, 255));
+        SetBkMode(hdc, TRANSPARENT);
+        RECT tr;
+        tr.left = S(54); tr.right = W - S(44); tr.top = 0; tr.bottom = S(52);
+        DrawTextW(hdc, t.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        SelectObject(hdc, of);
+    }
+    SwDraw(hdc, g_fUI, L"×", s_swCloseRect.left, s_swCloseRect.top, s_swCloseRect.right, s_swCloseRect.bottom,
+           RGB(226, 238, 252), DT_CENTER);
+
+    /* 正文面板 */
+    RECT panel;
+    panel.left = S(14); panel.right = W - S(14);
+    panel.top = S(62); panel.bottom = H - S(56);
+    DrawPanel(hdc, panel);
+
+    int x0 = S(34), xr = W - S(34);
+    int y0 = S(136);
+
+    /* 目标 + 引擎 / 病毒库 */
+    {
+        std::wstring line = g_scan.target.empty() ? LS(L"（未指定目标）", L"(no target)") : g_scan.target;
+        SwDraw(hdc, fTitle, line, x0, S(74), xr, S(102), cDark, DT_LEFT);
+
+        std::wstring v = LS(L"引擎 ", L"Engine ");
+        v += g_scan.engine.empty() ? std::wstring(L"-") : g_scan.engine;
+        v += LS(L"  ·  病毒库 ", L"  ·  database ");
+        v += g_scan.sigs.empty() ? std::wstring(L"-") : g_scan.sigs;
+        if (g_scan.knownViruses > 0)
+            v += LS(L"（", L" (") + FormatThousands(g_scan.knownViruses) + LS(L" 条特征）", L" signatures)");
+        if (!g_scan.sigDate.empty())
+            v += L"  ·  " + DateCn(g_scan.sigDate);
+        SwDraw(hdc, fBody, v, x0, S(102), xr, S(124), cGray, DT_LEFT);
+    }
+
+    /* 结果态的时间线：目标 → 引擎/库 → 结论 → 数字 */
+    if (s_swOutcome != 0)
+    {
+        std::wstring line;
+        COLORREF lc = cGreen;
+        if (s_swOutcome == 1)
+            line = LS(L"扫描完成，未发现威胁", L"Scan finished, no threats found");
+        else if (s_swOutcome == 3) { line = LS(L"已按你的要求停止本次扫描", L"Stopped at your request"); lc = cAmber; }
+        else { line = LS(L"扫描结束，有问题需要处理", L"Scan finished with problems"); lc = cRed; }
+        SwDraw(hdc, fTitle, line, x0, S(126), xr, S(152), lc, DT_LEFT);
+    }
+
+    bool prep = (s_swOutcome == 0 && g_scan.loadMs == 0 && g_scan.scannedFiles == 0);
+
+    if (prep)
+    {
+        /* ---------------- 准备态：五个阶段打勾 ---------------- */
+        int y = y0;
+        for (int i = 0; i < SW_STAGE_N; i++)
+        {
+            int st;
+            std::wstring note;
+            if (i == 0)
+            {
+                st = 1;
+                note = g_scan.engine.empty() ? std::wstring(L"-") : g_scan.engine;
+            }
+            else if (i == 1)
+            {
+                st = (g_scan.loadMs > 0) ? 1 : 3;
+                if (st == 1) note = LS(L"用时 ", L"in ") + FormatDuration(g_scan.loadMs / 1000);
+                else note = LS(L"读取中…", L"loading...");
+            }
+            else if (i == 2)
+            {
+                int ls = ScanListState();
+                if (ls == 0) { st = 3; note = LS(L"统计中…", L"counting..."); }
+                else { st = 1; if (ls == 2) note = LS(L"达时限，按下限计", L"stopped at the time limit"); }
+                if (st == 1 && note.empty())
+                    note = WInt(ScanListFiles()) + LS(L" 个文件", L" files");
+            }
+            else if (i == 3)
+                st = 0;
+            else
+                st = 0;
+
+            UwDrawMark(hdc, x0 + S(12), y + S(14), st);
+            SwDraw(hdc, fMid, SwStageLabel(i), x0 + S(34), y, xr - S(160), y + S(28),
+                   (st == 1) ? cDark : (st == 3 ? cBlue : cGray), DT_LEFT);
+            if (!note.empty())
+                SwDraw(hdc, fBody, note, xr - S(160), y, xr, y + S(28),
+                       (st == 3) ? cBlue : cGray, DT_RIGHT);
+            y += S(40);
+        }
+        SwDraw(hdc, fBody, LS(L"准备阶段只读目录、不打开文件内容；实时防护照常工作。",
+                              L"The preparation step only lists directories; real-time protection keeps running."),
+               x0, y + S(6), xr, y + S(30), cGray, DT_LEFT);
+    }
+    else if (s_swOutcome == 0)
+    {
+        /* ---------------- 扫描态 ---------------- */
+        int listFiles = ScanListFiles();
+        int pct = s_swPct;
+
+        SwDraw(hdc, fSmall, LS(L"已扫描", L"Scanned"), x0, y0, x0 + S(200), y0 + S(20), cGray, DT_LEFT);
+        SwDraw(hdc, fBig, FormatThousands(g_scan.scannedFiles), x0, y0 + S(16), x0 + S(320), y0 + S(58), cDark, DT_LEFT);
+
+        std::wstring right = LS(L"清单 ", L"list ");
+        right += (listFiles > 0) ? FormatThousands(listFiles) : std::wstring(L"-");
+        if (ScanListState() == 2) right += LS(L"（预计）", L" (est.)");
+        SwDraw(hdc, fMid, right, xr - S(260), y0 + S(14), xr, y0 + S(44), cGray, DT_RIGHT);
+
+        RECT bar;
+        bar.left = x0; bar.right = xr; bar.top = y0 + S(68); bar.bottom = y0 + S(82);
+        SwBar(hdc, bar, pct, RGB(58, 132, 208));
+        std::wstring ps;
+        if (listFiles > 0) ps = WInt(pct) + L"%";
+        else ps = LS(L"统计中", L"counting");
+        SwDraw(hdc, fBodyB, ps, xr - S(120), y0 + S(44), xr, y0 + S(66), cBlue, DT_RIGHT);
+
+        SwDraw(hdc, fBody, g_scan.curFile.empty() ? LS(L"等待第一个文件结果…", L"waiting for the first file result...") : g_scan.curFile,
+               x0, y0 + S(88), xr - S(70), y0 + S(112), cGray, DT_LEFT | DT_PATH_ELLIPSIS);
+
+        /* 六张指标卡 */
+        int cw = (xr - x0 - S(20)) / 3, ch = S(56);
+        int cy = y0 + S(120);
+        RECT c1;
+        for (int i = 0; i < 6; i++)
+        {
+            int col = i % 3, row = i / 3;
+            RECT cr;
+            cr.left = x0 + col * (cw + S(10));
+            cr.right = cr.left + cw;
+            cr.top = cy + row * (ch + S(10));
+            cr.bottom = cr.top + ch;
+
+            std::wstring k, val;
+            COLORREF vc = cDark;
+            if (i == 0) { k = LS(L"清单文件", L"Files in list"); val = listFiles > 0 ? FormatThousands(listFiles) : LS(L"统计中…", L"counting..."); }
+            else if (i == 1) { k = LS(L"清单目录", L"Folders"); val = FormatThousands(ScanListDirs()); }
+            else if (i == 2)
+            {
+                k = LS(L"命中威胁", L"Threats");
+                val = WInt((int)g_threats.size());
+                if (!g_threats.empty()) vc = cRed;
+            }
+            else if (i == 3) { k = LS(L"扫描速度", L"Speed"); val = WInt(s_swSpeed) + LS(L" 个/秒", L" /s"); }
+            else if (i == 4)
+            {
+                k = LS(L"已用时", L"Elapsed");
+                val = FormatDuration((GetTickCount() - g_scan.startTick) / 1000);
+            }
+            else
+            {
+                k = LS(L"预计剩余", L"Remaining");
+                if (listFiles > 0 && s_swSpeed > 0 && listFiles > g_scan.scannedFiles)
+                    val = FormatDuration((listFiles - g_scan.scannedFiles) / s_swSpeed);
+                else
+                    val = L"—";
+            }
+            SwCard(hdc, cr, fSmall, fBodyB, k, val, vc);
+        }
+    }
+    else
+    {
+        /* ---------------- 完成态 ---------------- */
+        int listFiles = ScanListFiles();
+        DWORD elapsed = (GetTickCount() - g_scan.startTick) / 1000;
+
+        int cw = (xr - x0 - S(20)) / 3, ch = S(52);
+        int cy = S(162);
+        RECT cr;
+        for (int i = 0; i < 6; i++)
+        {
+            int col = i % 3, row = i / 3;
+            cr.left = x0 + col * (cw + S(10));
+            cr.right = cr.left + cw;
+            cr.top = cy + row * (ch + S(10));
+            cr.bottom = cr.top + ch;
+
+            std::wstring k, val;
+            COLORREF vc = cDark;
+            if (i == 0) { k = LS(L"已扫描文件", L"Files scanned"); val = FormatThousands(g_scan.scannedFiles); }
+            else if (i == 1) { k = LS(L"清单文件", L"Files in list"); val = listFiles > 0 ? FormatThousands(listFiles) : std::wstring(L"—"); }
+            else if (i == 2)
+            {
+                k = LS(L"命中威胁", L"Threats");
+                val = WInt((int)g_threats.size());
+                if (!g_threats.empty()) { vc = cRed; }
+            }
+            else if (i == 3) { k = LS(L"错误数", L"Errors"); val = WInt(g_scan.errorCount); if (g_scan.errorCount > 0) vc = cRed; }
+            else if (i == 4) { k = LS(L"用时", L"Elapsed"); val = FormatDuration(elapsed); }
+            else
+            {
+                k = LS(L"平均速度", L"Average speed");
+                val = elapsed > 0 ? (WInt((int)(g_scan.scannedFiles / (int)elapsed)) + LS(L" 个/秒", L" /s")) : std::wstring(L"—");
+            }
+            SwCard(hdc, cr, fSmall, fBodyB, k, val, vc);
+        }
+
+        /* 明细行 */
+        int y = cy + 2 * (ch + S(10)) + S(6);
+        struct Row { std::wstring k, v; };
+        Row rows[3];
+        rows[0].k = LS(L"引擎 / 病毒库", L"Engine / database");
+        rows[0].v = (g_scan.engine.empty() ? std::wstring(L"-") : g_scan.engine) + L"  ·  " +
+                    (g_scan.sigs.empty() ? std::wstring(L"-") : g_scan.sigs);
+        rows[1].k = LS(L"引擎 + 库载入", L"Engine + DB load");
+        rows[1].v = g_scan.loadMs > 0 ? FormatDuration(g_scan.loadMs / 1000) : std::wstring(L"—");
+        rows[2].k = LS(L"清单统计", L"List counting");
+        {
+            std::wstring v = WInt(listFiles) + LS(L" 个文件 / ", L" files / ") + WInt(ScanListDirs()) + LS(L" 个目录", L" folders");
+            int ls = ScanListState();
+            if (ls == 2) v += LS(L"（到时限，仅下限）", L" (time limit reached)");
+            if (ScanListMs() > 0) v += LS(L"，用时 ", L", ") + FormatDuration(ScanListMs() / 1000);
+            rows[2].v = v;
+        }
+        for (int i = 0; i < 3; i++)
+        {
+            SwDraw(hdc, fBody, rows[i].k, x0, y, x0 + S(120), y + S(24), cGray, DT_LEFT);
+            SwDraw(hdc, fBodyB, rows[i].v, x0 + S(128), y, xr, y + S(24), cDark, DT_LEFT);
+            y += S(26);
+        }
+
+        if (!g_threats.empty())
+        {
+            int show = 0;
+            for (size_t i = 0; i < g_threats.size() && show < 3; i++, show++)
+            {
+                std::wstring t = L"· " + g_threats[i].name + L"   " + g_threats[i].file;
+                SwDraw(hdc, fBody, t, x0, y, xr, y + S(22), cRed, DT_LEFT | DT_PATH_ELLIPSIS);
+                y += S(22);
+            }
+            if ((int)g_threats.size() > show)
+            {
+                SwDraw(hdc, fBody, LS(L"…… 其余见查杀清单", L"... see the threat list"),
+                       x0, y, xr, y + S(22), cGray, DT_LEFT);
+                y += S(22);
+            }
+        }
+        else if (!s_swErr.empty())
+        {
+            RECT er;
+            er.left = x0; er.right = xr; er.top = y; er.bottom = panel.bottom - S(8);
+            HGDIOBJ of = SelectObject(hdc, fBody);
+            SetTextColor(hdc, cRed);
+            SetBkMode(hdc, TRANSPARENT);
+            DrawTextW(hdc, s_swErr.c_str(), -1, &er, DT_LEFT | DT_TOP | DT_WORDBREAK | DT_END_ELLIPSIS);
+            SelectObject(hdc, of);
+        }
+    }
+
+    /* 按钮 */
+    for (int i = 0; i < s_swBtnN; i++)
+    {
+        RECT br = s_swBtn[i];
+        bool hot = (i == s_swHover);
+        bool primary = (i == s_swBtnN - 1) && (s_swOutcome != 0);
+        if (primary)
+        {
+            COLORREF bt = (s_swDown == i && hot) ? RGB(30, 86, 152) : (hot ? RGB(88, 156, 228) : RGB(74, 142, 216));
+            COLORREF bb = (s_swDown == i && hot) ? RGB(22, 68, 126) : (hot ? RGB(44, 112, 188) : RGB(34, 100, 176));
+            FillGradRound(hdc, br, bt, bb, (br.bottom - br.top) / 2, true);
+            SetTextColor(hdc, RGB(255, 255, 255));
+        }
+        else
+        {
+            HBRUSH wb = CreateSolidBrush(hot ? RGB(232, 242, 253) : RGB(255, 255, 255));
+            HPEN pn = CreatePen(PS_SOLID, S(1) > 0 ? S(1) : 1, hot ? RGB(120, 176, 226) : RGB(170, 200, 230));
+            HGDIOBJ ob = SelectObject(hdc, wb);
+            HGDIOBJ op = SelectObject(hdc, pn);
+            int rr0 = br.bottom - br.top;
+            RoundRect(hdc, br.left, br.top, br.right, br.bottom, rr0, rr0);
+            SelectObject(hdc, ob);
+            SelectObject(hdc, op);
+            DeleteObject(wb);
+            DeleteObject(pn);
+            SetTextColor(hdc, RGB(46, 110, 178));
+        }
+        SelectObject(hdc, fBodyB);
+        const wchar_t* cap;
+        if (s_swOutcome == 0)
+            cap = (i == 0) ? LS(L"后台运行", L"Run in background") : LS(L"停止扫描", L"Stop scan");
+        else
+            cap = (i == 0) ? LS(L"查看日志", L"Open log") : LS(L"关闭", L"Close");
+        DrawTextW(hdc, cap, -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    DeleteObject(fSmall);
+    DeleteObject(fBody);
+    DeleteObject(fBodyB);
+    DeleteObject(fMid);
+    DeleteObject(fTitle);
+    DeleteObject(fBig);
+}
+
+static void SwPaintWindow(HWND h)
+{
+    PAINTSTRUCT ps;
+    HDC hdc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+    if (rc.right > 0 && rc.bottom > 0)
+    {
+        HDC mem = CreateCompatibleDC(hdc);
+        HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, rc.right, rc.bottom) : NULL;
+        if (mem && bmp)
+        {
+            HGDIOBJ ob = SelectObject(mem, bmp);
+            SwPaint(mem, rc);
+            RECT r = ps.rcPaint;
+            if (r.right <= r.left || r.bottom <= r.top) r = rc;
+            BitBlt(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, r.left, r.top, SRCCOPY);
+            SelectObject(mem, ob);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+        }
+        else
+        {
+            SwPaint(hdc, rc);
+            if (bmp) DeleteObject(bmp);
+            if (mem) DeleteDC(mem);
+        }
+    }
+    EndPaint(h, &ps);
+}
+
+/* 400ms 一跳：算速度、推百分比，再整窗重绘一次（双缓冲，不闪） */
+static void SwTick(HWND h)
+{
+    if (s_swOutcome == 0)
+    {
+        DWORD now = GetTickCount();
+        if (s_swSpeedTick == 0) { s_swSpeedTick = now; s_swSpeedBase = g_scan.scannedFiles; }
+        else if (now - s_swSpeedTick >= 900)
+        {
+            int d = g_scan.scannedFiles - s_swSpeedBase;
+            int sec = (int)((now - s_swSpeedTick) / 1000);
+            if (sec < 1) sec = 1;
+            int v = d / sec;
+            /* 两拍平滑：瞬时值抖动太大，"414 → 1 → 380" 这种读数没法看 */
+            s_swSpeed = (s_swSpeed > 0) ? (s_swSpeed + v) / 2 : v;
+            s_swSpeedTick = now;
+            s_swSpeedBase = g_scan.scannedFiles;
+        }
+        int disc = ScanListFiles();
+        if (disc > 0)
+        {
+            int p = g_scan.scannedFiles * 100 / disc;
+            if (p > 100) p = 100;
+            if (p > s_swPct) s_swPct = p;
+        }
+    }
+    InvalidateRect(h, NULL, FALSE);
+}
+
+static void SwSyncAnim()
+{
+    g_scanWinShown = (s_swWnd != NULL && IsWindow(s_swWnd) && IsWindowVisible(s_swWnd));
+    /* 主界面放大镜：窗口在台前就停，收进后台就转 */
+    g_spinHot = false;
+    UiAnimSync(g_scan.running);
+    RefreshInfoPanel();
+    if (g_hMain && IsWindow(g_hMain)) HoverForceRescan();
+}
+
+bool ScanWinIsOpen()  { return s_swWnd != NULL && IsWindow(s_swWnd); }
+bool ScanWinIsShown() { return ScanWinIsOpen() && IsWindowVisible(s_swWnd); }
+
+void ScanWinAnimSync() { SwSyncAnim(); }
+
+void ScanWinRefresh()
+{
+    if (!ScanWinIsOpen()) return;
+    InvalidateRect(s_swWnd, NULL, FALSE);
+}
+
+void ScanWinShow()
+{
+    if (!ScanWinIsOpen()) return;
+    ShowWindow(s_swWnd, SW_SHOWNORMAL);
+    SetForegroundWindow(s_swWnd);
+    SwSyncAnim();
+}
+
+void ScanWinHideToBack()
+{
+    if (!ScanWinIsShown()) return;
+    ShowWindow(s_swWnd, SW_HIDE);
+    SwSyncAnim();
+}
+
+void ScanWinRestore()
+{
+    if (!ScanWinIsOpen()) return;
+    ScanWinShow();
+}
+
+void ScanWinClose()
+{
+    HWND h = s_swWnd;
+    s_swWnd = NULL;
+    if (h && IsWindow(h)) DestroyWindow(h);
+    SwSyncAnim();
+}
+
+static void SwStopClicked()
+{
+    if (s_swOutcome != 0) return;
+    LogLine(LS(L"[用户操作] 在扫描窗口中停止扫描", L"[User] Stop requested in the scan window"));
+    StopScan();
+    ScanWinRefresh();
+}
+
+static LRESULT CALLBACK ScanWinProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
+{
+    switch (msg)
+    {
+    case WM_PAINT:
+        SwPaintWindow(h);
+        return 0;
+
+    case WM_PRINTCLIENT:
+    {
+        RECT rc;
+        GetClientRect(h, &rc);
+        if (rc.right > 0 && rc.bottom > 0) SwPaint((HDC)wp, rc);
+        return 0;
+    }
+
+    case WM_ERASEBKGND:
+        return 1;
+
+    case WM_TIMER:
+        SwTick(h);
+        return 0;
+
+    case WM_NCHITTEST:
+    {
+        LRESULT r = DefWindowProcW(h, msg, wp, lp);
+        if (r == HTCLIENT)
+        {
+            POINT p;
+            p.x = (short)LOWORD(lp); p.y = (short)HIWORD(lp);
+            ScreenToClient(h, &p);
+            RECT rc;
+            GetClientRect(h, &rc);
+            if (p.y < S(52) && p.x < rc.right - S(36)) return HTCAPTION;
+        }
+        return r;
+    }
+
+    case WM_MOUSEMOVE:
+    {
+        POINT p;
+        p.x = (short)LOWORD(lp); p.y = (short)HIWORD(lp);
+        int hv = -1;
+        for (int i = 0; i < s_swBtnN; i++)
+            if (PtInRect(&s_swBtn[i], p)) { hv = i; break; }
+        if (hv != s_swHover)
+        {
+            s_swHover = hv;
+            InvalidateRect(h, NULL, FALSE);
+            TRACKMOUSEEVENT tme;
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = h;
+            tme.dwHoverTime = 0;
+            TrackMouseEvent(&tme);
+        }
+        return 0;
+    }
+
+    case WM_MOUSELEAVE:
+        if (s_swHover != -1) { s_swHover = -1; InvalidateRect(h, NULL, FALSE); }
+        return 0;
+
+    case WM_LBUTTONDOWN:
+    {
+        POINT p;
+        p.x = (short)LOWORD(lp); p.y = (short)HIWORD(lp);
+        for (int i = 0; i < s_swBtnN; i++)
+            if (PtInRect(&s_swBtn[i], p)) { s_swDown = i; InvalidateRect(h, NULL, FALSE); break; }
+        return 0;
+    }
+
+    case WM_LBUTTONUP:
+    {
+        POINT p;
+        p.x = (short)LOWORD(lp); p.y = (short)HIWORD(lp);
+        int down = s_swDown;
+        s_swDown = -1;
+        if (down >= 0 && down < s_swBtnN && PtInRect(&s_swBtn[down], p))
+        {
+            if (s_swOutcome == 0)
+            {
+                if (down == 0) ScanWinHideToBack();   /* 后台运行 ≠ 停止 */
+                else SwStopClicked();
+            }
+            else if (down == 0)
+                PostMessageW(g_hUi ? g_hUi : h, WM_COMMAND, IDM_TOOL_VIEWLOG, 0);
+            else
+                ScanWinClose();
+            return 0;
+        }
+        if (s_swOutcome != 0 && PtInRect(&s_swCloseRect, p)) { ScanWinClose(); return 0; }
+        InvalidateRect(h, NULL, FALSE);
+        return 0;
+    }
+
+    case WM_KEYDOWN:
+        /* 运行期 Esc = 收进后台（不是停止），结果态才是关闭 */
+        if (wp == VK_ESCAPE || wp == VK_RETURN)
+        {
+            if (s_swOutcome == 0) ScanWinHideToBack();
+            else ScanWinClose();
+            return 0;
+        }
+        return 0;
+
+    case WM_CLOSE:
+        if (s_swOutcome == 0) { ScanWinHideToBack(); return 0; }
+        ScanWinClose();
+        return 0;
+
+    case WM_DESTROY:
+        KillTimer(h, 1);
+        if (s_swWnd == h) s_swWnd = NULL;
+        return 0;
+    }
+    if (msg == WM_SYSCOMMAND) return 0;
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+void ScanWinCreate(HWND owner)
+{
+    static bool clsDone = false;
+    if (!clsDone)
+    {
+        WNDCLASSEXW wc;
+        ZeroMemory(&wc, sizeof(wc));
+        wc.cbSize = sizeof(wc);
+        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.lpfnWndProc = ScanWinProc;
+        wc.hInstance = g_hInst;
+        wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+        wc.hbrBackground = NULL;
+        wc.lpszClassName = L"ClamAVGuardScan";
+        RegisterClassExW(&wc);
+        clsDone = true;
+    }
+
+    /* 上一轮的结果窗还开着：原地复用，重新变回运行态 */
+    if (ScanWinIsOpen())
+    {
+        s_swOutcome = 0;
+        s_swErr.clear();
+        s_swPct = 0;
+        s_swSpeed = 0;
+        s_swSpeedTick = 0;
+        s_swSpeedBase = 0;
+        s_swHover = -1;
+        s_swDown = -1;
+        RECT wr;
+        GetWindowRect(s_swWnd, &wr);
+        int W = wr.right - wr.left, H = SwHeight();
+        SwLayoutButtons(W, H);
+        SetWindowPos(s_swWnd, NULL, 0, 0, W, H, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+        {
+            HRGN rg = CreateRoundRectRgn(0, 0, W + 1, H + 1, S(16), S(16));
+            SetWindowRgn(s_swWnd, rg, TRUE);
+        }
+        ScanWinShow();
+        return;
+    }
+
+    s_swOutcome = 0;
+    s_swErr.clear();
+    s_swPct = 0;
+    s_swSpeed = 0;
+    s_swSpeedTick = 0;
+    s_swSpeedBase = 0;
+    s_swHover = -1;
+    s_swDown = -1;
+
+    int W = S(680), H = SwHeight();
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    int px = wa.left + ((wa.right - wa.left) - W) / 2;
+    int py = wa.top + ((wa.bottom - wa.top) - H) / 2 - S(40);
+    if (py < wa.top + S(10)) py = wa.top + S(10);
+    SwLayoutButtons(W, H);
+
+    s_swOwner = owner;
+    s_swWnd = CreateWindowExW(WS_EX_TOOLWINDOW, L"ClamAVGuardScan",
+        LS(L"扫描详情", L"Scan details"), WS_POPUP,
+        px, py, W, H, owner, NULL, g_hInst, NULL);
+    if (!s_swWnd) return;
+    {
+        HRGN wr = CreateRoundRectRgn(0, 0, W + 1, H + 1, S(16), S(16));
+        SetWindowRgn(s_swWnd, wr, TRUE);
+    }
+    SetTimer(s_swWnd, 1, 400, NULL);
+    ShowWindow(s_swWnd, SW_SHOWNORMAL);
+    UpdateWindow(s_swWnd);
+    SwSyncAnim();
+}
+
+void ScanWinFinish(bool ok, bool stopped, const std::wstring& err)
+{
+    if (!ScanWinIsOpen()) return;
+    s_swOutcome = stopped ? 3 : (ok ? 1 : 2);
+    s_swErr = err;
+    s_swDown = -1;
+    s_swHover = -1;
+
+    RECT wr;
+    GetWindowRect(s_swWnd, &wr);
+    int W = wr.right - wr.left, H = SwHeight();
+    SwLayoutButtons(W, H);
+    SetWindowPos(s_swWnd, NULL, 0, 0, W, H, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+    {
+        HRGN rg = CreateRoundRectRgn(0, 0, W + 1, H + 1, S(16), S(16));
+        SetWindowRgn(s_swWnd, rg, TRUE);
+    }
+    /* 后台跑完的任务：自动把窗口叫到前面（这是用户唯一能看结果的地方） */
+    if (!IsWindowVisible(s_swWnd))
+    {
+        ShowWindow(s_swWnd, SW_SHOWNORMAL);
+        SetForegroundWindow(s_swWnd);
+    }
+    InvalidateRect(s_swWnd, NULL, FALSE);
+    SwSyncAnim();
+}
+
 /* 自绘提示框/确认框的模态循环里会继续派发消息（含托盘菜单、快捷键），
    所以任务入口要问一句"现在是不是有提示框开着"，避免在提示框之上又起一个任务 */
 bool NoticeActive()
@@ -5772,6 +6630,13 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
             st += g_scan.sigs.empty() ? std::wstring(L"未检测到") : g_scan.sigs;
             st += L"    ·    ClamAV ";
             st += g_scan.engine.empty() ? std::wstring(L"未检测到") : (g_scan.engine + L" 就绪");
+        }
+        /* 8.0：扫描详情窗口收进后台时，状态栏给出"点插画叫回来"的提示。
+           注意这里才是真正露在界面上的那一行（底图模式不显示状态栏控件）。 */
+        if (g_scan.running && g_scan.mode != 5 && !g_scanWinShown && ScanWinIsOpen())
+        {
+            if (g_lang == LANG_EN) st += L"    ·    click the illustration for scan details";
+            else st += L"    ·    点右下插画查看扫描详情";
         }
         UITextPx(hdc, st, DK(150), DKY(1126), W - DK(150), DKY(1222),
                  DK(26), RGB(44, 92, 148), false, DT_LEFT);
@@ -6520,6 +7385,7 @@ static void OnCommand(HWND h, int id, int code)
 
     case IDM_TRAY_SHOW:    ShowMainWindow(); break;
     case IDM_TRAY_SCAN:    ScanQuick(); break;
+    case IDM_TRAY_SCANWIN: ScanWinRestore(); break;
     case IDM_TRAY_UPDATE:  UpdateDatabase(); break;
     case IDM_TRAY_EXIT:
         ShutdownApp();
@@ -7151,6 +8017,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         /* 右下角徽章：7.5.2 起只做状态指示，点击不再联动开关。
            开关统一收口到「设置 → 自动化」与托盘右键菜单，避免同一开关散落三处。 */
         if (HitBadge(mx, my)) return 0;
+        /* 8.0：插画热区 —— 把收在后台的扫描窗口叫回来 */
+        if (HitScanIllustration(mx, my)) { ScanWinRestore(); return 0; }
         break;
     }
 
@@ -7160,6 +8028,31 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         {
             int mx = (int)(short)LOWORD(lp);
             int my = (int)(short)HIWORD(lp);
+
+            /* 8.0：插画热区悬停 —— 提示气泡跟着出现/消失 */
+            {
+                bool hot = HitScanIllustration(mx, my);
+                if (hot != g_spinHot)
+                {
+                    RECT r;
+                    g_spinHot = hot;
+                    if (ScanHotRect(&r))
+                    {
+                        r.top -= DK(60);
+                        InvalidateRect(h, &r, FALSE);
+                    }
+                    if (hot)
+                    {
+                        TRACKMOUSEEVENT tme;
+                        tme.cbSize = sizeof(tme);
+                        tme.dwFlags = TME_LEAVE;
+                        tme.hwndTrack = h;
+                        tme.dwHoverTime = 0;
+                        TrackMouseEvent(&tme);
+                    }
+                }
+            }
+
             bool in = HitBadge(mx, my);
             if (in != g_badgeHover)
             {
@@ -7218,6 +8111,17 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         bool dirty = false;
         RECT u;
         u.left = u.top = u.right = u.bottom = 0;
+        if (g_spinHot)
+        {
+            g_spinHot = false;
+            RECT hr;
+            if (ScanHotRect(&hr))
+            {
+                hr.top -= DK(60);
+                u = hr;
+                dirty = true;
+            }
+        }
         if (g_badgeHover)
         {
             g_badgeHover = false;
@@ -7249,7 +8153,19 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_SETCURSOR:
     {
-        /* 徽章 7.5.2 起不可点击，光标保持默认箭头，不再给"能点"的暗示 */
+        /* 徽章 7.5.2 起不可点击，光标保持默认箭头，不再给"能点"的暗示。
+           例外：8.0 的插画热区 —— 扫描窗口收在后台时它是"点我回来"的入口 */
+        POINT p;
+        if (GetCursorPos(&p))
+        {
+            POINT c = p;
+            ScreenToClient(h, &c);
+            if (HitScanIllustration(c.x, c.y))
+            {
+                SetCursor(LoadCursorW(NULL, IDC_HAND));
+                return TRUE;
+            }
+        }
         break;
     }
 
@@ -7295,6 +8211,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                 }
                 else
                     BitBlt(hdc, 0, 0, rcAll.right, rcAll.bottom, g_cacheDC, 0, 0, SRCCOPY);
+                DrawScanHotChip(hdc);
                 DrawCapGlyph(hdc);
             }
         }
@@ -7346,6 +8263,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
                     else
                         BitBlt(hdc, r.left, r.top, w, hh, g_cacheDC, r.left, r.top, SRCCOPY);
                 }
+                DrawScanHotChip(hdc);
             }
             /* 标题栏最小化 / 关闭按钮的悬停光带（画在父窗口上，不写进底图缓存） */
             DrawCapGlyph(hdc);
@@ -7732,6 +8650,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             HMENU pm = CreatePopupMenu();
             AppendMenuW(pm, MF_STRING, IDM_TRAY_SHOW, LS(L"显示主界面", L"Show main window"));
             AppendMenuW(pm, MF_STRING, IDM_TRAY_SCAN, LS(L"快速扫描", L"Quick scan"));
+            if (ScanWinIsOpen())
+                AppendMenuW(pm, MF_STRING, IDM_TRAY_SCANWIN, LS(L"显示扫描窗口", L"Show scan window"));
             AppendMenuW(pm, MF_STRING, IDM_TRAY_UPDATE, LS(L"更新病毒库", L"Update database"));
             AppendMenuW(pm, MF_SEPARATOR, 0, NULL);
             AppendMenuW(pm, MF_STRING, IDM_TRAY_EXIT, LS(L"退出", L"Exit"));
@@ -7753,6 +8673,8 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         if (!g_exiting && g_cfg.minimizeToTray && g_trayAdded)
         {
             ShowWindow(h, SW_HIDE);
+            /* 8.0：主界面收进托盘时，扫描窗口一并收走，别让它单独悬在桌面上 */
+            if (ScanWinIsShown()) ScanWinHideToBack();
             return 0;
         }
         if (JobRunning())

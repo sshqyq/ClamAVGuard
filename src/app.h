@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 7.8.5  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 7.8.5  -  Antivirus Frontend"
-#define APP_VER     L"7.8.5"
+#define APP_TITLE   L"ClamAV Guard 8.0  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 8.0  -  Antivirus Frontend"
+#define APP_VER     L"8.0"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -201,6 +201,7 @@ enum {
 
     IDM_TRAY_SHOW = 2101,
     IDM_TRAY_SCAN,
+    IDM_TRAY_SCANWIN,       /* 8.0：把后台扫描的详情窗口叫回来 */
     IDM_TRAY_UPDATE,
     IDM_TRAY_EXIT,
 
@@ -296,6 +297,12 @@ struct ScanStats {
     int   updDbStatus[3];       /* 0 未见结果 / 1 已是最新 / 2 已更新（daily/main/bytecode） */
     int   updDbSigs[3];         /* 各库 sigs 数 */
     bool  updAnyUpdated;        /* 本次是否至少更新了一个库 */
+    /* 8.0 扫描窗口的实时统计。
+       注意与 scannedFiles 的分工：scannedFiles 最终以 clamscan 的汇总行为准，
+       下面这几个只是"扫描过程中给界面看的"，不参与结果统计。 */
+    std::wstring curFile;       /* 引擎刚刚报告的那个文件 */
+    int   skippedFiles;         /* 清单统计时被排除规则挡掉的文件数 */
+    DWORD loadMs;               /* 从启动 clamscan 到第一个文件结果的耗时（≈引擎+库载入） */
 };
 
 struct VerInfo {
@@ -626,6 +633,29 @@ bool RtClamdDbVersion(std::wstring* verOut);
 /* 7.8.4：升级在影子目录里做，换库是"改名"，进程若在两次改名之间被强杀，
    下次启动用它把备份目录里的库恢复回来（不做就等于没有病毒库）。 */
 void DbRecoverInterruptedSwap();
+
+/* ---------------- 8.0 扫描详情窗口（main.cpp） ----------------
+   手动扫描时弹出的非模态窗口：准备 / 扫描中 / 完成 三态，
+   关掉窗口不等于停止扫描（转后台，主界面插画上的放大镜继续转）。 */
+void ScanWinCreate(HWND owner);
+bool ScanWinIsOpen();
+bool ScanWinIsShown();
+void ScanWinShow();
+void ScanWinHideToBack();
+void ScanWinRestore();
+void ScanWinRefresh();
+void ScanWinFinish(bool ok, bool stopped, const std::wstring& err);
+void ScanWinClose();
+void ScanWinAnimSync();
+
+/* ---------------- 8.0 文件清单统计（scan.cpp） ----------------
+   另起一个只读线程按目标数目录，8 秒到点就停，数到的当"预计总数"。 */
+void ScanListBegin(const std::vector<std::wstring>& roots, const std::wstring& fileList);
+void ScanListEnd();
+int  ScanListFiles();     /* 已数到的文件数 */
+int  ScanListDirs();      /* 已数到的子目录数 */
+int  ScanListState();     /* 0 统计中 / 1 统计完成 / 2 到时限停止 / 3 未统计 */
+int  ScanListMs();        /* 已用时（毫秒） */
 
 /* ---------------- dialogs.cpp ---------------- */
 void ShowSettingsDialog(HWND owner);

@@ -508,16 +508,138 @@ static void LogRotateByDay()
     }
 }
 
+/* ------------------------------------------------------------------
+   8.2.0：日志落盘独立线程
+   ------------------------------------------------------------------
+   7.6.7 把"跨线程直接改界面"的问题解决了，但文件写入还留在调用线程
+   （多数时候就是 UI 线程）：每行一次 WriteFile，关键行还要 FlushFileBuffers。
+   实时防护一命中就是几十条日志，主线程跟着磁盘一起抖。
+   现在所有落盘都排到一个专门的写线程：
+     · 队列 + 自动事件，没有日志时线程纯等待，不占 CPU；
+     · 轮转/建文件/关句柄全在写线程里做，别的线程不碰 g_logFile / g_logHandle；
+     · 退出时 LogFileShutdown() 先把队列刷完再关线程，日志不丢。
+   ------------------------------------------------------------------ */
+struct LogRec { std::wstring s; bool force; };
+
+static CRITICAL_SECTION s_logWcs;
+static bool             s_logWcsReady = false;
+static std::deque<LogRec> s_logWQ;
+static HANDLE           s_logWev = NULL;
+static HANDLE           s_logWth = NULL;
+static LONG             s_logWstop = 0;
+static LONG             s_logRotForce = 0;   /* 请求"重开当天文件并重写文件头" */
+#define LOG_WQ_MAX 20000
+
+static DWORD WINAPI LogWriterProc(LPVOID);
+
+static void LogWriterEnsure()
+{
+    if (s_logWth) return;
+    static LONG init = 0;
+    if (!s_logWcsReady)
+    {
+        if (InterlockedCompareExchange(&init, 1, 0) == 0)
+        {
+            InitializeCriticalSection(&s_logWcs);
+            s_logWcsReady = true;
+        }
+        else
+        {
+            while (!s_logWcsReady) SwitchToThread();
+        }
+    }
+    if (s_logWev) return;
+    s_logWev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    if (!s_logWev) return;      /* 事件都建不出来：退回同步写（下面有兜底） */
+    DWORD tid = 0;
+    s_logWth = CreateThread(NULL, 0, LogWriterProc, NULL, 0, &tid);
+}
+
+/* 把一行交给写线程；线程没起来就当场写，宁可慢一点也不丢日志 */
+static void LogFileQueue(const std::wstring& text, bool force)
+{
+    LogWriterEnsure();
+    if (!s_logWth || !s_logWcsReady)
+    {
+        LogRotateByDay();
+        if (!g_logFile.empty()) LogFileAppend(g_logFile, text, force);
+        return;
+    }
+    EnterCriticalSection(&s_logWcs);
+    if (s_logWQ.size() >= LOG_WQ_MAX) s_logWQ.pop_front();     /* 长期不刷就丢最旧的 */
+    LogRec r;
+    r.s = text;
+    r.force = force;
+    s_logWQ.push_back(r);
+    LeaveCriticalSection(&s_logWcs);
+    SetEvent(s_logWev);
+}
+
+static DWORD WINAPI LogWriterProc(LPVOID)
+{
+    for (;;)
+    {
+        WaitForSingleObject(s_logWev, 500);
+        const bool stopping = (InterlockedCompareExchange(&s_logWstop, 0, 0) != 0);
+
+        if (InterlockedExchange(&s_logRotForce, 0))
+        {
+            LogFileClose();          /* 新会话要重写文件头 */
+            s_logRotTick = 0;
+        }
+        LogRotateByDay();            /* 每条只做一次（内部还有 2 秒节流） */
+
+        for (;;)
+        {
+            LogRec r;
+            bool got = false;
+            EnterCriticalSection(&s_logWcs);
+            if (!s_logWQ.empty())
+            {
+                r = s_logWQ.front();
+                s_logWQ.pop_front();
+                got = true;
+            }
+            LeaveCriticalSection(&s_logWcs);
+            if (!got) break;
+            if (!g_logFile.empty()) LogFileAppend(g_logFile, r.s, r.force);
+        }
+        /* 收尾时前面已经把队列清空了，这里可以直接走 */
+        if (stopping) break;
+    }
+    LogFileClose();
+    return 0;
+}
+
+/* 退出前调用：请求停止 → 等它把队列写完 → 关句柄 */
+static void LogFileShutdown()
+{
+    if (s_logWth)
+    {
+        InterlockedExchange(&s_logWstop, 1);
+        SetEvent(s_logWev);
+        WaitForSingleObject(s_logWth, 3000);
+        CloseHandle(s_logWth);
+        s_logWth = NULL;
+        if (s_logWev) { CloseHandle(s_logWev); s_logWev = NULL; }
+        return;
+    }
+    LogFileClose();                  /* 写线程没起来过（几乎不可能）：同步关 */
+}
+
 void LogLineCore(const std::wstring& s)
 {
-    LogRotateByDay();
+    /* 8.2.0：落盘交给独立的写线程（见下面的 LogFileQueue）。这里只管界面。
+       以前每条日志都要在本线程 WriteFile + 偶尔 FlushFileBuffers，
+       实时防护连续命中时（一秒几十条）主线程会被磁盘抖动带得一顿一顿。 */
+    LogFileQueue(s + L"\r\n", (s.find(L"====") != std::wstring::npos) ||
+                              (s.find(L"-----") != std::wstring::npos));
 
     /* 无界面期间（静默启动、用户还没打开主界面）先攒进环形缓冲 */
     if (!g_hLog)
     {
         if (s_logRing.size() >= 800) s_logRing.erase(s_logRing.begin());
         s_logRing.push_back(s);
-        if (!g_logFile.empty()) LogFileAppend(g_logFile, s + L"\r\n", false);
         return;
     }
 
@@ -528,13 +650,6 @@ void LogLineCore(const std::wstring& s)
     if (IsWindowVisible(g_hLog)) SendMessageW(g_hLog, EM_SCROLLCARET, 0, 0);
     g_logChars += (int)s.size() + 2;
     if (g_logChars > 260000) LogTrim();
-    if (!g_logFile.empty())
-    {
-        /* 段落标题/分隔行是关键位置，立刻落盘，崩溃后也能看到上下文 */
-        bool key = (s.find(L"====") != std::wstring::npos) ||
-                   (s.find(L"-----") != std::wstring::npos);
-        LogFileAppend(g_logFile, t, key);
-    }
 }
 
 /* ------------------------------------------------------------------
@@ -574,7 +689,8 @@ static void LogQEnsure()
         }
         else
         {
-            while (!s_logQcsReady) Sleep(0);
+            /* 8.2.0：Sleep(0) 只是让出同优先级时间片，可能空转几十万次；SwitchToThread 明确让给其它可运行线程 */
+            while (!s_logQcsReady) SwitchToThread();
         }
     }
 }
@@ -627,10 +743,9 @@ void LogLine(const std::wstring& s)
 void LogBeginSession(const std::wstring& title)
 {
     EnsureDirW(g_cfg.logDir);
-    g_logFile.clear();
-    LogFileClose();
-    s_logRotTick = 0;              /* 新会话：强制重算日志文件，绕过 2 秒节流 */
-    LogRotateByDay();
+    /* 8.2.0：文件句柄归写线程所有，这里只"请求"它换一份（重开当天文件并重写文件头）。
+       以前是在这里直接 LogFileClose + LogRotateByDay，和写线程会抢同一个句柄。 */
+    InterlockedExchange(&s_logRotForce, 1);
     LogClear();
     LogLine(LS(L"===== 会话开始 ", L"===== Session started ") + NowString(L"%Y-%m-%d %H:%M:%S") + L" =====");
     LogLine(LS(L"任务：", L"Task: ") + title);
@@ -1172,6 +1287,7 @@ static int  g_sortCol = -1;       /* -1=按发现顺序 0=文件 1=威胁 2=来�
 static int  g_sortAsc = 1;
 static bool g_threatBatch = false;/* 批量处置进行中：抑制逐条刷新，最后统一重建 */
 static bool s_sortPending = false;/* 7.6.7：扫描/批量期间挂起的排序，收尾时补一次 */
+static bool s_listRebuild = false;/* 8.2.0：整表重建中，逐行插入阶段不做排序/滚动 */
 
 static HWND g_hSumInfo  = NULL;
 static HWND g_hFltBtn   = NULL;
@@ -1299,10 +1415,10 @@ void AddThreatRow(const ThreatItem& t, int dataIndex)
         /* 7.6.7：扫描/批量进行中不逐条重排 —— N 条命中就是 N 次全表排序
            （SendMessage 的 LVM_SORTITEMSEX，O(n^2 log n)），界面会卡死。
            先挂起，等收尾时统一排一次。 */
-        if (g_threatBatch || g_scan.running) s_sortPending = true;
+        if (g_threatBatch || g_scan.running || s_listRebuild) s_sortPending = true;
         else ApplyThreatSort();
     }
-    else if (!g_threatBatch && !g_scan.running)
+    else if (!g_threatBatch && !g_scan.running && !s_listRebuild)
         SendMessageW(g_hList, LVM_ENSUREVISIBLE, (WPARAM)row, FALSE);
     RefreshThreatSummary();
 }
@@ -1339,10 +1455,24 @@ static void RebuildThreatListInt()
 {
     if (!g_hList) return;
     s_sumRebuild = true;                        /* 7.8.2：重建期间汇总只记账，最后刷一次 */
+    /* 8.2.0：整表重建期间关掉重绘并一次性告知总行数。
+       以前是"边删边插边刷"，N 条记录就有 N 次重画 + N 次滚动条重算，
+       上百条命中时能明显看出列表在抖。现在冻结重绘、预先分配行数，收尾只刷一屏。
+       同理，排序也挂起：以前每一行插入都可能触发一次全表 LVM_SORTITEMSEX。 */
+    SendMessageW(g_hList, WM_SETREDRAW, FALSE, 0);
     SendMessageW(g_hList, LVM_DELETEALLITEMS, 0, 0);
+    SendMessageW(g_hList, LVM_SETITEMCOUNT, (WPARAM)g_threats.size(), 0);
+    bool sortWasPending = s_sortPending;
+    s_listRebuild = true;                       /* 让 AddThreatRow 别逐条排 */
     size_t i;
     for (i = 0; i < g_threats.size(); i++)
         AddThreatRow(g_threats[i], (int)i);
+    s_listRebuild = false;
+    s_sortPending = sortWasPending;
+    /* 插完统一排一次（原来是每插一行就可能排一次） */
+    if (g_sortCol >= 0 && !g_threatBatch && !g_scan.running) ApplyThreatSort();
+    SendMessageW(g_hList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_hList, NULL, TRUE);
     s_sumRebuild = false;
     FlushThreatSummary();
 }
@@ -1643,7 +1773,8 @@ void ExportThreatsCsv(HWND owner)
     }
     wchar_t path[MAX_PATH];
     ZeroMemory(path, sizeof(path));
-    wsprintfW(path, L"ClamAVGuard-结果-%s.csv", NowString(L"%Y%m%d-%H%M%S").c_str());
+    _snwprintf(path, MAX_PATH - 1, L"ClamAVGuard-结果-%s.csv", NowString(L"%Y%m%d-%H%M%S").c_str());
+    path[MAX_PATH - 1] = 0;
 
     /* 调试开关：CLAMV_CSV_TEST=<全路径> 直接写这个文件，跳过另存为对话框（离屏核对 CSV 用） */
     bool csvAuto = false;
@@ -4103,12 +4234,51 @@ static void DrawWarnIcon(HDC hdc, int x, int y, int sz)
     SelectObject(hdc, of);
 }
 
-/* 7.6.9：升级确认页总结的专用绘制（白色面板已经由 DrawPanel 画好） */
-static HFONT NtFontPx(int px, bool bold)
+/* 7.6.9：升级确认页总结的专用绘制（白色面板已经由 DrawPanel 画好）
+   8.2.0：给"每帧都在画"的窗口加一份字体缓存。
+   以前扫描窗 400 ms 一帧、每帧 6 个 CreateFontW，一小时就是几万个 GDI
+   对象新建/销毁；现在这些高频路径改用 NtFontCached（调用方不要删），
+   只画一次的静态面板仍用 NtFontPx 自己建、自己删。 */
+static HFONT NtFontPxRaw(int realPx, bool bold)
 {
-    return CreateFontW(-S(px), 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
+    return CreateFontW(-realPx, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, FALSE, FALSE, FALSE,
                        DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                        DEFAULT_PITCH | FF_DONTCARE, L"Microsoft YaHei UI");
+}
+
+static HFONT NtFontPx(int px, bool bold)
+{
+    return NtFontPxRaw(S(px), bold);
+}
+
+#define kFontCacheMax 32
+struct FontCacheSlot { int px; bool bold; HFONT f; };
+static FontCacheSlot s_fontCache[kFontCacheMax];
+static int s_fontCacheN = 0;
+
+static HFONT NtFontCached(int px, bool bold)
+{
+    const int realPx = S(px);        /* 缩放后才是真正的字号，缓存键也用它 */
+    for (int i = 0; i < s_fontCacheN; i++)
+        if (s_fontCache[i].px == realPx && s_fontCache[i].bold == bold)
+            return s_fontCache[i].f;
+    HFONT f = NtFontPxRaw(realPx, bold);
+    if (f && s_fontCacheN < kFontCacheMax)
+    {
+        s_fontCache[s_fontCacheN].px = realPx;
+        s_fontCache[s_fontCacheN].bold = bold;
+        s_fontCache[s_fontCacheN].f = f;
+        s_fontCacheN++;
+    }
+    return f;
+}
+
+/* 退出前调用：所有窗口都销毁之后再释放缓存里的字体 */
+void FontCacheRelease()
+{
+    for (int i = 0; i < s_fontCacheN; i++)
+        if (s_fontCache[i].f) DeleteObject(s_fontCache[i].f);
+    s_fontCacheN = 0;
 }
 
 static void NtPaintSummary(HDC hdc, const RECT& rc)
@@ -4150,35 +4320,32 @@ static void NtPaintSummary(HDC hdc, const RECT& rc)
         }
         else
         {
-            HFONT fi = NtFontPx(15, true);
+            HFONT fi = NtFontCached(15, true);
             HGDIOBJ of0 = SelectObject(hdc, fi);
             SetTextColor(hdc, RGB(255, 255, 255));
             RECT ir = { cx - r, cy - r, cx + r + 1, cy + r + 1 };
             DrawTextW(hdc, L"i", -1, &ir, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
             SelectObject(hdc, of0);
-            DeleteObject(fi);
         }
     }
 
     /* 主结论 */
     {
-        HFONT fh = NtFontPx(18, true);
+        HFONT fh = NtFontCached(18, true);
         HGDIOBJ of = SelectObject(hdc, fh);
         SetTextColor(hdc, cDark);
         RECT hr = { x0 + S(34), S(84), xr, S(116) };
         DrawTextW(hdc, g_ntSum.headline.c_str(), -1, &hr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(hdc, of);
-        DeleteObject(fh);
     }
     /* 副说明 */
     {
-        HFONT fs = NtFontPx(13, false);
+        HFONT fs = NtFontCached(13, false);
         HGDIOBJ of = SelectObject(hdc, fs);
         SetTextColor(hdc, cGray);
         RECT sr = { x0 + S(34), S(116), xr, S(140) };
         DrawTextW(hdc, g_ntSum.subline.c_str(), -1, &sr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(hdc, of);
-        DeleteObject(fs);
     }
 
     /* 版本变化卡片： 病毒库版本 旧版本 → 新版本 [ +N 种 ] */
@@ -4195,9 +4362,9 @@ static void NtPaintSummary(HDC hdc, const RECT& rc)
         DeleteObject(cb);
         DeleteObject(cp);
 
-        HFONT fk = NtFontPx(13, false);
-        HFONT fv = NtFontPx(20, true);
-        HFONT fa = NtFontPx(16, true);
+        HFONT fk = NtFontCached(13, false);
+        HFONT fv = NtFontCached(20, true);
+        HFONT fa = NtFontCached(16, true);
         HGDIOBJ of0 = SelectObject(hdc, fk);
         SetTextColor(hdc, cGray);
         RECT kr = { x0 + S(18), S(152), x0 + S(144), S(220) };
@@ -4218,9 +4385,6 @@ static void NtPaintSummary(HDC hdc, const RECT& rc)
         RECT nr = { x0 + S(258), S(152), x0 + S(348), S(220) };
         DrawTextW(hdc, g_ntSum.newVer.c_str(), -1, &nr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(hdc, of0);
-        DeleteObject(fk);
-        DeleteObject(fv);
-        DeleteObject(fa);
 
         /* 右侧徽章 */
         {
@@ -4235,19 +4399,18 @@ static void NtPaintSummary(HDC hdc, const RECT& rc)
             SelectObject(hdc, op2);
             DeleteObject(bb);
             DeleteObject(bp);
-            HFONT fb = NtFontPx(14, true);
+            HFONT fb = NtFontCached(14, true);
             HGDIOBJ ofb = SelectObject(hdc, fb);
             SetTextColor(hdc, upd ? cGreen : cBlue);
             DrawTextW(hdc, g_ntSum.deltaText.c_str(), -1, &bd, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
             SelectObject(hdc, ofb);
-            DeleteObject(fb);
         }
     }
 
     /* 键值行 */
     {
-        HFONT fk = NtFontPx(13, false);
-        HFONT fv = NtFontPx(13, true);
+        HFONT fk = NtFontCached(13, false);
+        HFONT fv = NtFontCached(13, true);
         int y = S(232);
         for (int i = 0; i < (int)g_ntSum.rows.size(); i++)
         {
@@ -4273,20 +4436,17 @@ static void NtPaintSummary(HDC hdc, const RECT& rc)
             SelectObject(hdc, of0);
             y += S(31);
         }
-        DeleteObject(fk);
-        DeleteObject(fv);
     }
 
     /* 脚注 */
     if (!g_ntSum.footer.empty())
     {
-        HFONT fn = NtFontPx(12, false);
+        HFONT fn = NtFontCached(12, false);
         HGDIOBJ of = SelectObject(hdc, fn);
         SetTextColor(hdc, cGray);
         RECT nr = { x0, H - S(56) - S(26), xr, H - S(56) - S(4) };
         DrawTextW(hdc, g_ntSum.footer.c_str(), -1, &nr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(hdc, of);
-        DeleteObject(fn);
     }
 }
 
@@ -4587,7 +4747,7 @@ static int ShowNoticeEx(HWND owner, const wchar_t* title, const std::wstring& bo
         WNDCLASSEXW wc;
         ZeroMemory(&wc, sizeof(wc));
         wc.cbSize = sizeof(wc);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.style = CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW;   /* 8.2.0：弹窗补系统投影 */
         wc.lpfnWndProc = NoticeProc;
         wc.hInstance = g_hInst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
@@ -4820,7 +4980,8 @@ static void UwPaint(HDC hdc, const RECT& rc)
     }
     SelectObject(hdc, g_fUI);
     SetTextColor(hdc, RGB(226, 238, 252));
-    DrawTextW(hdc, L"×", -1, &g_uwCloseRect, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    /* 8.2.0：标题栏不再画 ×。运行中关不掉（只有"中止升级"），
+       结束后窗口下方有明确的"关闭"按钮，右上角那个 × 只会让人误以为能直接关。 */
 
     /* 正文面板 */
     RECT panel;
@@ -4832,7 +4993,7 @@ static void UwPaint(HDC hdc, const RECT& rc)
 
     /* 顶部一行说明 + 当前库版本 */
     {
-        HGDIOBJ of = SelectObject(hdc, NtFontPx(15, true));
+        HGDIOBJ of = SelectObject(hdc, NtFontCached(15, true));
         SetTextColor(hdc, cDark);
         RECT tr;
         tr.left = x0; tr.right = xr; tr.top = S(76); tr.bottom = S(102);
@@ -4846,7 +5007,7 @@ static void UwPaint(HDC hdc, const RECT& rc)
         DrawTextW(hdc, t.c_str(), -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
         SelectObject(hdc, of);
 
-        HGDIOBJ of2 = SelectObject(hdc, NtFontPx(12, false));
+        HGDIOBJ of2 = SelectObject(hdc, NtFontCached(12, false));
         SetTextColor(hdc, cGray);
         RECT vr;
         vr.left = x0; vr.right = xr; vr.top = S(102); vr.bottom = S(124);
@@ -4888,7 +5049,7 @@ static void UwPaint(HDC hdc, const RECT& rc)
 
             UwDrawMark(hdc, x0 + S(12), y + S(14), st);
 
-            HGDIOBJ of = SelectObject(hdc, NtFontPx(13, st == 1 || st == 2 || st == 3));
+            HGDIOBJ of = SelectObject(hdc, NtFontCached(13, st == 1 || st == 2 || st == 3));
             SetTextColor(hdc, st == 2 ? cRed : (st == 3 ? cBlue : (st == 0 ? cGray : cDark)));
             RECT tr;
             tr.left = x0 + S(34); tr.right = xr - S(120); tr.top = y; tr.bottom = y + S(28);
@@ -4911,7 +5072,7 @@ static void UwPaint(HDC hdc, const RECT& rc)
                 note = LS(L"未完成", L"not completed");
             if (!note.empty())
             {
-                HGDIOBJ of3 = SelectObject(hdc, NtFontPx(12, false));
+                HGDIOBJ of3 = SelectObject(hdc, NtFontCached(12, false));
                 SetTextColor(hdc, st == 2 ? cRed : cGray);
                 RECT nr;
                 nr.left = xr - S(120); nr.right = xr; nr.top = y; nr.bottom = y + S(28);
@@ -4967,14 +5128,14 @@ static void UwPaint(HDC hdc, const RECT& rc)
             RECT pr;
             pr.left = xr - S(60); pr.right = xr; pr.top = bar.bottom + S(14); pr.bottom = bar.bottom + S(38);
             SetTextColor(hdc, cBlue);
-            HGDIOBJ of2 = SelectObject(hdc, NtFontPx(13, true));
+            HGDIOBJ of2 = SelectObject(hdc, NtFontCached(13, true));
             DrawTextW(hdc, (WInt(pct) + L"%").c_str(), -1, &pr, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
             SelectObject(hdc, of2);
             SelectObject(hdc, of);
         }
 
         {
-            HGDIOBJ of = SelectObject(hdc, NtFontPx(12, false));
+            HGDIOBJ of = SelectObject(hdc, NtFontCached(12, false));
             SetTextColor(hdc, cGray);
             RECT tr;
             tr.left = x0; tr.right = xr; tr.top = yPanel + S(72); tr.bottom = yPanel + S(96);
@@ -5000,7 +5161,8 @@ static void UwPaint(HDC hdc, const RECT& rc)
         int y = yPanel + S(24);
         if (!g_uwOk)
         {
-            HGDIOBJ of = SelectObject(hdc, NtFontPx(12, false));
+            /* 8.2.0：这里以前每次重绘 CreateFontW 且从不 DeleteObject，失败态停久了就是一路漏 */
+            HGDIOBJ of = SelectObject(hdc, NtFontCached(12, false));
             SetTextColor(hdc, RGB(150, 60, 66));
             RECT tr;
             tr.left = x0; tr.right = xr; tr.top = y; tr.bottom = H - S(70);
@@ -5010,8 +5172,9 @@ static void UwPaint(HDC hdc, const RECT& rc)
         }
         else if (g_uwHasSum)
         {
-            HFONT fk = NtFontPx(12, false);
-            HFONT fv = NtFontPx(12, true);
+            /* 8.2.0：改缓存字体，画完不删（缓存归进程所有） */
+            HFONT fk = NtFontCached(12, false);
+            HFONT fv = NtFontCached(12, true);
             int n = (int)g_uwSum.rows.size();
             if (n > 4) n = 4;
             for (int i = 0; i < n; i++)
@@ -5029,8 +5192,7 @@ static void UwPaint(HDC hdc, const RECT& rc)
                 SelectObject(hdc, ofk);
                 y += S(30);
             }
-            DeleteObject(fk);
-            DeleteObject(fv);
+            /* 缓存字体不在这里释放 */
         }
     }
 
@@ -5069,6 +5231,41 @@ static void UwPaint(HDC hdc, const RECT& rc)
     }
 }
 
+/* 8.2.0：窗口级双缓冲缓存。
+   以前每次 WM_PAINT 都 CreateCompatibleBitmap（扫描窗 850×708 ≈ 2.4 MB，
+   400 ms 一次），一小时就是几千次大块位图分配；现在按窗口尺寸缓存一张，
+   只有尺寸变了才重建。 */
+struct BackBuf { HDC dc; HBITMAP bmp; HGDIOBJ old; int w, h; };
+static BackBuf s_uwBuf = { NULL, NULL, NULL, 0, 0 };   /* 升级窗口 */
+static BackBuf s_swBuf = { NULL, NULL, NULL, 0, 0 };   /* 扫描详情窗口 */
+
+static void BackBufRelease(BackBuf* b)
+{
+    if (!b->dc) return;
+    if (b->bmp)
+    {
+        SelectObject(b->dc, b->old);
+        DeleteObject(b->bmp);
+    }
+    DeleteDC(b->dc);
+    b->dc = NULL; b->bmp = NULL; b->old = NULL; b->w = 0; b->h = 0;
+}
+
+static bool BackBufEnsure(BackBuf* b, int w, int h)
+{
+    if (b->dc && b->w == w && b->h == h) return true;
+    BackBufRelease(b);
+    HDC screen = GetDC(NULL);
+    b->dc  = CreateCompatibleDC(screen);
+    b->bmp = CreateCompatibleBitmap(screen, w, h);
+    ReleaseDC(NULL, screen);
+    if (!b->dc || !b->bmp) { BackBufRelease(b); return false; }
+    b->old = SelectObject(b->dc, b->bmp);
+    b->w = w;
+    b->h = h;
+    return true;
+}
+
 static void UwPaintWindow(HWND h)
 {
     PAINTSTRUCT ps;
@@ -5077,25 +5274,15 @@ static void UwPaintWindow(HWND h)
     GetClientRect(h, &rc);
     if (rc.right > 0 && rc.bottom > 0)
     {
-        HDC mem = CreateCompatibleDC(hdc);
-        HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, rc.right, rc.bottom) : NULL;
-        if (mem && bmp)
+        if (BackBufEnsure(&s_uwBuf, rc.right, rc.bottom))
         {
-            HGDIOBJ ob = SelectObject(mem, bmp);
-            UwPaint(mem, rc);
+            UwPaint(s_uwBuf.dc, rc);
             RECT r = ps.rcPaint;
             if (r.right <= r.left || r.bottom <= r.top) r = rc;
-            BitBlt(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, r.left, r.top, SRCCOPY);
-            SelectObject(mem, ob);
-            DeleteObject(bmp);
-            DeleteDC(mem);
+            BitBlt(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, s_uwBuf.dc, r.left, r.top, SRCCOPY);
         }
         else
-        {
             UwPaint(hdc, rc);
-            if (bmp) DeleteObject(bmp);
-            if (mem) DeleteDC(mem);
-        }
     }
     EndPaint(h, &ps);
 }
@@ -5123,8 +5310,8 @@ static void UwLayoutButtons(int W, int H)
         g_uwBtn[i].bottom = H - S(14);
         g_uwBtn[i].top = g_uwBtn[i].bottom - bh;
     }
-    g_uwCloseRect.left = W - S(40); g_uwCloseRect.right = W - S(10);
-    g_uwCloseRect.top = S(8);       g_uwCloseRect.bottom = S(44);
+    /* 8.2.0：不再有 × 热区，置成空矩形，点击判定自然失效 */
+    SetRectEmpty(&g_uwCloseRect);
 }
 
 static void UwAbort()
@@ -5232,7 +5419,7 @@ static LRESULT CALLBACK UpdateWinProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             }
             return 0;
         }
-        if (g_uwDone && PtInRect(&g_uwCloseRect, p)) { UwCloseWin(); return 0; }
+        /* 8.2.0：× 已移除，不再有"点标题栏右侧关窗"的路径 */
         InvalidateRect(h, NULL, FALSE);
         return 0;
     }
@@ -5249,6 +5436,7 @@ static LRESULT CALLBACK UpdateWinProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
 
     case WM_DESTROY:
         KillTimer(h, 1);
+        BackBufRelease(&s_uwBuf);      /* 8.2.0：随手放掉缓存位图 */
         if (g_uwWnd == h) g_uwWnd = NULL;
         return 0;
     }
@@ -5271,7 +5459,7 @@ bool UpdWinCreate(HWND owner)
         WNDCLASSEXW wc;
         ZeroMemory(&wc, sizeof(wc));
         wc.cbSize = sizeof(wc);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.style = CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW;   /* 8.2.0：系统投影 */
         wc.lpfnWndProc = UpdateWinProc;
         wc.hInstance = g_hInst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
@@ -5395,7 +5583,8 @@ static std::wstring s_swErr;
 
 static const int SW_STAGE_N = 5;
 
-static HFONT SwFont(int px, bool bold) { return NtFontPx(px, bold); }
+/* 8.2.0：扫描窗的字体全部走缓存（每次重绘不再 CreateFontW） */
+static HFONT SwFont(int px, bool bold) { return NtFontCached(px, bold); }
 
 static void SwDraw(HDC hdc, HFONT f, const std::wstring& s, int l, int t, int r, int b,
                    COLORREF col, UINT align)
@@ -5814,12 +6003,7 @@ static void SwPaint(HDC hdc, const RECT& rc)
         DrawTextW(hdc, cap, -1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     }
 
-    DeleteObject(fSmall);
-    DeleteObject(fBody);
-    DeleteObject(fBodyB);
-    DeleteObject(fMid);
-    DeleteObject(fTitle);
-    DeleteObject(fBig);
+    /* 8.2.0：字体由 NtFontCached 统一持有，窗口这里不再 DeleteObject */
 }
 
 static void SwPaintWindow(HWND h)
@@ -5830,25 +6014,15 @@ static void SwPaintWindow(HWND h)
     GetClientRect(h, &rc);
     if (rc.right > 0 && rc.bottom > 0)
     {
-        HDC mem = CreateCompatibleDC(hdc);
-        HBITMAP bmp = mem ? CreateCompatibleBitmap(hdc, rc.right, rc.bottom) : NULL;
-        if (mem && bmp)
+        if (BackBufEnsure(&s_swBuf, rc.right, rc.bottom))
         {
-            HGDIOBJ ob = SelectObject(mem, bmp);
-            SwPaint(mem, rc);
+            SwPaint(s_swBuf.dc, rc);
             RECT r = ps.rcPaint;
             if (r.right <= r.left || r.bottom <= r.top) r = rc;
-            BitBlt(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, mem, r.left, r.top, SRCCOPY);
-            SelectObject(mem, ob);
-            DeleteObject(bmp);
-            DeleteDC(mem);
+            BitBlt(hdc, r.left, r.top, r.right - r.left, r.bottom - r.top, s_swBuf.dc, r.left, r.top, SRCCOPY);
         }
         else
-        {
             SwPaint(hdc, rc);
-            if (bmp) DeleteObject(bmp);
-            if (mem) DeleteDC(mem);
-        }
     }
     EndPaint(h, &ps);
 }
@@ -6108,6 +6282,7 @@ static LRESULT CALLBACK ScanWinProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
         LogLine(LS(L"[窗口] 扫描窗口关闭（结果态=", L"[Window] scan window destroyed (result=")
                 + WInt(s_swOutcome != 0 ? 1 : 0) + L")");
         KillTimer(h, 1);
+        BackBufRelease(&s_swBuf);      /* 8.2.0：随手放掉缓存位图 */
         if (s_swWnd == h) s_swWnd = NULL;
         return 0;
     }
@@ -6123,7 +6298,7 @@ void ScanWinCreate(HWND owner)
         WNDCLASSEXW wc;
         ZeroMemory(&wc, sizeof(wc));
         wc.cbSize = sizeof(wc);
-        wc.style = CS_HREDRAW | CS_VREDRAW;
+        wc.style = CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW;   /* 8.2.0：系统投影 */
         wc.lpfnWndProc = ScanWinProc;
         wc.hInstance = g_hInst;
         wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
@@ -6227,11 +6402,13 @@ bool NoticeActive()
 /* 与主界面同风格的是/否确认框：右侧按钮为主操作，Esc 等同取消。
    返回 true = 点了"确定/开始"那一侧。 */
 bool ShowConfirm(HWND owner, const wchar_t* title, const std::wstring& body,
-                 const wchar_t* okLabel, const wchar_t* cancelLabel)
+                 const wchar_t* okLabel, const wchar_t* cancelLabel, bool defaultCancel)
 {
     const wchar_t* labels[2] = { cancelLabel ? cancelLabel : LS(L"取消", L"Cancel"),
                                  okLabel ? okLabel : LS(L"确定", L"OK") };
-    int r = ShowNoticeEx(owner, title, body, false, labels, 2, 1, 0);
+    /* 8.2.0：defaultCancel —— 删除/清空这类不可撤销的操作，默认焦点放在"取消"上，
+       回车不再等于"我确定"（对齐原来 MessageBox 的 MB_DEFBUTTON2 行为） */
+    int r = ShowNoticeEx(owner, title, body, false, labels, 2, defaultCancel ? 0 : 1, 0);
     return r == 1;
 }
 
@@ -6696,6 +6873,8 @@ static void PaintBitmapUI(HDC hdc, int W, int H)
         std::wstring st;
         std::wstring prot;
         if (g_scan.running && g_scan.mode != 5) prot = LS(L"正在扫描", L"Scanning");
+        /* 8.2.0：收尾那几秒单独给一句，别继续显示"安全" */
+        else if (g_cfg.rtEnabled && RtStopping()) prot = LS(L"实时防护正在停止", L"RT stopping");
         else if (g_cfg.rtEnabled && RtIsActive()) prot = LS(L"安全", L"Safe");
         else if (g_cfg.rtEnabled) prot = LS(L"实时防护启动中", L"RT starting");
         else prot = LS(L"正常", L"Normal");
@@ -7320,9 +7499,9 @@ static void OpenTodayLog(HWND h)
         MessageBoxW(h, LS(L"还没有设置日志目录。", L"Log folder is not set."), APP_NAME, MB_ICONINFORMATION);
         return;
     }
-    LogRotateByDay();          /* 跨零点时先切到新文件，避免打开昨天那份 */
-    std::wstring f = g_logFile;
-    if (f.empty()) f = JoinPath(g_cfg.logDir, NowString(L"%Y-%m-%d") + L".log");
+    /* 8.2.0：不再直接调 LogRotateByDay / 读 g_logFile（那是写线程的私有状态），
+       按"当天日志"规则自己算路径即可？—— 路径规则就是 logDir\<日期>.log。 */
+    std::wstring f = JoinPath(g_cfg.logDir, NowString(L"%Y-%m-%d") + L".log");
     if (!FileExistsW(f))
     {
         MessageBoxW(h, (LS(L"今天的日志还没有内容。\n", L"No log content for today yet.\n") + f).c_str(),
@@ -7504,6 +7683,15 @@ typedef BOOL (WINAPI *PFN_MiniDumpWriteDump)(HANDLE, DWORD, HANDLE, DWORD,
                                              void*, void*, void*);
 
 static std::wstring g_crashDir;        /* 由主线程在启动时填好（崩溃时只读） */
+static HMODULE     g_dbghelp = NULL;   /* 8.2.0：启动时预加载，崩溃时不再 LoadLibrary */
+
+/* 8.2.0：崩溃时最怕"堆已经不可信"，这时候再去 LoadLibrary（要分配内存、要读磁盘、
+   可能要弹安全软件对话框）很容易失败，于是最需要 dump 的那次反而没有 dump。
+   所以启动早期就把 dbghelp 加载好，崩溃处理器只做 GetProcAddress。 */
+void CrashPreload()
+{
+    if (!g_dbghelp) g_dbghelp = LoadLibraryW(L"dbghelp.dll");
+}
 
 static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
 {
@@ -7515,20 +7703,26 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
     {
         SYSTEMTIME st;
         GetLocalTime(&st);
-        wsprintfW(stamp, L"%04d%02d%02d-%02d%02d%02d",
-                  st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        /* 8.2.0：wsprintfW 没有长度参数，是"无界"接口。崩溃处理器里尤其不能赌，
+           全部换成带尺寸的 _snwprintf，并手动补结尾 0（老 msvcrt 截断时不补）。 */
+        _snwprintf(stamp, 31, L"%04d%02d%02d-%02d%02d%02d",
+                   st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+        stamp[31] = 0;
     }
 
     wchar_t dir[MAX_PATH * 2];
     dir[0] = 0;
-    lstrcpynW(dir, g_crashDir.c_str(), 400);      /* 先截断，后面 wsprintf 才不会溢出 */
+    lstrcpynW(dir, g_crashDir.c_str(), 400);      /* 先截断，后面格式化才不会溢出 */
     if (!dir[0]) GetTempPathW(400, dir);
 
     wchar_t dmp[MAX_PATH * 2];
-    wsprintfW(dmp, L"%s\\crash-%s.dmp", dir, stamp);
+    dmp[0] = 0;
+    _snwprintf(dmp, MAX_PATH * 2 - 1, L"%s\\crash-%s.dmp", dir, stamp);
+    dmp[MAX_PATH * 2 - 1] = 0;
 
     BOOL dumped = FALSE;
-    HMODULE dbg = LoadLibraryW(L"dbghelp.dll");
+    HMODULE dbg = g_dbghelp;              /* 8.2.0：已预加载；万一没加载上再兜一次 */
+    if (!dbg) dbg = LoadLibraryW(L"dbghelp.dll");
     if (dbg)
     {
         PFN_MiniDumpWriteDump pfn =
@@ -7550,14 +7744,17 @@ static LONG WINAPI CrashFilter(EXCEPTION_POINTERS* ep)
     /* 次启动要看的那一行现场说明 */
     {
         wchar_t txt[MAX_PATH * 2];
-        wsprintfW(txt, L"%s\\last-crash.txt", dir);
+        _snwprintf(txt, MAX_PATH * 2 - 1, L"%s\\last-crash.txt", dir);
+        txt[MAX_PATH * 2 - 1] = 0;
         HANDLE f = CreateFileW(txt, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS,
                                FILE_ATTRIBUTE_NORMAL, NULL);
         if (f != INVALID_HANDLE_VALUE)
         {
             wchar_t wbuf[600];
-            wsprintfW(wbuf, L"time=%s\r\nexception=0x%08X\r\ndump=%s\r\n",
-                      stamp, (unsigned)code, dumped ? dmp : L"(no dump)");
+            wbuf[0] = 0;
+            _snwprintf(wbuf, 599, L"time=%s\r\nexception=0x%08X\r\ndump=%s\r\n",
+                       stamp, (unsigned)code, dumped ? dmp : L"(no dump)");
+            wbuf[599] = 0;
             char buf[1600];
             int n = WideCharToMultiByte(CP_UTF8, 0, wbuf, -1, buf, sizeof(buf) - 1, NULL, NULL);
             if (n > 0)
@@ -7576,6 +7773,7 @@ static void InitCrashHandler()
 {
     g_crashDir = g_cfg.logDir.empty() ? JoinPath(AppRootDir(), L"logs") : g_cfg.logDir;
     EnsureDirW(g_crashDir);
+    CrashPreload();                     /* 8.2.0：先把 dbghelp 拉进来 */
     SetUnhandledExceptionFilter(CrashFilter);
 }
 
@@ -7627,7 +7825,7 @@ int CpuPercentWindow()
         }
         else
         {
-            while (!csReady) Sleep(0);
+            while (!csReady) SwitchToThread();
         }
     }
 
@@ -7756,8 +7954,14 @@ static void ShutdownApp()
     KillClamResidue();       /* 兜底：Job 释放到进程退出之间清掉任何残留的 clam* 子进程 */
     TrayRemove(g_hHost ? g_hHost : g_hMain);
     if (g_hAccel) { DestroyAcceleratorTable(g_hAccel); g_hAccel = NULL; }
+    /* 8.2.0：弹窗的缓存位图与字体缓存都在这里收尾。
+       代码顺序上 g_hMain 到这里还没销毁，但两边缓存的位图/字体都只是"进程内私有资源"，
+       提前放掉不会有窗口再拿它们往屏幕上画（后续只剩 WM_DESTROY 的默认处理）。 */
+    BackBufRelease(&s_uwBuf);
+    BackBufRelease(&s_swBuf);
+    FontCacheRelease();
     LogDrainQueue();         /* 7.6.7：把工作线程排队的日志行刷完，再关文件 */
-    LogFileClose();          /* 退出前把日志缓冲落盘并关句柄 */
+    LogFileShutdown();       /* 8.2.0：写线程把队列写干净后自己关句柄 */
 }
 
 /* ==================================================================
@@ -8560,7 +8764,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_APP_DONE:
-        OnJobFinished((DWORD)wp);
+        OnJobFinished((DWORD)wp, (DWORD)lp);
         return 0;
 
     case WM_APP_VERINFO:

@@ -20,6 +20,10 @@
 #endif
 
 #include <windows.h>
+/* 8.2.0：老 SDK（GCC 3.4 自带的 MinGW 头）里没有 CS_DROPSHADOW，值来自 winuser.h */
+#ifndef CS_DROPSHADOW
+#define CS_DROPSHADOW 0x00020000
+#endif
 #include <commctrl.h>
 #include <commdlg.h>
 #include <shellapi.h>
@@ -28,9 +32,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 8.0.1  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 8.0.1  -  Antivirus Frontend"
-#define APP_VER     L"8.0.1"
+#define APP_TITLE   L"ClamAV Guard 8.2.0  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 8.2.0  -  Antivirus Frontend"
+#define APP_VER     L"8.2.0"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -49,7 +53,7 @@ inline std::wstring LSW(const std::wstring& zh, const std::wstring& en)
 
 /* ---------------- 自定义消息 ---------------- */
 #define WM_APP_BATCH    (WM_APP + 1)   /* LPARAM = new std::wstring (多行输出) */
-#define WM_APP_DONE     (WM_APP + 2)   /* WPARAM = 进程退出码 */
+#define WM_APP_DONE     (WM_APP + 2)   /* WPARAM = 退出码，LPARAM = 任务号（8.2.0 起） */
 #define WM_APP_VERINFO  (WM_APP + 3)   /* LPARAM = new VerInfo */
 #define WM_APP_TRAY     (WM_APP + 4)
 #define WM_APP_RT       (WM_APP + 5)   /* LPARAM = new RtEvent（实时防护事件） */
@@ -441,6 +445,7 @@ bool ContainsW(const std::wstring& s, const wchar_t* p);
 std::vector<std::wstring> SplitLines(const std::wstring& s);
 std::vector<std::wstring> SplitW(const std::wstring& s, wchar_t sep);
 bool FileExistsW(const std::wstring& p);
+std::wstring LongPathW(const std::wstring& p);   /* 8.2.0：超长路径加 \\?\ 前缀 */
 bool DirExistsW(const std::wstring& p);
 bool EnsureDirW(const std::wstring& p);
 std::wstring JoinPath(const std::wstring& a, const std::wstring& b);
@@ -482,10 +487,17 @@ std::wstring BuildFreshclamConf(const Settings& s);
 bool EnsureFreshclamConf(bool overwrite);
 
 /* ---------------- proc.cpp ---------------- */
+/* 8.2.0：用户主动中止时子进程的退出码。
+   必须与 clamscan 自己的 0/1/2 区分开：1 表示"发现威胁"，
+   以前中止复用了 1，结果页会把"停止"写成"发现 0 个威胁" */
+#define JOB_EXIT_STOPPED 0xE1u
+
 bool RunCapture(const std::wstring& exe, const std::wstring& args,
-                std::wstring& output, DWORD timeoutMs, DWORD* exitCode);
-bool StartJob(const std::wstring& exe, const std::wstring& args);
+                std::wstring& output, DWORD timeoutMs, DWORD* exitCode,
+                bool* timedOut = NULL);
+bool StartJob(const std::wstring& exe, const std::wstring& args, DWORD* jobId = NULL);
 void StopJob();
+DWORD JobLastError();        /* 8.2.0：最近一次启动子进程失败的系统错误码 */
 void KillClamResidue();      /* 退出兜底：清掉本程序的 ClamAV 子进程残留 */
 bool JobRunning();
 /* 进程守护 Job：进程一退出（含被强杀）就把所有子进程（clamscan / freshclam / clamd）一起收掉 */
@@ -505,7 +517,8 @@ void ScanFiles(const std::vector<std::wstring>& files);
 void UpdateDatabase();
 void StopScan();
 void OnOutputLine(const std::wstring& line);
-void OnJobFinished(DWORD exitCode);
+/* 8.2.0：jobId 用来丢弃"迟到的完成消息"——号对不上就不收尾 */
+void OnJobFinished(DWORD exitCode, DWORD jobId);
 void ApplyThreatActions();
 void RefreshVersionInfoAsync();
 void LoadOfflineVerInfo();
@@ -574,7 +587,7 @@ bool UpdWinIsOpen();
 void ShowNotice(HWND owner, const wchar_t* title, const std::wstring& body, bool warn);
 bool NoticeActive();
 bool ShowConfirm(HWND owner, const wchar_t* title, const std::wstring& body,
-                 const wchar_t* okLabel, const wchar_t* cancelLabel);
+                 const wchar_t* okLabel, const wchar_t* cancelLabel, bool defaultCancel = false);
 int  AskThreatAction(HWND owner, const std::wstring& body);
 void SetStatusPart(int idx, const std::wstring& s);
 std::wstring Win32ErrText(DWORD err);
@@ -614,6 +627,7 @@ void RtStop();
 void RtRestart();
 void RtRestartAsync();
 bool RtIsActive();
+bool RtStopping();                           /* 8.2.0：RtStop 收尾中（不算已开启） */
 bool RtEngineReady();
 int  RtHitCount();
 void RtResetHitCount();
@@ -666,6 +680,7 @@ void ShowFreshclamDialog(HWND owner);
 void ShowEngineHistoryDialog(HWND owner);   /* 7.1：切换历史表格 + 回退（7.2 起跳到管理器第 3 页） */
 void ShowEngineManagerDialog(HWND owner);    /* 7.2：引擎管理器（引擎包 / 备份 / 历史） */
 void ShowQuarantineDialog(HWND owner);
+bool AnyModalActive();                       /* 8.2.0：当前是否有模态对话框在跑 */
 void ShowAboutDialog(HWND owner);
 
 #endif /* CLAMAVGUI_APP_H */

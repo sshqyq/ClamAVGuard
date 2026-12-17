@@ -15,6 +15,8 @@ ScanStats g_scan;
 std::vector<ThreatItem> g_threats;
 
 static int s_jobKind = 0;   /* 1=扫描 2=升级 */
+/* 8.2.0：本次任务的号。完成消息回来时先对号，号不对说明是上一条迟到的收尾 */
+static DWORD s_curJobId = 0;
 
 /* 全面查杀：第 1 步（内存检查）结束后自动接第 2 步（全盘）。
    中途被用户停止或任务出错时置 false，就不再往下走。 */
@@ -484,8 +486,51 @@ static void StartScan(int mode, const std::wstring& desc, const std::vector<std:
         LogLine(LS(L"==== 开始扫描 ====", L"==== Scan started ===="));
     }
     LogLine(LS(L"目标：", L"Target: ") + desc);
-    std::wstring args = BuildScanArgs(targets);
-    if (!fileList.empty()) args += L" --file-list=\"" + fileList + L"\"";
+
+    /* 8.2.0：命令行长度预算。
+       CreateProcessW 的命令行上限是 32767 个字符（含参数与结尾 0）。排除项
+       和 targets 都是用户一条条加出来的，越用越长；一旦超限，进程根本起不
+       来，而旧代码只回一个 false，界面写"请检查路径与权限"，看不出真因。
+       这里的处理顺序：① 还能塞下 → 原样；② targets 太长 → 落成 --file-list
+       临时文件（clamscan 本来就支持，进程映像查杀已经在用）；③ 光排除项就
+       超了 → 直接告诉用户，并说明是"排除规则太多"。 */
+    const int kCmdLineBudget = 30000;
+    const int kCmdLineHardMax = 32000;
+    std::vector<std::wstring> effTargets = targets;
+    std::wstring effList = fileList;
+    std::wstring args = BuildScanArgs(effTargets);
+    if (!effList.empty()) args += L" --file-list=\"" + effList + L"\"";
+    if ((int)args.size() > kCmdLineBudget && effList.empty() && !effTargets.empty())
+    {
+        std::wstring lf = JoinPath(GetEnvW(L"TEMP"), L"ClamAVGuard_scan.txt");
+        std::string buf;
+        for (size_t i = 0; i < effTargets.size(); i++)
+        {
+            buf += WideToUtf8(effTargets[i]);
+            buf += "\r\n";
+        }
+        if (WriteFileBytes(lf, buf))
+        {
+            effTargets.clear();
+            effList = lf;
+            args = BuildScanArgs(effTargets);
+            args += L" --file-list=\"" + effList + L"\"";
+            LogLine(LS(L"[参数] 目标过多，命令行已超长，改用清单文件提交：", L"[Args] Too many targets; using a file list: ") + lf);
+        }
+    }
+    if ((int)args.size() > kCmdLineHardMax)
+    {
+        LogLine(LS(L"[错误] 命令行仍然过长（", L"[Error] Command line still too long (") + WInt((int)args.size()) +
+                LS(L" 字符），多半是排除规则太多。", L" chars); the exclusion list is probably too large."));
+        g_scan.running = false;
+        s_jobKind = 0;
+        ShowNotice(g_hUi, LS(L"无法开始扫描", L"Cannot start the scan"),
+                   LS(L"要传给引擎的参数太长（排除规则过多），Windows 不允许启动这样的命令行。\n\n"
+                      L"请到「选项设置 → 排除」精简排除目录/文件后重试。",
+                      L"The argument list passed to the engine is too long (too many exclusions) and Windows will not start it.\n\n"
+                      L"Trim the exclusion list in Options and try again."), true);
+        return;
+    }
     LogLine(LS(L"参数：", L"Arguments: ") + args);
 
     /* 与 clamscan 启动时打印的信息对齐：先把引擎 / 病毒库版本写进运行日志 */
@@ -525,22 +570,29 @@ static void StartScan(int mode, const std::wstring& desc, const std::vector<std:
         if (!chain) ScanWinCreate(g_hUi);
         else ScanWinPhaseReset();      /* 8.0 修订：第二段把上一段的进度/结论清掉 */
         ScanWinRefresh();
-        ScanListBegin(targets, fileList);
+        ScanListBegin(effTargets, effList);
     }
     else
         ScanListEnd();
 
     SetBusy(true);
-    if (!StartJob(g_cfg.clamscanPath, args))
+    DWORD jid = 0;
+    if (!StartJob(g_cfg.clamscanPath, args, &jid))
     {
-        LogLine(LS(L"[错误] 无法启动 clamscan.exe，请检查路径与权限。", L"[Error] Cannot start clamscan.exe. Check the path and permissions."));
+        /* 8.2.0：把系统错误码翻成人话。命令行过长 / 句柄耗尽 / exe 被占用
+           以前都长一个样，最费时间的就是这种"什么都没说"的失败 */
+        DWORD se = JobLastError();
+        std::wstring why = LS(L"无法启动 clamscan.exe：", L"Cannot start clamscan.exe: ");
+        why += (se ? Win32ErrText(se) : LS(L"进程创建失败（未知原因）。", L"process creation failed (unknown reason)."));
+        LogLine(LS(L"[错误] ", L"[Error] ") + why);
         g_scan.running = false;
         s_jobKind = 0;
         SetBusy(false);
         ScanListEnd();
-        if (ScanWinIsOpen()) ScanWinFinish(false, false,
-            LS(L"无法启动 clamscan.exe，请检查路径与权限。", L"Cannot start clamscan.exe. Check the path and permissions."));
+        if (ScanWinIsOpen()) ScanWinFinish(false, false, why);
+        else ShowNotice(g_hUi, LS(L"无法开始扫描", L"Cannot start the scan"), why, true);
     }
+    else s_curJobId = jid;
 }
 
 void ScanQuick()
@@ -1296,9 +1348,12 @@ void UpdateDatabase()
     bool uwOpen = (!g_silentJob) ? UpdWinCreate(g_hUi) : false;
 
     SetBusy(true);
-    if (!StartJob(g_cfg.freshclamPath, args))
+    DWORD ujid = 0;
+    if (!StartJob(g_cfg.freshclamPath, args, &ujid))
     {
-        LogLine(LS(L"[错误] 无法启动 freshclam.exe。", L"[Error] Cannot start freshclam.exe."));
+        DWORD ue = JobLastError();
+        LogLine(LS(L"[错误] 无法启动 freshclam.exe。", L"[Error] Cannot start freshclam.exe.") +
+                (ue ? (LS(L"（", L" (") + Win32ErrText(ue) + L"）") : std::wstring()));
         g_scan.running = false;
         s_jobKind = 0;
         if (s_updUsedStaging) { DbRemoveTree(DbStagingDir()); s_updUsedStaging = false; }
@@ -1325,6 +1380,7 @@ void UpdateDatabase()
         g_silentJob = false;
         return;
     }
+    s_curJobId = ujid;
     /* 升级已在跑：窗口进入自己的消息循环，直到用户点「关闭」。
        任务结束时 OnJobFinished 会把各阶段定格（成功全勾 / 失败红叉），不会关窗。 */
     if (uwOpen) UpdWinRun();
@@ -1621,11 +1677,24 @@ void ApplyThreatActions(int forceAction /* -1 = 用设置里的默认方式 */)
     EndThreatBatch();
 }
 
-void OnJobFinished(DWORD exitCode)
+void OnJobFinished(DWORD exitCode, DWORD jobId)
 {
+    /* 8.2.0：完成消息按任务号核对。
+       迟到的 DONE（上一任务刚被清掉、消息还在队列里）会把新任务提前结算，
+       表现为"扫描还在跑、界面已经空闲"。号对不上就不收尾。 */
+    if (jobId != 0 && s_curJobId != 0 && jobId != s_curJobId)
+    {
+        LogLine(LS(L"[任务] 忽略迟到的完成消息（任务号 ", L"[Job] Ignoring a stale completion message (job ") +
+                WInt((int)jobId) + LS(L"，当前 ", L", current ") + WInt((int)s_curJobId) + L"）");
+        return;
+    }
+    s_curJobId = 0;
+
+    /* 8.2.0：主动中止的退出码是独立的，不再借 clamscan 的 1（= 发现威胁） */
+    const bool procStopped = (exitCode == (DWORD)JOB_EXIT_STOPPED);
     bool wasScan = (s_jobKind == 1);
     bool wasUpdate = (s_jobKind == 2);
-    bool userStopped = s_userStopped;
+    bool userStopped = s_userStopped || (wasScan && procStopped);
     s_userStopped = false;
     s_jobKind = 0;
     g_scan.running = false;
@@ -1689,9 +1758,20 @@ void OnJobFinished(DWORD exitCode)
 
         std::wstring msg;
         bool warn = false;
-        if (exitCode == 1 || !g_threats.empty())
+        const bool hasThreats = (!g_threats.empty() || exitCode == 1);
+        if (userStopped && !hasThreats)
         {
-            msg = LS(L"扫描完成，发现 ", L"Scan finished. Threats found: ") + WInt((int)g_threats.size()) + L".\n\n";
+            /* 8.2.0：停止不再落进"发现威胁"分支。
+               以前的判断顺序是 `exitCode == 1 || 有威胁`，而中止复用了退出码 1，
+               于是按停止之后会写"扫描完成，发现 0 个威胁"，状态栏亮"发现威胁" */
+            msg = LS(L"已按你的要求停止本次扫描。\n\n已扫描文件：", L"The scan was stopped at your request.\n\nFiles scanned: ") +
+                  WInt(g_scan.scannedFiles) + LS(L"\n用时：", L"\nElapsed: ") + FormatDuration(elapsed);
+        }
+        else if (hasThreats)
+        {
+            msg = userStopped ? LS(L"扫描已停止，期间发现 ", L"Scan stopped; threats found:")
+                              : LS(L"扫描完成，发现 ", L"Scan finished. Threats found: ");
+            msg += WInt((int)g_threats.size()) + L".\n\n";
             int show = 0;
             for (size_t i = 0; i < g_threats.size() && show < 5; i++, show++)
                 msg += L"- " + g_threats[i].name + L"\n  " + g_threats[i].file + L"\n";
@@ -1700,9 +1780,7 @@ void OnJobFinished(DWORD exitCode)
         }
         else if (exitCode == 2)
         {
-            msg = userStopped
-                ? LS(L"已按你的要求停止本次扫描。", L"The scan was stopped at your request.")
-                : LS(L"扫描过程中出现错误，未能完成。\n请到日志中查看详情。", L"The scan could not complete due to errors.\nSee the log for details.");
+            msg = LS(L"扫描过程中出现错误，未能完成。\n请到日志中查看详情。", L"The scan could not complete due to errors.\nSee the log for details.");
             warn = true;
         }
         else
@@ -1710,7 +1788,8 @@ void OnJobFinished(DWORD exitCode)
             msg = LS(L"扫描完成，未发现威胁。\n\n已扫描文件：", L"Scan finished. No threats found.\n\nFiles scanned: ") + WInt(g_scan.scannedFiles) +
                   LS(L"\n用时：", L"\nElapsed: ") + FormatDuration(elapsed);
         }
-        SetStatusPart(0, exitCode == 1 ? LS(L"发现威胁", L"Threats found") : LS(L"就绪", L"Ready"));
+        if (userStopped) SetStatusPart(0, LS(L"已停止", L"Stopped"));
+        else SetStatusPart(0, hasThreats ? LS(L"发现威胁", L"Threats found") : LS(L"就绪", L"Ready"));
         if (warn && !g_threats.empty())
         {
             /* 有威胁时不弹窗：全部列在"查杀清单"里，点某一条再决定怎么处理 */
@@ -1721,7 +1800,7 @@ void OnJobFinished(DWORD exitCode)
         else if (!warn)
         {
             if (!ScanWinIsOpen())
-                ShowNotice(g_hUi, LS(L"查杀完成", L"Scan finished"), msg, false);
+                ShowNotice(g_hUi, userStopped ? LS(L"扫描已停止", L"Scan stopped") : LS(L"查杀完成", L"Scan finished"), msg, false);
         }
         else
         {
@@ -1746,6 +1825,9 @@ void OnJobFinished(DWORD exitCode)
            这些行在 ParseFreshclamLine 里已经累计到 g_scan.errorCount，
            所以"退出码 0 + 有错误行"同样按升级失败提示。 */
         bool updFailed = (exitCode != 0) || (g_scan.errorCount > 0);
+        /* 8.2.0：用户在升级窗口里点了"中止"——既不是成功也不是"出错"，
+           文案要说清楚，也不要把内部退出码（0xE1）亮给用户看 */
+        const bool updStopped = (exitCode == (DWORD)JOB_EXIT_STOPPED);
         UpdateSummary sum;
         std::wstring rtNote;          /* 7.8.4：结果页「实时防护」那一行 */
         std::wstring swapFailMsg;     /* 7.8.4：换库失败时的专用提示 */
@@ -1917,19 +1999,28 @@ void OnJobFinished(DWORD exitCode)
         }
         else
         {
-            if (msg.empty())
+            if (updStopped)
             {
-                msg = LS(L"病毒库升级未成功", L"Database update failed");
-                if (exitCode != 0)
-                    msg += LS(L"（退出码 ", L" (exit code ") + WInt((int)exitCode) + L"）";
-                msg += L"。\n\n";
-                if (g_scan.errorCount > 0)
-                    msg += LS(L"本次升级日志中有 ", L"The update log contains ") + WInt(g_scan.errorCount) +
-                           LS(L" 条错误/下载失败记录，通常是镜像地址无法访问或网络不通。\n", L" error/download-failure lines; the mirror is usually unreachable or the network is down.\n");
-                msg += LS(L"可尝试：\n1) 检查本机网络；\n2) 在「工具 - 升级病毒库 - 编辑 freshclam.conf」里换一个可用的镜像地址；\n3) 详细信息见运行日志。",
-                          L"Try: \n1) Check the network;\n2) pick another mirror in Tools - Update - Edit freshclam.conf;\n3) see the run log for details.");
+                msg = LS(L"已按你的要求中止本次升级。\n\n已下载的部分不会被启用，本机病毒库保持原样。",
+                         L"The update was aborted at your request.\n\nAnything downloaded is discarded; the local database is unchanged.");
+                g_scan.lastSummary = LS(L"升级已中止", L"Update aborted");
             }
-            g_scan.lastSummary = LS(L"升级失败", L"Update failed");
+            else
+            {
+                if (msg.empty())
+                {
+                    msg = LS(L"病毒库升级未成功", L"Database update failed");
+                    if (exitCode != 0)
+                        msg += LS(L"（退出码 ", L" (exit code ") + WInt((int)exitCode) + L"）";
+                    msg += L"。\n\n";
+                    if (g_scan.errorCount > 0)
+                        msg += LS(L"本次升级日志中有 ", L"The update log contains ") + WInt(g_scan.errorCount) +
+                               LS(L" 条错误/下载失败记录，通常是镜像地址无法访问或网络不通。\n", L" error/download-failure lines; the mirror is usually unreachable or the network is down.\n");
+                    msg += LS(L"可尝试：\n1) 检查本机网络；\n2) 在「工具 - 升级病毒库 - 编辑 freshclam.conf」里换一个可用的镜像地址；\n3) 详细信息见运行日志。",
+                              L"Try: \n1) Check the network;\n2) pick another mirror in Tools - Update - Edit freshclam.conf;\n3) see the run log for details.");
+                }
+                g_scan.lastSummary = LS(L"升级失败", L"Update failed");
+            }
         }
         /* 失败时先把可能还在跑的 freshclam 结束掉：否则用户点掉提示框以后，
            后台还会继续下载/重试，看起来像"升级没有终止" */
@@ -1943,17 +2034,23 @@ void OnJobFinished(DWORD exitCode)
         int stopStage = g_scan.updStage;   /* 7.8.3：记下真实停在哪一阶段，窗口用它标叉 */
         g_scan.updPct = 100;
         g_scan.updStage = 4;
-        g_scan.updText = updFailed ? LS(L"升级失败", L"Update failed")
-                                   : LS(L"病毒库升级完成", L"Database update complete");
+        g_scan.updText = updStopped ? LS(L"升级已中止", L"Update aborted")
+                        : updFailed ? LS(L"升级失败", L"Update failed")
+                                    : LS(L"病毒库升级完成", L"Database update complete");
         g_scan.updTick = GetTickCount();
-        SetUpdateBarFailed(updFailed);
+        SetUpdateBarFailed(updFailed && !updStopped);
         RefreshUpdateProgressUi();
         /* 7.8.3：手动升级开着自己的窗口时，把结果定格在窗口里（勾/叉 + 关键数字），不再叠提示框；
            自动后台升级（没开窗）保持原来的行为：失败弹框，成功静默记日志。 */
         if (UpdWinIsOpen() && !g_silentJob)
         {
             std::wstring winMsg;
-            if (updFailed && !swapFailMsg.empty())
+            if (updStopped)
+            {
+                winMsg = LS(L"已按你的要求中止本次升级。\n下载中的文件已丢弃，本机病毒库没有变动。",
+                            L"The update was aborted at your request.\nPartial downloads were discarded; the local database is unchanged.");
+            }
+            else if (updFailed && !swapFailMsg.empty())
             {
                 winMsg = swapFailMsg;
             }

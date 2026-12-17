@@ -7,6 +7,57 @@
 static int g_dpi = 96;
 static int S(int v) { return MulDiv(v, g_dpi, 96); }
 
+/* ==================================================================
+   8.2.0：对话框里的提示统一改成本程序自绘的提示框
+   ------------------------------------------------------------------
+   问题：引擎管理、设置、隔离区这些窗口是自绘/贴图风格（圆角、渐变、
+   微软雅黑），中间却弹出一个系统 MessageBox —— 按钮是 Win95 的方块、
+   字体是宋体、标题栏是系统蓝条，全局最"掉价"的就是这一下。
+   做法：定义 CgMsgBox 模拟 MessageBoxW 的调用形态（同样的四个参数、
+   同样的 IDYES/IDNO 返回值），然后在本文件把 MessageBoxW 宏指过去。
+   这样 30 多处调用一行都不用改，风格一次性统一。
+   例外：超长文本（"关于"里的许可说明）继续用系统框，避免自绘框装不下。
+   ================================================================== */
+typedef int (WINAPI *PFN_SYSMB)(HWND, LPCWSTR, LPCWSTR, UINT);
+
+static PFN_SYSMB SysMsgBox()
+{
+    /* 不能直接写 MessageBoxW：下面是同名宏，会自我递归 */
+    static PFN_SYSMB p = NULL;
+    if (!p)
+    {
+        HMODULE u = GetModuleHandleW(L"user32.dll");
+        if (u) p = (PFN_SYSMB)GetProcAddress(u, "MessageBoxW");
+    }
+    return p;
+}
+
+static UINT CgMsgBox(HWND h, const wchar_t* text, const wchar_t* caption, UINT type)
+{
+    const bool warn = (type & MB_ICONERROR) || (type & MB_ICONWARNING) || (type & MB_ICONSTOP);
+    const bool ask  = ((type & MB_YESNO) == MB_YESNO) || ((type & MB_OKCANCEL) == MB_OKCANCEL);
+    std::wstring body = text ? std::wstring(text) : std::wstring();
+    const wchar_t* cap = (caption && caption[0]) ? caption : APP_NAME;
+
+    if (body.size() > 700)                     /* 许可/关于这类长文，交给系统框 */
+    {
+        PFN_SYSMB p = SysMsgBox();
+        return p ? (UINT)p(h, text, caption, type) : IDOK;
+    }
+    if (ask)
+    {
+        /* MB_DEFBUTTON2 表示"默认落在否"（删除/清空这类不可撤销操作），
+           这里原样传下去，回车不会变成"我确定" */
+        bool ok = ShowConfirm(h, cap, body, NULL, NULL, (type & MB_DEFBUTTON2) != 0);
+        if ((type & MB_OKCANCEL) == MB_OKCANCEL) return ok ? IDOK : IDCANCEL;
+        return ok ? IDYES : IDNO;
+    }
+    ShowNotice(h, cap, body, warn);
+    return IDOK;
+}
+
+#define MessageBoxW CgMsgBox
+
 /* ---------------- 公共小工具 ---------------- */
 static void DlgDpi()
 {
@@ -72,8 +123,32 @@ static void CenterDialogClient(HWND hDlg, HWND owner, int w, int h)
     SetWindowPos(hDlg, NULL, x, y, ww, wh, SWP_NOZORDER);
 }
 
+/* 8.2.0：模态嵌套上限。工程里确实有合法的两层（引擎管理 → 安装进度），
+   所以不能一刀切成"只许一层"；但历史上有过重复触发叠出三四层、
+   关窗顺序一反就卡死的情况。这里限深 3 层，超了直接拒绝并关掉新窗口。 */
+/* 注意：不能加 volatile —— GCC 3.4 的 Interlocked* 原型只吃 LONG*（同 rtprotect.cpp） */
+static LONG s_modalDepth = 0;
+
+struct ModalGuard
+{
+    bool ok;
+    ModalGuard()
+    {
+        ok = (InterlockedIncrement(&s_modalDepth) <= 3);
+        if (!ok) InterlockedDecrement(&s_modalDepth);
+    }
+    ~ModalGuard() { if (ok) InterlockedDecrement(&s_modalDepth); }
+};
+
 static void RunModal(HWND hDlg, HWND owner)
 {
+    ModalGuard guard;
+    if (!guard.ok)
+    {
+        /* 已经有一层模态在跑：不要再开第二个消息循环 */
+        DestroyWindow(hDlg);
+        return;
+    }
     EnableWindow(owner, FALSE);
     MSG msg;
     while (IsWindow(hDlg) && GetMessageW(&msg, NULL, 0, 0) > 0)
@@ -87,6 +162,12 @@ static void RunModal(HWND hDlg, HWND owner)
     }
     EnableWindow(owner, TRUE);
     SetActiveWindow(owner);
+}
+
+/* 供其它模块查询：当前是否已有模态窗口在跑（升级窗/扫描窗据此避免抢焦点与叠加弹框） */
+bool AnyModalActive()
+{
+    return s_modalDepth > 0;
 }
 
 static std::wstring PickFolder(HWND owner, const wchar_t* title)
@@ -2304,8 +2385,14 @@ static HWND g_qInfo = NULL;
 static void QuarReload()
 {
     if (!g_qList) return;
+    /* 8.2.0：隔离区条目多时（几百个）原来是"删一条插一条、每条都重画"，
+       打开窗口会白一下再逐行冒出来。现在冻结重绘 + 预先告知行数，最后一次性刷。
+       统计占用大小顺手在同一次循环里做完，不再单独再遍历一遍。 */
+    SendMessageW(g_qList, WM_SETREDRAW, FALSE, 0);
     SendMessageW(g_qList, LVM_DELETEALLITEMS, 0, 0);
     std::vector<QuarEntry> v = LoadQuarantine();
+    SendMessageW(g_qList, LVM_SETITEMCOUNT, (WPARAM)v.size(), 0);
+    unsigned __int64 total = 0;
     for (size_t i = 0; i < v.size(); i++)
     {
         LVITEMW it;
@@ -2318,15 +2405,13 @@ static void QuarReload()
         ListView_SetItemText(g_qList, row, 1, (LPWSTR)v[i].origPath.c_str());
         ListView_SetItemText(g_qList, row, 2, (LPWSTR)v[i].threat.c_str());
         ListView_SetItemText(g_qList, row, 3, (LPWSTR)v[i].when.c_str());
+        unsigned __int64 sz = 0;
+        if (FileSizeW(JoinPath(g_cfg.quarantineDir, v[i].id + L".qtn"), &sz)) total += sz;
     }
+    SendMessageW(g_qList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_qList, NULL, TRUE);
     if (g_qInfo)
     {
-        unsigned __int64 total = 0;
-        for (size_t i = 0; i < v.size(); i++)
-        {
-            unsigned __int64 sz = 0;
-            if (FileSizeW(JoinPath(g_cfg.quarantineDir, v[i].id + L".qtn"), &sz)) total += sz;
-        }
         std::wstring info = LS(L"共 ", L"") + WInt((int)v.size()) + LS(L" 个文件，占用 ", L" file(s), ") + HumanSize(total);
         SetWindowTextW(g_qInfo, info.c_str());
     }

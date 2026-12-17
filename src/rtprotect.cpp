@@ -40,6 +40,7 @@ struct RtDir {
 /* 注意：这里不能用 volatile LONG —— GCC 3.4.2 的 Interlocked* 原型只接受 LONG*，
    加了 volatile 会编译不过；跨线程读写一律走 Interlocked*（本身带内存屏障） */
 static LONG g_rtActive   = 0;   /* 1 = 监视+扫码线程都在跑 */
+static LONG g_rtStopping = 0;   /* 8.2.0：1 = 正在收尾（RtStop 中途），期间不算"已开启" */
 static LONG g_rtStop     = 0;
 static LONG g_rtHits     = 0;
 static LONG g_rtEngineOk = 0;   /* 1 = clamd 可用 */
@@ -147,7 +148,8 @@ static void RtCfgEnsure()
         }
         else
         {
-            while (!s_cfgCsReady) Sleep(0);
+            /* 8.2.0：同上，别空转烧 CPU */
+    while (!s_cfgCsReady) SwitchToThread();
         }
     }
 }
@@ -1212,7 +1214,17 @@ static DWORD WINAPI RtScanThread(LPVOID)
 /* ---------------- 对外接口 ---------------- */
 bool RtIsActive()
 {
+    /* 8.2.0：收尾过程中一律按"未开启"回答。
+       以前 g_rtActive 直到 RtStop 中段才清零，这几秒里界面仍显示绿色"已开启"，
+       用户点了开启又没反应（RtStart 里看到 active 就直接 return true）。 */
+    if (InterlockedCompareExchange(&g_rtStopping, 0, 0)) return false;
     return InterlockedCompareExchange(&g_rtActive, 1, 1) != 0;
+}
+
+/* 8.2.0：供界面区分"正在停止"，好显示成过渡态而不是显示成已开启 */
+bool RtStopping()
+{
+    return InterlockedCompareExchange(&g_rtStopping, 0, 0) != 0;
 }
 
 bool RtEngineReady()
@@ -1242,6 +1254,18 @@ bool RtStart()
 {
     RtDbg(L"RtStart enter active=" + WInt((int)InterlockedCompareExchange(&g_rtActive, 0, 0)) +
           L" dirCount=" + WInt(g_rtDirCount));
+    /* 8.2.0：正在收尾就别抢着起（以前会读到 active=1 直接 return，
+       调用方以为起来了，实际随后被 RtStop 拆干净，界面停在"已开启"却没有任何监视）。
+       这里等最多 5 秒，等到就正常起，等不到就明确回落，让上层按"未启动"处理。 */
+    for (int i = 0; i < 100 && InterlockedCompareExchange(&g_rtStopping, 0, 0); i++)
+        Sleep(50);
+    if (InterlockedCompareExchange(&g_rtStopping, 0, 0))
+    {
+        RtDbg(L"RtStart refused: stop still in progress");
+        RtPost(RT_EV_ERROR, L"", LS(L"实时防护正在停止，稍后会自动重试",
+                                   L"Real-time protection is still stopping; will retry shortly"));
+        return false;
+    }
     if (RtIsActive()) return true;
     /* 命中策略完全由设置里的 RTAction 决定（默认 0 = 只提示不处理），这里不得强行改写 */
     InterlockedExchange(&g_rtStop, 0);
@@ -1377,6 +1401,8 @@ void RtStop()
     RtDbg(L"RtStop enter gen=" + WInt((int)gen) + L" active=" +
           WInt((int)InterlockedCompareExchange(&g_rtActive, 0, 0)) +
           L" dirCount=" + WInt(g_rtDirCount));
+    InterlockedExchange(&g_rtStopping, 1);   /* 8.2.0：先进"正在停止"，界面立刻变成过渡态 */
+    struct StopFlag { ~StopFlag() { InterlockedExchange(&g_rtStopping, 0); } } stopFlag;
     InterlockedExchange(&g_rtStop, 1);   /* 先叫停：启动中的 clamd 等待循环会立即退出 */
 
     /* 7.4：后台启动线程在跑就等它收尾（否则两边同时关句柄）。
@@ -1540,6 +1566,15 @@ void RtRestartAsync()
         RtDbg(L"RtRestartAsync skipped: engine switching");
         return;
     }
+    /* 8.2.0：正在收尾时不要把请求丢进启动线程（那边会等 5 秒再放弃，
+       白白占一个线程，界面还看不出来）。这里登记成"等扫描/收尾结束后再开"，
+       由每秒的 RtKickDeferred 补上。 */
+    if (InterlockedCompareExchange(&g_rtStopping, 0, 0))
+    {
+        g_rtStartAfterScan = true;
+        RtDbg(L"RtRestartAsync deferred: stop in progress");
+        return;
+    }
     /* 7.4：扫描还在跑的时候不要拉 clamd —— 载库 + 并发扫描会把磁盘和 CPU 抢满，
        用户看到的就是"开了防护以后扫描卡住"。登记成"扫描结束后再开"。 */
     if (g_scan.running && !RtIsActive())
@@ -1593,6 +1628,8 @@ void RtKickDeferred()
 {
     if (g_rtStartAfterScan)
     {
+        /* 8.2.0：收尾没结束也不能起（否则一个请求进去白等 5 秒） */
+        if (InterlockedCompareExchange(&g_rtStopping, 0, 0)) return;
         if (!g_scan.running)
         {
             if (!g_cfg.rtEnabled) g_rtStartAfterScan = false;

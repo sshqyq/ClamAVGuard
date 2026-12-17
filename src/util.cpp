@@ -98,7 +98,14 @@ std::wstring WFloat(double v, int dec)
     b[0] = 0;
     if (dec < 0) dec = 0;
     if (dec > 6) dec = 6;
-    sprintf(b, "%.*f", dec, v);
+    /* 8.2.0：以前 sprintf 不带长度上限。传入 NaN / 1e300 这类值时，
+       "%.*f" 会展开成几百个字符，直接把 64 字节的栈缓冲写穿。
+       现在先做有效性判断和有界截断，格式串再带上缓冲尺寸。 */
+    if (v != v) return std::wstring(L"-");               /* NaN */
+    if (v > 1e15)  v = 1e15;
+    if (v < -1e15) v = -1e15;
+    snprintf(b, sizeof(b), "%.*f", dec, v);
+    b[sizeof(b) - 1] = 0;
     return WidenA(std::string(b));
 }
 
@@ -219,17 +226,34 @@ std::vector<std::wstring> SplitW(const std::wstring& s, wchar_t sep)
 }
 
 /* ---------------- 路径 ---------------- */
+/* 8.2.0：超长路径。
+   Win32 的 ANSI/普通 API 路径上限是 260；用户的桌面被 OneDrive 重定向、
+   或者隔离区/扫描目录层级很深时，绝对路径超过 260 就会直接 ERROR_PATH_NOT_FOUND，
+   表现出来就是"文件明明在那儿，程序说找不到"。
+   这里只在路径确实很长时才加 \\?\ 前缀（短路径保持不变，避免影响相对路径拼接）。 */
+std::wstring LongPathW(const std::wstring& p)
+{
+    if (p.size() < 240) return p;
+    if (p.size() >= 4 && p[0] == L'\\' && p[1] == L'\\' && p[2] == L'?' && p[3] == L'\\')
+        return p;                                        /* 已经是长路径写法 */
+    if (p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\')
+        return std::wstring(L"\\\\?\\UNC\\") + p.substr(2);   /* UNC：\\server\share → \\?\UNC\server\share */
+    if (p.size() >= 2 && p[1] == L':')
+        return std::wstring(L"\\\\?\\") + p;              /* 盘符绝对路径 */
+    return p;                                             /* 相对路径不处理 */
+}
+
 bool FileExistsW(const std::wstring& p)
 {
     if (p.empty()) return false;
-    DWORD a = GetFileAttributesW(p.c_str());
+    DWORD a = GetFileAttributesW(LongPathW(p).c_str());
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
 bool DirExistsW(const std::wstring& p)
 {
     if (p.empty()) return false;
-    DWORD a = GetFileAttributesW(p.c_str());
+    DWORD a = GetFileAttributesW(LongPathW(p).c_str());
     return a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY);
 }
 
@@ -379,7 +403,7 @@ bool FileSizeW(const std::wstring& p, unsigned __int64* out)
 {
     if (!out) return false;
     WIN32_FILE_ATTRIBUTE_DATA fad;
-    if (!GetFileAttributesExW(p.c_str(), GetFileExInfoStandard, &fad)) return false;
+    if (!GetFileAttributesExW(LongPathW(p).c_str(), GetFileExInfoStandard, &fad)) return false;
     *out = ((unsigned __int64)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
     return true;
 }
@@ -392,7 +416,9 @@ std::wstring FormatFileTimeW(const FILETIME& ft)
     SYSTEMTIME st;
     if (!FileTimeToSystemTime(&local, &st)) return std::wstring();
     char b[80];
-    sprintf(b, "%04d-%02d-%02d %02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    b[0] = 0;
+    snprintf(b, sizeof(b), "%04d-%02d-%02d %02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute);
+    b[sizeof(b) - 1] = 0;
     return WidenA(std::string(b));
 }
 
@@ -663,21 +689,29 @@ std::wstring DateCn(const std::wstring& s)
     }
 
     if (year <= 0 || mon <= 0 || day <= 0) return in;
+    /* 8.2.0：年份/月/日来自外部文本，先钳到合法区间再格式化（见文件末尾 NormalizeDateW 的注释） */
+    if (year < 1900) year = 1900;
+    if (year > 2100) year = 2100;
+    if (mon > 12) mon = 12;
+    if (day > 31) day = 31;
 
     wchar_t buf[64];
+    buf[0] = 0;
     if (g_lang == LANG_EN)
     {
         /* 英文界面：2026-12-11 或 2026-12-11 14:28 */
         if (hms.empty())
-            wsprintfW(buf, L"%04d-%02d-%02d", year, mon, day);
+            _snwprintf(buf, 63, L"%04d-%02d-%02d", year, mon, day);
         else
-            wsprintfW(buf, L"%04d-%02d-%02d %s", year, mon, day, hms.c_str());
+            _snwprintf(buf, 63, L"%04d-%02d-%02d %s", year, mon, day, hms.c_str());
+        buf[63] = 0;
         return std::wstring(buf);
     }
     if (hms.empty())
-        wsprintfW(buf, L"%d年%d月%d日", year, mon, day);
+        _snwprintf(buf, 63, L"%d年%d月%d日", year, mon, day);
     else
-        wsprintfW(buf, L"%d年%d月%d日 %s", year, mon, day, hms.c_str());
+        _snwprintf(buf, 63, L"%d年%d月%d日 %s", year, mon, day, hms.c_str());
+    buf[63] = 0;
     return std::wstring(buf);
 }
 
@@ -724,9 +758,18 @@ std::wstring NormalizeDateW(const std::wstring& in)
     int hh = 0, mm = 0, ss = 0;
     swscanf(t[3].c_str(), L"%d:%d:%d", &hh, &mm, &ss);
     int year = _wtoi(t[4].c_str());
-    if (day <= 0 || year <= 0) return s;
+    if (day <= 0 || day > 31 || year <= 0) return s;
+    /* 8.2.0：口径收口。以前只挡 day<=0，日志里出现 "2026-…-9999" 这种
+       野值会原样搬进界面（宽度撑破/排序错乱）；年份也没上限，
+       "%04d" 遇到 8 位数字会把 64 字节的 out 写满。这里统一钳到合理区间。 */
+    if (year < 1900) year = 1900;
+    if (year > 2100) year = 2100;
+    if (hh < 0) hh = 0; if (hh > 23) hh = 23;
+    if (mm < 0) mm = 0; if (mm > 59) mm = 59;
 
     wchar_t out[64];
-    swprintf(out, L"%04d-%02d-%02d %02d:%02d", year, mon, day, hh, mm);
+    out[0] = 0;
+    _snwprintf(out, 63, L"%04d-%02d-%02d %02d:%02d", year, mon, day, hh, mm);
+    out[63] = 0;
     return std::wstring(out);
 }

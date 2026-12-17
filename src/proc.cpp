@@ -9,6 +9,16 @@ static HANDLE   g_hProc = NULL;      /* 当前异步任务进程句柄 */
 static LONG     g_running = 0;
 static HANDLE   g_killJob = NULL;    /* 子进程守护 Job（KILL_ON_JOB_CLOSE） */
 
+/* 8.2.0：每个任务发一个号。
+   以前"任务结束"只是一个不带参数的 WM_APP_DONE，谁先到就按谁收尾；
+   一旦上一个任务的收尾消息迟到（线程刚把 g_running 清 0、消息还没投出去，
+   用户已经点了新的扫描），新任务会被上一条 DONE 提前"结算"掉：
+   界面以为空闲、s_jobKind 被清空，新任务的输出和结果全部落空。
+   现在 StartJob 发号、DONE 带号、UI 按号核对，号不对的完成消息直接忽略。 */
+static LONG     g_jobSeq = 0;        /* 任务号自增器 */
+static LONG     g_jobCur = 0;        /* 当前在跑的任务号（0 = 没有） */
+static DWORD    g_lastSpawnErr = 0;  /* 最近一次 CreateProcess 失败的错误码 */
+
 /* 32 位的 Dev-C++ 头文件（Win2000 时代）里没有 Job Object 的声明与常量，
    这里自带一份结构 + 从 kernel32 动态取函数，两套工具链都能编、都不依赖导入库 */
 #ifndef JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
@@ -110,7 +120,8 @@ static void EnsureCs()
         }
         else
         {
-            while (!g_csReady) Sleep(0);
+            /* 8.2.0：同上，别空转烧 CPU */
+    while (!g_csReady) SwitchToThread();
         }
     }
 }
@@ -168,6 +179,10 @@ static bool Spawn(const std::wstring& exe, const std::wstring& args,
     CloseHandle(wr);
     if (!ok)
     {
+        /* 8.2.0：把失败原因留下来。以前只回 false，界面上是一句
+           "无法启动 clamscan，请检查路径与权限"，命令行过长、句柄耗尽、
+           exe 被占用看起来一模一样，排查全靠猜 */
+        g_lastSpawnErr = GetLastError();
         CloseHandle(rd);
         return false;
     }
@@ -202,6 +217,7 @@ struct ReadCtx
 {
     HANDLE hPipe;
     HANDLE hProc;
+    DWORD  id;        /* 8.2.0：本任务的号，收尾时按号清状态 */
 };
 
 /* 7.6.7：把"阻塞 ReadFile"换成"先问有没有数据、没有就短睡"。
@@ -269,29 +285,38 @@ static DWORD WINAPI ReaderThread(LPVOID param)
     EnterCriticalSection(&g_cs);
     if (g_hProc == c->hProc) g_hProc = NULL;
     if (c->hProc) CloseHandle(c->hProc);
+    /* 8.2.0：只有"还是我这一号"才把当前任务号清掉；
+       g_running 是"有任务在跑"的单槽标记，本线程就是它的持有者，直接清 */
+    if ((DWORD)InterlockedCompareExchange(&g_jobCur, 0, 0) == c->id)
+        InterlockedExchange(&g_jobCur, 0);
     InterlockedExchange(&g_running, 0);
     LeaveCriticalSection(&g_cs);
 
-    if (g_hUi) PostMessageW(g_hUi, WM_APP_DONE, (WPARAM)code, 0);
+    /* 8.2.0：完成消息带上任务号，UI 端按号核对后才收尾 */
+    if (g_hUi) PostMessageW(g_hUi, WM_APP_DONE, (WPARAM)code, (LPARAM)c->id);
     delete c;
     return 0;
 }
 
-bool StartJob(const std::wstring& exe, const std::wstring& args)
+bool StartJob(const std::wstring& exe, const std::wstring& args, DWORD* jobId)
 {
     if (JobRunning()) return false;
     EnsureCs();
+    g_lastSpawnErr = 0;
+    const DWORD id = (DWORD)InterlockedIncrement(&g_jobSeq);
     HANDLE rd = NULL, proc = NULL;
     if (!Spawn(exe, args, &rd, &proc)) return false;
 
     EnterCriticalSection(&g_cs);
     g_hProc = proc;
+    InterlockedExchange(&g_jobCur, (LONG)id);
     InterlockedExchange(&g_running, 1);
     LeaveCriticalSection(&g_cs);
 
     ReadCtx* ctx = new ReadCtx;
     ctx->hPipe = rd;
     ctx->hProc = proc;
+    ctx->id = id;
     DWORD tid = 0;
     HANDLE th = CreateThread(NULL, 0, ReaderThread, ctx, 0, &tid);
     if (!th)
@@ -302,12 +327,19 @@ bool StartJob(const std::wstring& exe, const std::wstring& args)
         CloseHandle(rd);
         EnterCriticalSection(&g_cs);
         g_hProc = NULL;
+        InterlockedExchange(&g_jobCur, 0);
         InterlockedExchange(&g_running, 0);
         LeaveCriticalSection(&g_cs);
         return false;
     }
     CloseHandle(th);
+    if (jobId) *jobId = id;
     return true;
+}
+
+DWORD JobLastError()
+{
+    return g_lastSpawnErr;
 }
 
 void StopJob()
@@ -316,7 +348,10 @@ void StopJob()
     EnterCriticalSection(&g_cs);
     if (g_hProc)
     {
-        TerminateProcess(g_hProc, 1);
+        /* 8.2.0：中止用独立退出码，不再复用 1。
+           1 在 clamscan 里就是"发现威胁"，以前点了停止，结果页会写
+           "扫描完成，发现 0 个威胁"、状态栏亮"发现威胁" */
+        TerminateProcess(g_hProc, JOB_EXIT_STOPPED);
     }
     LeaveCriticalSection(&g_cs);
 }
@@ -366,10 +401,11 @@ void KillClamResidue()
    同步执行并捕获输出（用于 clamscan --version 之类的短命令）
    ------------------------------------------------------------------ */
 bool RunCapture(const std::wstring& exe, const std::wstring& args,
-                std::wstring& output, DWORD timeoutMs, DWORD* exitCode)
+                std::wstring& output, DWORD timeoutMs, DWORD* exitCode, bool* timedOut)
 {
     output.clear();
     if (exitCode) *exitCode = 0;
+    if (timedOut) *timedOut = false;
     if (!FileExistsW(exe)) return false;
 
     HANDLE rd = NULL, proc = NULL;
@@ -405,7 +441,10 @@ bool RunCapture(const std::wstring& exe, const std::wstring& args,
         }
         if (timeoutMs && (DWORD)(GetTickCount() - start) > timeoutMs)
         {
-            TerminateProcess(proc, 1);
+            /* 8.2.0：超时和"命令自己失败"必须能分开。
+               以前都回 exitCode=1，版本探测把"卡住"读成"引擎不支持" */
+            if (timedOut) *timedOut = true;
+            TerminateProcess(proc, JOB_EXIT_STOPPED);
             break;
         }
         Sleep(10);

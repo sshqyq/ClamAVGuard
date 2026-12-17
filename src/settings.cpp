@@ -270,6 +270,34 @@ void SaveExclusions()
             + WInt((int)g_cfg.excludeDirs.size()) + LSW(L" 个目录", L" dir(s)"));
 }
 
+/* 7.8.2：配置钳位的唯一入口。
+   以前"加载"和"设置对话框"各钳一套，而且两套要求不一样：对话框里
+   MaxFileSizeMB 只钳了下界，没有上界。用户在界面上填 999999，本次会话
+   就按"几乎无上限"跑，重启后又被加载逻辑压回 4096 —— 同一份配置两次运行
+   行为不同，排查时极易误判。
+   现在统一成一处：加载后、保存前都过一遍（SaveSettings 入口会调用），
+   对话框点"确定"也会经过 SaveSettings，因此三个入口自然一致。 */
+void ClampConfig()
+{
+    if (g_cfg.action < 0 || g_cfg.action > 2) g_cfg.action = 0;
+    if (g_cfg.rtAction < 0 || g_cfg.rtAction > 2) g_cfg.rtAction = 0;
+    if (g_cfg.lang != LANG_EN) g_cfg.lang = LANG_ZH;
+
+    if (g_cfg.maxFileSizeMB < 0) g_cfg.maxFileSizeMB = 0;
+    if (g_cfg.maxFileSizeMB > 4096) g_cfg.maxFileSizeMB = 4096;   /* 4GB：再大 clamd 也吃不下 */
+
+    if (g_cfg.schedHour < 0 || g_cfg.schedHour > 23) g_cfg.schedHour = 3;
+    if (g_cfg.schedMin < 0 || g_cfg.schedMin > 59) g_cfg.schedMin = 0;
+    if (g_cfg.schedMode < 0 || g_cfg.schedMode > 1) g_cfg.schedMode = 0;
+
+    /* 7.6.7：定时内存巡检的周期/阈值必须钳位。
+       memSchedMin = 0 会让 SetTimer(...,0) 变成"消息队列一空就触发"的高频定时器，
+       直接把一个核吃满；用户手改 settings.ini 或文件被写坏时就会踩到。 */
+    if (g_cfg.memSchedMin < 5 || g_cfg.memSchedMin > 1440) g_cfg.memSchedMin = 60;
+    if (g_cfg.memSchedCpuMax < 0 || g_cfg.memSchedCpuMax > 100) g_cfg.memSchedCpuMax = 20;
+    g_lang = g_cfg.lang;
+}
+
 void LoadSettings()
 {
     Defaults(g_cfg);
@@ -345,10 +373,6 @@ void LoadSettings()
     g_cfg.memSchedEnabled = ini.GetInt(L"MemSchedEnabled", g_cfg.memSchedEnabled ? 1 : 0) != 0;
     g_cfg.memSchedMin     = ini.GetInt(L"MemSchedMin", g_cfg.memSchedMin);
     g_cfg.memSchedCpuMax  = ini.GetInt(L"MemSchedCpuMax", g_cfg.memSchedCpuMax);
-    if (g_cfg.memSchedMin < 5) g_cfg.memSchedMin = 5;
-    if (g_cfg.memSchedMin > 1440) g_cfg.memSchedMin = 1440;
-    if (g_cfg.memSchedCpuMax < 1) g_cfg.memSchedCpuMax = 1;
-    if (g_cfg.memSchedCpuMax > 100) g_cfg.memSchedCpuMax = 100;
 
     g_cfg.rtDirs.clear();
     std::wstring rtd = ini.Get(L"RTDirs", L"");
@@ -371,20 +395,8 @@ void LoadSettings()
         if (g_cfg.logDir.empty())        g_cfg.logDir        = JoinPath(root, L"logs");
         if (g_cfg.quarantineDir.empty()) g_cfg.quarantineDir = JoinPath(root, L"quarantine");
     }
-    if (g_cfg.action < 0 || g_cfg.action > 2) g_cfg.action = 0;
-    if (g_cfg.rtAction < 0 || g_cfg.rtAction > 2) g_cfg.rtAction = 0;
-    if (g_cfg.lang != LANG_EN) g_cfg.lang = LANG_ZH;
-    g_lang = g_cfg.lang;
-    if (g_cfg.maxFileSizeMB < 0) g_cfg.maxFileSizeMB = 0;
-    if (g_cfg.maxFileSizeMB > 4096) g_cfg.maxFileSizeMB = 4096;      /* 7.6.7：挡住手改出来的离谱值 */
-    if (g_cfg.schedHour < 0 || g_cfg.schedHour > 23) g_cfg.schedHour = 3;
-    if (g_cfg.schedMin < 0 || g_cfg.schedMin > 59) g_cfg.schedMin = 0;
-    if (g_cfg.schedMode < 0 || g_cfg.schedMode > 1) g_cfg.schedMode = 0;
-    /* 7.6.7：定时内存巡检的周期/阈值必须钳位。
-       memSchedMin = 0 会让 SetTimer(...,0) 变成"消息队列一空就触发"的高频定时器，
-       直接把一个核吃满；用户手改 settings.ini 或文件被写坏时就会踩到。 */
-    if (g_cfg.memSchedMin < 5 || g_cfg.memSchedMin > 1440) g_cfg.memSchedMin = 60;
-    if (g_cfg.memSchedCpuMax < 0 || g_cfg.memSchedCpuMax > 100) g_cfg.memSchedCpuMax = 20;
+    /* 7.8.2：所有取值钳位收敛到 ClampConfig 一处（见其上方注释） */
+    ClampConfig();
     EnsureDirW(g_cfg.quarantineDir);
     EnsureDirW(g_cfg.logDir);
 
@@ -394,6 +406,7 @@ void LoadSettings()
 
 void SaveSettings()
 {
+    ClampConfig();          /* 7.8.2：写盘前统一钳位，内存里的 g_cfg 也一并纠正 */
     IniFile ini;
     std::wstring path = SettingsPath();
     if (FileExistsW(path)) ini.Load(path);

@@ -158,9 +158,8 @@ static bool TryFileResultLine(const std::wstring& t)
         it.src = LS(L"扫描", L"Scan");
         it.action = L"";
         it.foundAt = NowString(L"%H:%M:%S");   /* 7.5：发现时间列 */
-        g_threats.push_back(it);
-        AddThreatRow(g_threats[g_threats.size() - 1], (int)g_threats.size() - 1);
-        g_scan.infectedFiles = (int)g_threats.size();
+        AddThreatItem(it, NULL);               /* 7.8.2：走软上限，溢出只计数 */
+        g_scan.infectedFiles = (int)g_threats.size() + ThreatOverflowCount();
         LogLine(LS(L"[威胁] ", L"[Threat] ") + name + L"  " +
                 (isProc ? (pd + L"  ") : L"") + file);
         return true;
@@ -286,6 +285,7 @@ static void StartScan(int mode, const std::wstring& desc, const std::vector<std:
     {
         g_threats.clear();
         ClearThreats();
+        g_threatOverflow = 0;          /* 7.8.2：新一轮扫描重新计数 */
         g_scan.scannedFiles = 0;
         g_scan.infectedFiles = 0;
         g_scan.errorCount = 0;
@@ -1006,6 +1006,8 @@ void OnJobFinished(DWORD exitCode)
     /* 升级结束的提示框弹出期间，右下角的箭头动画继续播放，
        等用户点掉提示框再收工（见下面 wasUpdate 分支结尾的 SetBusy(false)） */
     if (!wasUpdate) SetBusy(false);
+    /* 7.8.2：扫描期间汇总条是节流刷新的，收尾时补一次，保证显示的是最终数字 */
+    FlushThreatSummary();
 
     DWORD elapsed = (GetTickCount() - g_scan.startTick) / 1000;
 

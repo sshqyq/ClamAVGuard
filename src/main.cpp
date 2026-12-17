@@ -7,6 +7,32 @@
 #include <tlhelp32.h>
 #include <deque>
 
+/* ---------------- 定时器 ID（7.8.2：以前散落各处的裸数字，改一处要去三个地方对） ----------------
+   挂在宿主窗（g_hHost）上的：
+     TMR_MAIN      1s   主循环：状态栏、计划任务、实时防护看门狗
+     TMR_RT_DELAY  10s  启动后延时拉起实时防护（只触发一次）
+     TMR_MEMSCHED  5s~  定时内存巡检（间隔由设置决定）
+   挂在主界面（g_hMain）上的：
+     TMR_HOVER     80ms 扫描目标按钮悬停检测
+     TMR_ANIM      40ms 升级箭头/流动条动画
+     TMR_TABHOVER  -    子页签悬停淡出
+     TMR_FIRSTSHOW 900ms 唤出后一次性自检
+     TMR_SUMFLUSH  150ms 查杀结果汇总合并刷新（扫描期间节流）
+   10 / 14 / 15 / 16 / 17 是"启动即执行一次"的调试入口，见各自注释。 */
+#define TMR_MAIN        1
+#define TMR_HOVER       2
+#define TMR_ANIM        3
+#define TMR_TABHOVER    4
+#define TMR_DBG_SETTINGS 10
+#define TMR_RT_DELAY    11
+#define TMR_MEMSCHED    12
+#define TMR_FIRSTSHOW   13
+#define TMR_DBG_THREATDLG 14
+#define TMR_DBG_QUAR    15
+#define TMR_DBG_CONF    16
+#define TMR_DBG_CSV     17
+#define TMR_SUMFLUSH    18
+
 /* ---------------- 全局 ---------------- */
 HWND g_hMain = NULL;
 /* 6.5：静默启动时**不创建**主界面，只建一个永不显示的"宿主窗"：
@@ -1098,6 +1124,7 @@ static bool ThreatMatchFilter(const ThreatItem& t)
 
 void ClearThreats()
 {
+    g_threatOverflow = 0;      /* 7.8.2：溢出计数跟着结果一起清 */
     if (g_hList) SendMessageW(g_hList, LVM_DELETEALLITEMS, 0, 0);
     RefreshThreatSummary();
 }
@@ -1233,14 +1260,21 @@ void UpdateThreatAction(int dataIndex, const std::wstring& action)
 /* 6.5：静默启动期间实时监控已经抓到的威胁只进了 g_threats，没有列表可写；
    主界面一建好就把它们按原顺序补进查杀列表（来源列仍然是"实时监控"）。
    7.5：同时作为筛选/排序变化后的统一重建入口。 */
+/* 7.8.2：汇总刷新的节流状态（定义必须早于 RebuildThreatListInt 使用） */
+static bool      s_sumPending = false;
+static bool      s_sumRebuild = false;
+static UINT_PTR  s_sumTimer   = 0;
+
 static void RebuildThreatListInt()
 {
     if (!g_hList) return;
+    s_sumRebuild = true;                        /* 7.8.2：重建期间汇总只记账，最后刷一次 */
     SendMessageW(g_hList, LVM_DELETEALLITEMS, 0, 0);
     size_t i;
     for (i = 0; i < g_threats.size(); i++)
         AddThreatRow(g_threats[i], (int)i);
-    RefreshThreatSummary();
+    s_sumRebuild = false;
+    FlushThreatSummary();
 }
 
 void RebuildThreatList() { RebuildThreatListInt(); }
@@ -1266,7 +1300,7 @@ void EndThreatBatch()
 }
 
 /* 汇总条 + 空态提示（7.5） */
-void RefreshThreatSummary()
+static void RefreshThreatSummaryCore()
 {
     int total = (int)g_threats.size();
     int pending = 0;
@@ -1288,6 +1322,10 @@ void RefreshThreatSummary()
     /* 汇总：底图模式看不到状态栏，所以同时写一个标签控件；状态栏那一段给非底图模式留着 */
     std::wstring sum = LSW(L"共 ", L"Total ") + WInt(total) +
                        LSW(L" 项 · 待处理 ", L" - pending ") + WInt(pending);
+    /* 7.8.2：结果表有软上限，溢出部分只计数；不写出来等于"悄悄少了几百条" */
+    if (g_threatOverflow > 0)
+        sum += LSW(L" · 另有 ", L" - plus ") + WInt(g_threatOverflow) +
+               LSW(L" 项超出显示上限", L" over the display limit");
     if (g_threatFilter != 0)
         sum += LSW(L" · 已隐藏 ", L" - hidden ") +
                WInt(total - (int)SendMessageW(g_hList, LVM_GETITEMCOUNT, 0, 0));
@@ -1351,8 +1389,57 @@ void RefreshThreatSummary()
     }
 }
 
-/* 处理单条威胁：1 = 隔离，2 = 删除，3 = 排除。参数是 g_threats 的数据下标，
-   不是列表行号（7.5 起两者不再相等）。 */
+/* 7.8.2：汇总刷新节流。
+   扫描/批量处置期间每加一行都会重拼一遍字符串、改两三次控件文本，
+   上千行命中时这些刷新本身就成了卡顿源。这里合并成 150ms 一次，
+   收尾时由 FlushThreatSummary 补最后一帧（数字保证是最终值）。 */
+void FlushThreatSummary()
+{
+    s_sumPending = false;
+    if (s_sumTimer) { KillTimer(g_hMain, TMR_SUMFLUSH); s_sumTimer = 0; }
+    RefreshThreatSummaryCore();
+}
+
+void RefreshThreatSummary()
+{
+    if (!g_hMain || s_sumRebuild || g_threatBatch || g_scan.running)
+    {
+        if (!g_hMain) { RefreshThreatSummaryCore(); return; }
+        s_sumPending = true;
+        if (!s_sumTimer) s_sumTimer = SetTimer(g_hMain, TMR_SUMFLUSH, 150, NULL);
+        return;
+    }
+    FlushThreatSummary();
+}
+
+/* 7.8.2：结果表软上限。全盘扫描碰到大量样本（或用户扫一整个恶意样本目录）时，
+   g_threats / 列表行数以前是无界的，内存和每次汇总的成本都跟着命中数线性涨。
+   超过上限只累计计数，由汇总条写明"另有 N 项超出显示上限"。 */
+#define kThreatMax 20000
+int g_threatOverflow = 0;
+
+bool AddThreatItem(const ThreatItem& t, int* outIndex)
+{
+    if (outIndex) *outIndex = -1;
+    if ((int)g_threats.size() >= kThreatMax)
+    {
+        g_threatOverflow++;
+        if (g_threatOverflow == 1 || g_threatOverflow % 500 == 0)
+            LogLine(LSW(L"[注意] 查杀结果已达显示上限 ", L"[Note] result list reached its display limit ")
+                    + WInt(kThreatMax) + LSW(L" 条，另有 ", L" rows; extra ")
+                    + WInt(g_threatOverflow) + LSW(L" 项只计数不再列入（可用「导出 CSV」前的清理或分目录扫描缩小范围）",
+                                                   L" findings are counted only"));
+        RefreshThreatSummary();
+        return false;
+    }
+    g_threats.push_back(t);
+    int idx = (int)g_threats.size() - 1;
+    AddThreatRow(g_threats[idx], idx);
+    if (outIndex) *outIndex = idx;
+    return true;
+}
+
+int ThreatOverflowCount() { return g_threatOverflow; }
 static void ApplyOneThreat(HWND h, int idx, int act)
 {
     if (idx < 0 || idx >= (int)g_threats.size()) return;
@@ -1865,6 +1952,22 @@ static int TrayCalcState()
 
     g_trayWantTick = 0;
     g_trayRtfail = 0;
+
+    /* 7.8.2：线程还在跑、clamd 却已经不通了 —— 这正是"图标绿着、其实没在防护"。
+       10 秒内的抖动仍算绿（重连/瞬时拥塞不闪图标），超过就转"引擎异常"态（3），
+       tooltip 明确写"正在重连"，同时由 RtEngineWatchdog 在 60 秒内自愈。 */
+    if (!RtEngineReady())
+    {
+        if (!en) return 0;
+        if (!g_trayWantTick)
+        {
+            g_trayWantTick = GetTickCount();
+            if (!g_trayWantTick) g_trayWantTick = 1;
+        }
+        if ((DWORD)(GetTickCount() - g_trayWantTick) > 10000) return 3;
+        return 1;
+    }
+    g_trayWantTick = 0;
     return 1;                                         /* 正常防护 → 绿 */
 }
 
@@ -1872,7 +1975,7 @@ static HICON TrayIconForState(int st)
 {
     if (st == 1 && g_hIconOn)    return g_hIconOn;
     if (st == 2 && g_hIconAlert) return g_hIconAlert;
-    return g_hIconSmall;
+    return g_hIconSmall;          /* 0 = 未开启，3 = 引擎异常（同一张"非绿"图标） */
 }
 
 static std::wstring TrayTipForState(int st)
@@ -1890,6 +1993,10 @@ static std::wstring TrayTipForState(int st)
         int p = TrayPendingThreats();
         tip += LS(L"  —  发现威胁", L"  -  threat found");
         if (p > 0) tip += LS(L"（", L" (") + WInt(p) + LS(L" 项待处理）", L" pending)");
+    }
+    else if (st == 3)
+    {
+        tip += LS(L"  —  防护引擎未就绪，正在自动重连…", L"  -  engine unavailable, reconnecting...");
     }
     return tip;
 }
@@ -5491,6 +5598,49 @@ static void CheckScheduled()
     else ScanQuick();
 }
 
+/* 7.8.2：实时防护看门狗。
+   以前 clamd 挂掉（崩了/被杀/端口被占）只在结果列表和气泡里报一次，监视线程
+   和扫描线程都还活着 → RtIsActive() 恒真 → 之后每个文件都被"引擎不可用"跳过，
+   托盘却一直绿着。用户以为在防护，实际整段会话一个文件都没扫。
+   现在每秒检查一次：引擎连续 60 秒不可用就自动重连，最多 3 次，之后明确提示。 */
+static void RtEngineWatchdog()
+{
+    static DWORD s_downSince = 0;
+    static int   s_retry = 0;
+    static bool  s_gaveUp = false;
+
+    if (!g_cfg.rtEnabled || g_exiting || !RtIsActive() || RtEngineReady() || RtStarting())
+    {
+        s_downSince = 0;
+        s_retry = 0;
+        s_gaveUp = false;
+        return;
+    }
+    DWORD now = GetTickCount();
+    if (!s_downSince) { s_downSince = now; return; }
+    if ((DWORD)(now - s_downSince) < 60000) return;
+    s_downSince = now;
+
+    if (s_gaveUp) return;
+    if (s_retry >= 3)
+    {
+        s_gaveUp = true;
+        LogLine(LS(L"[实时][错误] 防护引擎连续 3 次重连失败，实时防护已暂停。"
+                   L"请检查病毒库目录与 3310 端口，或手动关闭再打开实时防护。",
+                   L"[RT][Error] Engine reconnect failed 3 times; real-time protection is paused. "
+                   L"Check the database folder / port 3310, or toggle real-time protection."));
+        TrayBalloon(LS(L"实时防护已暂停", L"Real-time protection paused"),
+                    LS(L"防护引擎多次重连失败，请手动关闭再打开实时防护", L"Engine reconnect failed, please toggle real-time protection"),
+                    NIIF_ERROR, -1);
+        TrayApplyState(false);
+        return;
+    }
+    s_retry++;
+    LogLine(LSW(L"[实时] 检测到防护引擎不可用，自动重连（第 ", L"[RT] engine unavailable, reconnecting (")
+            + WInt(s_retry) + LSW(L"/3 次）", L"/3)"));
+    RtRestartAsync();
+}
+
 /* ==================================================================
    命令处理
    ================================================================== */
@@ -6038,6 +6188,196 @@ static void FocusThreatRow(int row)
 
     LogLine(LS(L"[实时] 已从气泡跳转到查杀记录第 ", L"[RT] jumped from balloon to result row ")
             + WInt(lvRow + 1) + LS(L" 行", L""));
+}
+
+/* ==================================================================
+   定时器分发（7.8.2：从 WndProc 的 case WM_TIMER 里抽出来）
+   ------------------------------------------------------------------
+   以前全部挤在一个 case 里、用 if (wp == N) 串联，10~17 号那几个分支的缩进
+   和大括号层级跟实际语义对不上（能编译，但读起来像错的），加一个定时器很容易
+   挂错分支。现在按 TMR_* 常量分派，一个分支只做一件事。
+   ================================================================== */
+static void OnTimerTick(HWND h, WPARAM wp)
+{
+    switch (wp)
+    {
+    case TMR_MAIN:
+    {
+        /* 7.3：每秒校正一次托盘图标。实时防护被停掉、威胁处理完、命中保持期满，
+           都靠这里回到正确的颜色，不依赖事件是否齐全 */
+        TrayApplyState(false);
+        RtKickDeferred();      /* 7.4：扫描结束就补上先前被推迟的"开启实时防护" */
+        /* 频繁开关时 RtRestart 内部会撞竞态（BOOT 线程还在收尾，新的开启请求被折叠），
+           结果是"配置里开着、线程却没跑"。这里每 20 秒补一枪，最多补两次。
+           7.4：启动线程还在跑（正在载库）时不补，扫描进行中也不补 —— 载库和扫描同时
+           抢盘会把两边都拖慢，等扫描结束由 RtKickDeferred 接上 */
+        if (g_cfg.rtEnabled && !RtIsActive() && !RtStarting() && !g_scan.running &&
+            !g_trayRtfail && g_trayRetry < 2 &&
+            g_trayWantTick && (DWORD)(GetTickCount() - g_trayWantTick) > 45000)
+        {
+            g_trayRetry++;
+            g_trayWantTick = GetTickCount();
+            LogLine(LSW(L"[托盘] 实时防护迟迟未起来，第 ", L"[Tray] RT not running, retry ") +
+                    WInt(g_trayRetry) + LSW(L" 次重启", L" restart"));
+            RtRestartAsync();
+        }
+        if (RtIsActive() || !g_cfg.rtEnabled) g_trayRetry = 0;
+        if (g_trayVerifyAt && (long)(GetTickCount() - g_trayVerifyAt) >= 0)
+        {
+            g_trayVerifyAt = 0;
+            TrayApplyState(true);          /* 状态已定，再刷一遍图标 */
+        }
+
+        /* 7.8.2：引擎挂了要自己拉回来（以前只有用户手动关开才恢复） */
+        RtEngineWatchdog();
+
+        if (g_scan.running)
+        {
+            if (!StatusHoldActive())
+                SetStatusPart(0, RunningStatusLine());
+            /* 7.6.8：在线升级长时间没有新输出 → 进度条切成"不确定"流动条；
+               有新输出时 RefreshUpdateProgressUi 会切回百分比条 */
+            if (g_scan.mode == 5 && !g_silentJob && g_scan.updTick &&
+                (DWORD)(GetTickCount() - g_scan.updTick) > 15000)
+                UpdBarSetMarquee();
+        }
+        CheckScheduled();
+        return;
+    }
+
+    case TMR_HOVER:
+    {
+        /* 调试开关：设置环境变量 CLAMV_FORCE_BADGE_HOVER 可强制徽章进入悬停态（离屏核对用） */
+        static int s_forceBadge = -1;
+        if (s_forceBadge < 0)
+            s_forceBadge = (GetEnvironmentVariableW(L"CLAMV_FORCE_BADGE_HOVER", NULL, 0) > 0) ? 1 : 0;
+        if (s_forceBadge && !g_badgeHover)
+        {
+            g_badgeHover = true;
+            RECT u;
+            BadgeDirtyRect(&u);
+            InvalidateRect(h, &u, FALSE);
+        }
+        /* 调试开关：CLAMV_FORCE_MENU_HOVER=0..5 强制某个菜单项进入悬停态（离屏核对用） */
+        static int s_forceMenu = -2;
+        if (s_forceMenu == -2)
+        {
+            wchar_t buf[16];
+            s_forceMenu = -1;
+            if (GetEnvironmentVariableW(L"CLAMV_FORCE_MENU_HOVER", buf, 16) > 0)
+            {
+                int idx = _wtoi(buf);
+                if (idx >= 0 && idx <= 5) s_forceMenu = idx;
+            }
+        }
+        if (s_forceMenu >= 0 && g_menuHot != s_forceMenu)
+        {
+            g_menuHot = s_forceMenu;
+            RECT u;
+            MenuDirtyRect(g_menuHot, &u);
+            InvalidateRect(h, &u, FALSE);
+        }
+        UpdateHoverByCursor();
+        return;
+    }
+
+    case TMR_ANIM:
+        if (s_spinOn)
+        {
+            s_spinAngle += 9;
+            if (s_spinAngle >= 360) s_spinAngle -= 360;
+            RECT sr = SpinRect();
+            InflateRect(&sr, 2, 2);
+            InvalidateRect(h, &sr, FALSE);
+        }
+        if (s_updOn)
+        {
+            s_updPhase++;
+            if (s_updPhase >= UPD_CYCLE) s_updPhase -= UPD_CYCLE;
+            RECT ur = UpdRect();
+            InflateRect(&ur, 2, 2);
+            InvalidateRect(h, &ur, FALSE);
+        }
+        return;
+
+    case TMR_TABHOVER:
+        if (!TabHoverTick()) KillTimer(h, TMR_TABHOVER);
+        return;
+
+    case TMR_SUMFLUSH:
+        if (s_sumTimer) KillTimer(h, TMR_SUMFLUSH);
+        s_sumTimer = 0;
+        FlushThreatSummary();
+        return;
+
+    case TMR_FIRSTSHOW:
+        /* 唤出后的一次性自愈：900ms 再整窗校一次，补偿首帧快照可能的缺项 */
+        KillTimer(h, TMR_FIRSTSHOW);
+        /* 7.6.6：揭示前整帧已画完，这里不再整窗重绘（那会二次刷新、带来闪动）。
+           只留一次诊断采样，便于核实"揭示后 900ms 内有没有东西还被补画"。 */
+        DiagDump(L"900ms 检查");
+        return;
+
+    case TMR_RT_DELAY:
+        /* 启动后的实时防护延时到点（10 秒）：这时界面早已就绪，再把 clamd 拉起来 */
+        KillTimer(g_hHost, TMR_RT_DELAY);
+        if (g_cfg.rtEnabled && !g_exiting && !RtIsActive())
+        {
+            LogLine(LS(L"[实时] 启动延时结束，开始拉起实时防护", L"[RT] startup delay elapsed, starting real-time protection"));
+            RtRestartAsync();
+        }
+        return;
+
+    case TMR_MEMSCHED:
+        MemSchedTick(h);       /* 定时内存巡检到点 */
+        return;
+
+    case TMR_DBG_SETTINGS:
+        /* 调试开关：CLAMV_OPEN_SETTINGS=1 启动后自动打开设置窗口（离屏核对用） */
+        KillTimer(h, TMR_DBG_SETTINGS);
+        SendMessageW(h, WM_COMMAND, IDM_TOOL_SETTINGS, 0);
+        return;
+
+    case TMR_DBG_THREATDLG:
+        /* 调试开关：CLAMV_THREAT_DLG=1 自动弹出处置对话框；CLAMV_EXCL_TEST=1 直接做一次"排除" */
+        KillTimer(h, TMR_DBG_THREATDLG);
+        if (!g_threats.empty())
+        {
+            if (GetEnvironmentVariableW(L"CLAMV_EXCL_TEST", NULL, 0) > 0)
+            {
+                LogLine(L"[调试] 自动执行一次“排除此文件”（CLAMV_EXCL_TEST）");
+                ApplyOneThreat(h, 0, 3);
+            }
+            else
+            {
+                LogLine(L"[调试] 自动打开威胁处置对话框（CLAMV_THREAT_DLG）");
+                ShowThreatDialogForIndex(h, 0);
+            }
+        }
+        return;
+
+    case TMR_DBG_QUAR:
+        /* 调试开关：CLAMV_OPEN_QUAR=1 启动后自动打开隔离区（离屏核对用） */
+        KillTimer(h, TMR_DBG_QUAR);
+        SendMessageW(h, WM_COMMAND, IDM_QUAR_OPEN, 0);
+        return;
+
+    case TMR_DBG_CONF:
+        /* 调试开关：CLAMV_OPEN_CONF=1 启动后自动打开升级配置（离屏核对用） */
+        KillTimer(h, TMR_DBG_CONF);
+        SendMessageW(h, WM_COMMAND, IDM_UPD_CONF, 0);
+        return;
+
+    case TMR_DBG_CSV:
+        /* 调试开关：CLAMV_CSV_TEST 已指定导出路径，这里自动导一次 */
+        KillTimer(h, TMR_DBG_CSV);
+        LogLine(L"[调试] 自动导出查杀结果 CSV（CLAMV_CSV_TEST）");
+        ExportThreatsCsv(h);
+        return;
+
+    default:
+        return;
+    }
 }
 
 /* ==================================================================
@@ -6654,12 +6994,12 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
             it.src = LS(L"实时监控", L"Real-time");
             it.action = L"";
             it.foundAt = NowString(L"%H:%M:%S");   /* 7.5：发现时间列 */
-            g_threats.push_back(it);
-            AddThreatRow(g_threats[g_threats.size() - 1], (int)g_threats.size() - 1);
+            int hitIdx = -1;
+            AddThreatItem(it, &hitIdx);            /* 7.8.2：软上限；溢出时只计数、无法自动处置该条 */
             LogLine(LS(L"[实时][威胁] ", L"[RT][Threat] ") + ev->name + L"  " + ev->file);
             /* 设置里选了"自动隔离/自动删除"才动手；默认"只提示"，等用户自己点 */
-            if (g_cfg.rtAction == 1 || g_cfg.rtAction == 2)
-                ApplyOneThreat(h, (int)g_threats.size() - 1, g_cfg.rtAction);
+            if (hitIdx >= 0 && (g_cfg.rtAction == 1 || g_cfg.rtAction == 2))
+                ApplyOneThreat(h, hitIdx, g_cfg.rtAction);
 
             /* 气泡：5 秒内只弹一次，多条合并成"等 N 项" */
             static DWORD s_lastBalloon = 0;
@@ -6741,181 +7081,7 @@ static LRESULT CALLBACK WndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp)
     }
 
     case WM_TIMER:
-        /* 7.3：每秒校正一次托盘图标。实时防护被停掉、威胁处理完、命中保持期满，
-           都靠这里回到正确的颜色，不依赖事件是否齐全 */
-        if (wp == 1)
-        {
-            TrayApplyState(false);
-            RtKickDeferred();      /* 7.4：扫描结束就补上先前被推迟的"开启实时防护" */
-            /* 频繁开关时 RtRestart 内部会撞竞态（BOOT 线程还在收尾，新的开启请求被折叠），
-               结果是"配置里开着、线程却没跑"。这里每 20 秒补一枪，最多补两次。
-               7.4：启动线程还在跑（正在载库）时不补，扫描进行中也不补 —— 载库和扫描同时
-               抢盘会把两边都拖慢，等扫描结束由 RtKickDeferred 接上 */
-            if (g_cfg.rtEnabled && !RtIsActive() && !RtStarting() && !g_scan.running &&
-                !g_trayRtfail && g_trayRetry < 2 &&
-                g_trayWantTick && (DWORD)(GetTickCount() - g_trayWantTick) > 45000)
-            {
-                g_trayRetry++;
-                g_trayWantTick = GetTickCount();
-                LogLine(LSW(L"[托盘] 实时防护迟迟未起来，第 ", L"[Tray] RT not running, retry ") +
-                        WInt(g_trayRetry) + LSW(L" 次重启", L" restart"));
-                RtRestartAsync();
-            }
-            if (RtIsActive() || !g_cfg.rtEnabled) g_trayRetry = 0;
-            if (g_trayVerifyAt && (long)(GetTickCount() - g_trayVerifyAt) >= 0)
-            {
-                g_trayVerifyAt = 0;
-                TrayApplyState(true);          /* 状态已定，再刷一遍图标 */
-            }
-        }
-        if (wp == 3)
-        {
-            if (s_spinOn)
-            {
-                s_spinAngle += 9;
-                if (s_spinAngle >= 360) s_spinAngle -= 360;
-                RECT sr = SpinRect();
-                InflateRect(&sr, 2, 2);
-                InvalidateRect(h, &sr, FALSE);
-            }
-            if (s_updOn)
-            {
-                s_updPhase++;
-                if (s_updPhase >= UPD_CYCLE) s_updPhase -= UPD_CYCLE;
-                RECT ur = UpdRect();
-                InflateRect(&ur, 2, 2);
-                InvalidateRect(h, &ur, FALSE);
-            }
-            return 0;
-        }
-        if (wp == 14)
-        {
-            /* 调试开关：CLAMV_THREAT_DLG=1 自动弹出处置对话框；CLAMV_EXCL_TEST=1 直接做一次"排除" */
-            KillTimer(h, 14);
-            if (!g_threats.empty())
-            {
-                if (GetEnvironmentVariableW(L"CLAMV_EXCL_TEST", NULL, 0) > 0)
-                {
-                    LogLine(L"[调试] 自动执行一次“排除此文件”（CLAMV_EXCL_TEST）");
-                    ApplyOneThreat(h, 0, 3);
-                }
-                else
-                {
-                    LogLine(L"[调试] 自动打开威胁处置对话框（CLAMV_THREAT_DLG）");
-                    ShowThreatDialogForIndex(h, 0);
-                }
-            }
-            return 0;
-        }
-        if (wp == 10)
-        {
-            /* 调试开关：CLAMV_OPEN_SETTINGS=1 启动后自动打开设置窗口（离屏核对用） */
-            KillTimer(h, 10);
-            SendMessageW(h, WM_COMMAND, IDM_TOOL_SETTINGS, 0);
-        return 0;
-    }
-    if (wp == 15)
-    {
-        /* 调试开关：CLAMV_OPEN_QUAR=1 启动后自动打开隔离区（离屏核对用） */
-        KillTimer(h, 15);
-        SendMessageW(h, WM_COMMAND, IDM_QUAR_OPEN, 0);
-            return 0;
-        }
-        if (wp == 16)
-        {
-            /* 调试开关：CLAMV_OPEN_CONF=1 启动后自动打开升级配置（离屏核对用） */
-            KillTimer(h, 16);
-            SendMessageW(h, WM_COMMAND, IDM_UPD_CONF, 0);
-            return 0;
-        }
-        if (wp == 17)
-        {
-            /* 调试开关：CLAMV_CSV_TEST 已指定导出路径，这里自动导一次 */
-            KillTimer(h, 17);
-            LogLine(L"[调试] 自动导出查杀结果 CSV（CLAMV_CSV_TEST）");
-            ExportThreatsCsv(h);
-            return 0;
-        }
-        if (wp == 2)
-        {
-            /* 调试开关：设置环境变量 CLAMV_FORCE_BADGE_HOVER 可强制徽章进入悬停态（离屏核对用） */
-            static int s_forceBadge = -1;
-            if (s_forceBadge < 0)
-                s_forceBadge = (GetEnvironmentVariableW(L"CLAMV_FORCE_BADGE_HOVER", NULL, 0) > 0) ? 1 : 0;
-            if (s_forceBadge && !g_badgeHover)
-            {
-                g_badgeHover = true;
-                RECT u;
-                BadgeDirtyRect(&u);
-                InvalidateRect(h, &u, FALSE);
-            }
-            /* 调试开关：CLAMV_FORCE_MENU_HOVER=0..5 强制某个菜单项进入悬停态（离屏核对用） */
-            static int s_forceMenu = -2;
-            if (s_forceMenu == -2)
-            {
-                wchar_t buf[16];
-                s_forceMenu = -1;
-                if (GetEnvironmentVariableW(L"CLAMV_FORCE_MENU_HOVER", buf, 16) > 0)
-                {
-                    int idx = _wtoi(buf);
-                    if (idx >= 0 && idx <= 5) s_forceMenu = idx;
-                }
-            }
-            if (s_forceMenu >= 0 && g_menuHot != s_forceMenu)
-            {
-                g_menuHot = s_forceMenu;
-                RECT u;
-                MenuDirtyRect(g_menuHot, &u);
-                InvalidateRect(h, &u, FALSE);
-            }
-            UpdateHoverByCursor();
-            return 0;
-        }
-        if (wp == 4)
-        {
-            if (!TabHoverTick()) KillTimer(h, 4);
-            return 0;
-        }
-        if (wp == 1)
-        {
-            if (g_scan.running)
-            {
-                if (!StatusHoldActive())
-                    SetStatusPart(0, RunningStatusLine());
-                /* 7.6.8：在线升级长时间没有新输出 → 进度条切成"不确定"流动条；
-                   有新输出时 RefreshUpdateProgressUi 会切回百分比条 */
-                if (g_scan.mode == 5 && !g_silentJob && g_scan.updTick &&
-                    (DWORD)(GetTickCount() - g_scan.updTick) > 15000)
-                    UpdBarSetMarquee();
-            }
-            CheckScheduled();
-        }
-        if (wp == 13)
-        {
-            /* 唤出后的一次性自愈：900ms 再整窗校一次，补偿首帧快照可能的缺项 */
-            KillTimer(h, 13);
-            /* 7.6.6：揭示前整帧已画完，这里不再整窗重绘（那会二次刷新、带来闪动）。
-               只留一次诊断采样，便于核实"揭示后 900ms 内有没有东西还被补画"。 */
-            DiagDump(L"900ms 检查");
-            return 0;
-        }
-        if (wp == 11)
-        {
-            /* 启动后的实时防护延时到点（10 秒）：这时界面早已就绪，再把 clamd 拉起来 */
-            KillTimer(g_hHost, 11);
-            if (g_cfg.rtEnabled && !g_exiting && !RtIsActive())
-            {
-                LogLine(LS(L"[实时] 启动延时结束，开始拉起实时防护", L"[RT] startup delay elapsed, starting real-time protection"));
-                RtRestartAsync();
-            }
-            return 0;
-        }
-        if (wp == 12)
-        {
-            /* 定时内存巡检到点 */
-            MemSchedTick(h);
-            return 0;
-        }
+        OnTimerTick(h, wp);
         return 0;
 
     case WM_CLOSE:

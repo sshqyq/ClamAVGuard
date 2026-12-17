@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 7.6.11  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 7.6.11  -  Antivirus Frontend"
-#define APP_VER     L"7.6.11"
+#define APP_TITLE   L"ClamAV Guard 7.8.2  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 7.8.2  -  Antivirus Frontend"
+#define APP_VER     L"7.8.2"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -336,6 +336,7 @@ extern Settings g_cfg;
 extern bool g_silentJob;   /* 后台静默任务：不弹任何提示窗口 */
 extern ScanStats g_scan;
 extern std::vector<ThreatItem> g_threats;
+extern int g_threatOverflow;      /* 7.8.2：超出显示上限、只计数的条数 */
 extern HWND g_hMain;               /* 主界面：静默启动时为 NULL */
 extern HWND g_hHost;               /* 宿主窗：静默启动时唯一存在的窗口 */
 extern HWND g_hUi;                 /* = g_hMain ? g_hMain : g_hHost，后台消息投这里 */
@@ -466,6 +467,7 @@ void LoadExclusions();              /* 读取清单到 g_cfg.excludeFiles / excl
 void SaveExclusions();              /* 把当前内存中的清单写回专用文件 */
 void LoadSettings();
 void SaveSettings();
+void ClampConfig();               /* 7.8.2：配置钳位唯一入口（加载后 / 保存前） */
 void ApplyAutoStart(bool on);
 bool QueryAutoStart();
 void DetectClamAV(Settings& s);
@@ -572,7 +574,12 @@ int  GetThreatRowCount();
 /* 7.5：列表行号与 g_threats 下标解耦。排序/筛选之后两者不再相等，
    所有"按列表行取数据"的地方必须走这里换回数据下标（取不到返回 -1）。 */
 int  ThreatDataIndex(int lvRow);
-void RefreshThreatSummary();      /* 汇总条 + 空态提示 */
+void RefreshThreatSummary();      /* 汇总条 + 空态提示（扫描/重建期间自动节流） */
+void FlushThreatSummary();        /* 7.8.2：立刻按最终数字刷一次汇总 */
+/* 7.8.2：结果表软上限（20000 条）。返回 false 表示"只计数、没进表"，
+   此时 *outIndex = -1；调用方不要再拿尾部下标去取数据。 */
+bool AddThreatItem(const ThreatItem& t, int* outIndex);
+int  ThreatOverflowCount();
 void RebuildThreatList();         /* 按当前筛选/排序重建列表 */
 /* 7.6.7：批量处置期间抑制逐行刷新，结束时统一重建一次 */
 void BeginThreatBatch();

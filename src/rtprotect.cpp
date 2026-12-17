@@ -14,9 +14,14 @@
 #include <map>
 
 #define RT_WATCH_MAX     16
-#define RT_QUEUE_MAX     256
+#define RT_QUEUE_MAX     512	/* 7.8.2：256→512，批量写入时先兜住一波再丢 */
+#define RT_SCAN_THREADS  2	/* 7.8.2：两个消费者。以前单线程，一个慢文件就把整条队列堵住 */
 #define RT_BUF_SIZE      (64 * 1024)
+#define RT_REPLY_MAX     8192	/* 7.8.2：应答上限 4096→8192，长病毒名不再把尾部 FOUND 截掉 */
 #define RT_PROBE_TIMEOUT 30000
+#define RT_SCAN_MIN_MS   30000	/* 应答基础预算 */
+#define RT_SCAN_MAX_MS   300000	/* 单个文件应答预算上限（5 分钟） */
+#define RT_SETTLE_TRIES  8	/* 落盘稳定探测次数（每次间隔 120ms） */
 #define RT_DEBOUNCE_MS   1000	/* 同一路径 1 秒内的多次事件合并成一次扫描 */
 #define RT_BOOT_JOIN_MS  3000	/* RtStop 等后台启动线程收尾的上限（7.6.7：8s→3s） */
 #define RT_MIN_FREE_MB   1500	/* 起 clamd 前的最低可用物理内存（单实例实测约 960MB） */
@@ -43,6 +48,7 @@ static HANDLE g_rtStopEv  = NULL;
 static HANDLE g_rtWorkEv  = NULL;
 static HANDLE g_rtWatchTh = NULL;
 static HANDLE g_rtScanTh  = NULL;
+static HANDLE g_rtScanTh2 = NULL;	/* 7.8.2：第二个消费者线程 */
 
 /* 启动/重启的单飞控制：同一时刻只允许一个后台启动线程。
    7.4：重复请求不再用"再来一遍"的布尔标记（那个标记存在丢请求的窗口：
@@ -86,6 +92,7 @@ static CRITICAL_SECTION g_rtCs;
 static bool   g_rtCsReady = false;
 static std::deque<std::wstring> g_rtQ;
 static std::map<std::wstring, DWORD> g_rtLastTick;	/* 去抖：path -> 上次入队 tick */
+static std::map<std::wstring, DWORD> g_rtLastTickOld;	/* 7.8.2：上一代去抖表（超阈值时换代，不清空） */
 static int    g_rtDropped = 0;			/* 队列满被丢弃的次数 */
 static RtDir* g_rtDirs[RT_WATCH_MAX];
 static int    g_rtDirCount = 0;
@@ -95,7 +102,8 @@ static LONG   g_rtClamdForeign = 0;       /* 1 = 3310 上的 clamd 不是本进�
 static std::wstring g_rtClamdConf;        /* clamd 配置 */
 static bool   g_rtWsa = false;
 static int    g_rtPort = 3310;
-static std::map<std::wstring, std::wstring> g_rtSeen;  /* path -> size:mtime */
+static std::map<std::wstring, std::wstring> g_rtSeen;     /* path -> size:mtime */
+static std::map<std::wstring, std::wstring> g_rtSeenOld;  /* 7.8.2：上一代去重表 */
 
 /* ------------------------------------------------------------------
    7.6.7：实时防护工作线程的"只读配置快照"
@@ -180,6 +188,49 @@ static void RtDbg(const std::wstring& s)
 }
 
 /* ---------------- 小工具 ---------------- */
+
+/* 7.8.2：实时防护里"用户应该知道"的事件（引擎不可用、扫描没跑完、目录读不到）
+   以前只进 RtDbg（默认关闭），出问题时日志里一个字都没有。这里统一走常规日志，
+   并且 60 秒内最多一条，避免大量文件失败时把日志刷爆。 */
+static void RtImportantLog(const std::wstring& s)
+{
+    static DWORD s_last = 0;
+    DWORD now = GetTickCount();
+    if (s_last && (DWORD)(now - s_last) < 60000) return;
+    s_last = now;
+    LogLine(s);
+}
+
+/* 7.8.2：独占打开探测 —— 写入方还占着文件时必然失败，静态文件一次就能过。
+   用来替代以前"连续两次 200ms 大小不变"的固定等待（静态文件白等 200~1600ms）。 */
+static bool RtCanOpenExclusive(const std::wstring& path)
+{
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, 0, NULL, OPEN_EXISTING,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(h);
+    return true;
+}
+
+/* 7.8.2：扫描失败分成三类。以前只有一句"clamd 没有返回结果"，
+   上层看到字符串里有 clamd 就把整个引擎判死（一次大文件超时 = 本次会话防护全停）。
+     CONN    连不上/中途断开 → 引擎确实不可用
+     TIMEOUT 连上了但预算内没扫完 → 只是这个文件没结论，引擎还好
+     OPENERR 文件打不开（写入方还占着）→ 稍后重试
+   其余（PROTO:xxx）是协议层异常应答。 */
+static bool RtErrIs(const std::wstring& e, const wchar_t* tag)
+{
+    int n = lstrlenW(tag);
+    return (int)e.size() >= n && lstrcmpiW(e.substr(0, n).c_str(), tag) == 0;
+}
+static std::wstring RtErrText(const std::wstring& e)
+{
+    size_t p = e.find(L':');
+    return (p == std::wstring::npos) ? e : e.substr(p + 1);
+}
+static bool RtErrConn(const std::wstring& e)    { return RtErrIs(e, L"CONN"); }
+static bool RtErrTimeout(const std::wstring& e) { return RtErrIs(e, L"TIMEOUT"); }
+static bool RtErrOpen(const std::wstring& e)    { return RtErrIs(e, L"OPENERR"); }
 static std::wstring RtLower(const std::wstring& s)
 {
     std::wstring t = s;
@@ -408,18 +459,24 @@ static bool RtSendAll(SOCKET s, const char* p, int n)
     return true;
 }
 
-/* 读一行应答（clamd 每条命令以 \0 结尾） */
+/* 读一条应答（clamd 每条命令以 \0 结尾）。
+   7.8.2：以前逐字节 recv（一次系统调用读 1 字节），现在一次读 512 字节；
+   上限也放大到 8192 —— 以前 4096 截断会把尾部 "FOUND" 切掉，
+   命中被当成"格式不对"丢掉。 */
 static std::string RtReadReply(SOCKET s)
 {
     std::string out;
-    char c = 0;
+    char buf[512];
     for (;;)
     {
-        int n = recv(s, &c, 1, 0);
+        int n = recv(s, buf, (int)sizeof(buf), 0);
         if (n <= 0) break;
-        if (c == 0) break;
-        out += c;
-        if (out.size() > 4096) break;
+        for (int i = 0; i < n; i++)
+        {
+            if (buf[i] == 0) return out;
+            out += buf[i];
+            if (out.size() >= RT_REPLY_MAX) return out;
+        }
     }
     return out;
 }
@@ -439,8 +496,14 @@ static bool RtPing(DWORD timeoutMs)
 }
 
 /* 用 zINSTREAM 扫一个文件：返回 true 表示扫完且拿到结论
-   verdict 里是病毒名（未命中则为空） */
-static bool RtScanFile(const std::wstring& path, std::wstring& verdict, std::wstring& err)
+   verdict 里是病毒名（未命中则为空）
+   7.8.2：
+     · buf 由调用线程复用（以前每个文件都新分配 64KB）；
+     · 应答超时按文件大小给预算（以前固定 15 秒，压缩包/大安装包必然超时）；
+     · 失败原因带 CONN/TIMEOUT/OPENERR/PROTO 前缀，上层据此区分
+       "引擎挂了" 和 "这个文件没扫完"。 */
+static bool RtScanFile(const std::wstring& path, std::wstring& verdict, std::wstring& err,
+                       std::vector<char>& buf)
 {
     verdict.clear();
     err.clear();
@@ -455,16 +518,25 @@ static bool RtScanFile(const std::wstring& path, std::wstring& verdict, std::wst
         return false;
     }
 
+    /* 先把大小拿到：用它算应答预算（老 SDK 头文件没有 GetFileSizeEx，用 GetFileSize） */
+    unsigned __int64 fsz = 0;
+    {
+        DWORD hi = 0;
+        DWORD lo = GetFileSize(f, &hi);
+        if (!(lo == INVALID_FILE_SIZE && GetLastError() != 0))
+            fsz = ((unsigned __int64)hi << 32) | (unsigned __int64)lo;
+    }
+
     SOCKET s = RtConnect(15000);
     if (s == INVALID_SOCKET)
     {
         CloseHandle(f);
-        err = L"连不上 clamd（127.0.0.1:" + WInt(g_rtPort) + L"）";
+        err = L"CONN:连不上 clamd（127.0.0.1:" + WInt(g_rtPort) + L"）";
         return false;
     }
 
     bool ok = RtSendAll(s, "zINSTREAM\0", 10);
-    std::vector<char> buf(64 * 1024);
+    if (buf.empty()) buf.resize(RT_BUF_SIZE);
     while (ok)
     {
         DWORD got = 0;
@@ -478,12 +550,34 @@ static bool RtScanFile(const std::wstring& path, std::wstring& verdict, std::wst
         if (!RtSendAll(s, (const char*)len, 4) || !RtSendAll(s, &buf[0], (int)got)) { ok = false; break; }
     }
     CloseHandle(f);
-    if (ok) ok = RtSendAll(s, "\0\0\0\0", 4);
+    if (!ok)
+    {
+        closesocket(s);
+        err = L"CONN:上传文件时与 clamd 断开";
+        return false;
+    }
+    ok = RtSendAll(s, "\0\0\0\0", 4);
+    if (!ok)
+    {
+        closesocket(s);
+        err = L"CONN:上传结束时与 clamd 断开";
+        return false;
+    }
 
-    std::string reply;
-    if (ok) reply = RtReadReply(s);
+    /* 等结果的预算：30 秒 + 每 10MB 加 5 秒，上限 5 分钟。
+       压缩包展开后体积可能远超原文件，所以这里只保证"给足时间"，
+       真扫不完也不会把引擎判死，只记一条"未完成扫描"。 */
+    DWORD budget = RT_SCAN_MIN_MS + (DWORD)(fsz / (10ULL * 1024ULL * 1024ULL)) * 5000;
+    if (budget > RT_SCAN_MAX_MS) budget = RT_SCAN_MAX_MS;
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&budget, sizeof(budget));
+
+    std::string reply = RtReadReply(s);
     closesocket(s);
-    if (!ok || reply.empty()) { err = L"clamd 没有返回结果"; return false; }
+    if (reply.empty())
+    {
+        err = L"TIMEOUT:clamd 在 " + WInt((int)(budget / 1000)) + L" 秒内没有返回结果";
+        return false;
+    }
 
     /* stream: <病毒名> FOUND  /  stream: OK */
     std::string body = reply;
@@ -497,7 +591,7 @@ static bool RtScanFile(const std::wstring& path, std::wstring& verdict, std::wst
     }
     else if (body.find("OK") == std::string::npos)
     {
-        err = Utf8ToWide(reply);
+        err = L"PROTO:" + Utf8ToWide(reply);
         return false;
     }
     return true;
@@ -749,7 +843,8 @@ static void RtClamdStop()
 }
 
 /* ---------------- 单文件扫描 ---------------- */
-static void RtProcessFile(const std::wstring& path)
+/* buf 是调用线程自己的 64KB 复用缓冲（7.8.2：以前每个文件都新分配一次） */
+static void RtProcessFile(const std::wstring& path, std::vector<char>& buf)
 {
     if (InterlockedCompareExchange(&g_rtStop, 0, 0)) return;
     if (RtSkipPath(path)) return;
@@ -758,15 +853,17 @@ static void RtProcessFile(const std::wstring& path)
     unsigned __int64 sz = 0;
     if (!FileSizeW(path, &sz)) return;
 
-    /* 等写入结束：连续两次探测大小不变才认为落盘完成（下载中的文件会一直变大） */
-    for (int i = 0; i < 8; i++)
+    /* 等写入结束（7.8.2）：以前是"连续两次 200ms 大小不变"，静态文件也要白等
+       200~1600ms，批量解压/编译时队列直接被拖爆。现在先用"独占打开"探测
+       （写入方还占着文件时必然失败），能独占打开就认为已落盘完成 → 静态文件 0 等待；
+       确实被占用的文件按 120ms 退避重试，最多 8 次（约 1 秒），到点照样去扫。 */
+    for (int i = 0; i < RT_SETTLE_TRIES; i++)
     {
         if (InterlockedCompareExchange(&g_rtStop, 0, 0)) return;
-        Sleep(200);
         unsigned __int64 sz2 = 0;
-        if (!FileSizeW(path, &sz2)) return;
-        if (sz2 == sz) break;
-        sz = sz2;
+        if (FileSizeW(path, &sz2)) sz = sz2;
+        if (sz > 0 && RtCanOpenExclusive(path)) break;
+        Sleep(120);
     }
     if (sz == 0) return;
     int maxMb = 0;
@@ -776,7 +873,10 @@ static void RtProcessFile(const std::wstring& path)
     if (maxMb > 0 && sz > (unsigned __int64)maxMb * 1024ULL * 1024ULL)
         return;
 
-    /* 去重：同一路径 + 同样大小 + 同样修改时间只扫一次 */
+    /* 去重：同一路径 + 同样大小 + 同样修改时间只扫一次。
+       7.8.2：以前超过 4096 条直接 clear()，清空瞬间"扫过的记忆"全丢，
+       同一批文件被重扫，形成周期性 CPU/磁盘尖峰。现在换代：当前表降级成
+       上一代只读用于命中判断，再往下一轮才丢弃。 */
     WIN32_FILE_ATTRIBUTE_DATA fa;
     ZeroMemory(&fa, sizeof(fa));
     std::wstring key;
@@ -784,31 +884,61 @@ static void RtProcessFile(const std::wstring& path)
     {
         key = WInt((int)(sz / 1024)) + L":" +
               WInt((int)(fa.ftLastWriteTime.dwLowDateTime & 0x7FFFFFFF));
-        if (g_rtSeen.size() > 4096) g_rtSeen.clear();
+        if (g_rtSeen.size() > 4096)
+        {
+            if (g_rtSeenOld.size() > 16384) g_rtSeenOld.clear();
+            g_rtSeenOld.swap(g_rtSeen);          /* O(1)：旧表继续当"上一代"参与比对 */
+            g_rtSeen.clear();
+        }
         std::map<std::wstring, std::wstring>::iterator it = g_rtSeen.find(path);
         if (it != g_rtSeen.end() && it->second == key) return;
+        it = g_rtSeenOld.find(path);
+        if (it != g_rtSeenOld.end() && it->second == key) return;
         g_rtSeen[path] = key;
     }
 
-    if (!InterlockedCompareExchange(&g_rtEngineOk, 1, 1)) { RtDbg(L"engine down, skip " + path); return; }
+    if (!InterlockedCompareExchange(&g_rtEngineOk, 1, 1))
+    {
+        /* 引擎确实不通：跳过扫描，但让看门狗（main.cpp）在 60 秒内把它拉回来，
+           这里只留一条限流日志，避免每个文件刷一行 */
+        RtImportantLog(LS(L"[实时][注意] 防护引擎当前不可用，文件暂未扫描：",
+                          L"[RT][note] engine unavailable, file not scanned: ") + path);
+        return;
+    }
 
     std::wstring verdict, err;
     bool ok = false;
     for (int attempt = 0; attempt < 4; attempt++)
     {
         if (attempt) Sleep(350);
-        ok = RtScanFile(path, verdict, err);
+        ok = RtScanFile(path, verdict, err, buf);
         if (ok) break;
         RtDbg(L"scan try " + WInt(attempt) + L" fail: " + err);
-        if (!StartsWithW(err, L"OPENERR")) break;   /* 只有"打不开"才值得重试 */
+        if (!RtErrOpen(err)) break;   /* 只有"打不开"才值得重试 */
     }
     if (!ok)
     {
-        /* 连接层面的失败才报错；单纯"文件被占用"之类不打扰用户 */
-        if (ContainsW(err, L"clamd"))
+        /* 7.8.2：只有连接层失败才算引擎挂了。
+           超时（大文件/压缩包没扫完）以前也带 "clamd" 字样，会把整个引擎判死，
+           结果一个 200MB 文件就让本次会话的实时防护全线静默失效。 */
+        if (RtErrConn(err))
         {
             InterlockedExchange(&g_rtEngineOk, 0);
-            RtPost(RT_EV_ERROR, path, err + L"，实时防护暂停扫描");
+            RtPost(RT_EV_ERROR, path, RtErrText(err) + L"，实时防护暂停扫描");
+            RtImportantLog(LS(L"[实时][错误] 与防护引擎的连接中断：", L"[RT][Error] engine connection lost: ")
+                           + RtErrText(err));
+        }
+        else if (RtErrTimeout(err))
+        {
+            /* 不是命中，也不是 clean：明确记一条"未完成"，别当没事发生 */
+            RtImportantLog(LS(L"[实时][注意] 文件未能在预算内扫完（未计入安全）：",
+                              L"[RT][note] scan did not finish in budget: ")
+                           + path + L"  " + RtErrText(err));
+        }
+        else if (!RtErrOpen(err))
+        {
+            RtImportantLog(LS(L"[实时][注意] 扫描失败：", L"[RT][note] scan failed: ")
+                           + path + L"  " + RtErrText(err));
         }
         return;
     }
@@ -822,6 +952,23 @@ static void RtProcessFile(const std::wstring& path)
 }
 
 /* ---------------- 队列 ---------------- */
+
+/* 7.8.2：队列满时优先保住"更像威胁"的扩展名。以前一律丢最新的，
+   批量解压一结束，队列里可能剩一堆 .txt，而被丢掉的恰好是 .exe。 */
+static bool RtRiskyExt(const std::wstring& path)
+{
+    std::wstring e = RtLower(ExtOf(path));
+    static const wchar_t* risky[] = {
+        L".exe", L".dll", L".scr", L".sys", L".com", L".cpl", L".ocx",
+        L".js", L".jse", L".vbs", L".vbe", L".wsf", L".hta", L".ps1",
+        L".bat", L".cmd", L".lnk", L".docm", L".xlsm", L".pptm",
+        L".jar", L".zip", L".rar", L".7z", L".iso", NULL
+    };
+    for (int i = 0; risky[i]; i++)
+        if (e == risky[i]) return true;
+    return false;
+}
+
 static void RtEnqueue(const std::wstring& path)
 {
     DWORD now = GetTickCount();
@@ -835,7 +982,20 @@ static void RtEnqueue(const std::wstring& path)
         LeaveCriticalSection(&g_rtCs);
         return;
     }
-    if (g_rtLastTick.size() > 8192) g_rtLastTick.clear();
+    /* 7.8.2：超过上限不再 clear()（清空瞬间所有去抖记忆归零，事件风暴重来一遍），
+       改成换代：当前表降级成"上一代"，只读参与判断，下一轮才丢 */
+    if (g_rtLastTick.size() > 8192)
+    {
+        if (g_rtLastTickOld.size() > 16384) g_rtLastTickOld.clear();
+        g_rtLastTickOld.swap(g_rtLastTick);
+        g_rtLastTick.clear();
+    }
+    it = g_rtLastTickOld.find(path);
+    if (it != g_rtLastTickOld.end() && (DWORD)(now - it->second) < RT_DEBOUNCE_MS)
+    {
+        LeaveCriticalSection(&g_rtCs);
+        return;
+    }
     g_rtLastTick[path] = now;
 
     if (g_rtQ.size() < RT_QUEUE_MAX)
@@ -844,9 +1004,29 @@ static void RtEnqueue(const std::wstring& path)
     }
     else
     {
-        /* 队列满：直接丢弃并计数，宁可漏扫也不让内存和 CPU 无限堆积 */
-        g_rtDropped++;
-        if (g_rtDropped % 100 == 1) dropLog = true;
+        /* 队列满：敏感扩展名进来时，从队尾往前找一条"不敏感"的挤掉（只看最后 64 条），
+           其余的仍然丢弃并计数 —— 宁可漏扫也不让内存和 CPU 无限堆积 */
+        bool took = false;
+        if (RtRiskyExt(path))
+        {
+            int n = (int)g_rtQ.size();
+            int from = (n > 64) ? n - 64 : 0;
+            for (int i = n - 1; i >= from; i--)
+            {
+                if (!RtRiskyExt(g_rtQ[i]))
+                {
+                    g_rtQ.erase(g_rtQ.begin() + i);
+                    g_rtQ.push_back(path);
+                    took = true;
+                    break;
+                }
+            }
+        }
+        if (!took)
+        {
+            g_rtDropped++;
+            if (g_rtDropped % 100 == 1) dropLog = true;
+        }
     }
     LeaveCriticalSection(&g_rtCs);
     if (dropLog)
@@ -923,6 +1103,8 @@ static DWORD WINAPI RtDirThread(LPVOID param)
 
 static DWORD WINAPI RtScanThread(LPVOID)
 {
+    /* 7.8.2：每个消费者自带一块 64KB 复用缓冲，不再每个文件新分配 */
+    std::vector<char> buf(RT_BUF_SIZE);
     for (;;)
     {
         if (InterlockedCompareExchange(&g_rtStop, 0, 0)) break;
@@ -939,7 +1121,7 @@ static DWORD WINAPI RtScanThread(LPVOID)
         }
         LeaveCriticalSection(&g_rtCs);
         if (path.empty()) continue;
-        RtProcessFile(path);
+        RtProcessFile(path, buf);
     }
     return 0;
 }
@@ -1063,6 +1245,9 @@ bool RtStart()
         g_rtDirs[i]->th = CreateThread(NULL, 0, RtDirThread, g_rtDirs[i], 0, &tid);
     g_rtWatchTh = NULL;
     g_rtScanTh  = CreateThread(NULL, 0, RtScanThread, NULL, 0, &tid);
+    /* 7.8.2：第二个消费者。单线程时一个 3 秒的压缩包就把整条队列堵住，
+       后面的文件只能等，等不到就丢。 */
+    g_rtScanTh2 = CreateThread(NULL, 0, RtScanThread, NULL, 0, &tid);
     InterlockedExchange(&g_rtActive, 1);
     RtDbg(L"RtStart OK dirCount=" + WInt(g_rtDirCount));
 
@@ -1151,6 +1336,12 @@ void RtStop()
     {
         HANDLE th = g_rtScanTh;
         g_rtScanTh = NULL;
+        if (th) { WaitForSingleObject(th, RtRemain(t0, budget)); CloseHandle(th); }
+    }
+    /* 7.8.2：第二个消费者同样按剩余预算回收 */
+    {
+        HANDLE th = g_rtScanTh2;
+        g_rtScanTh2 = NULL;
         if (th) { WaitForSingleObject(th, RtRemain(t0, budget)); CloseHandle(th); }
     }
 

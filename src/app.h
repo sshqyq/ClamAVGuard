@@ -28,9 +28,9 @@
 #include <vector>
 
 #define APP_NAME    L"ClamAV Guard"
-#define APP_TITLE   L"ClamAV Guard 7.8.4  -  ClamAV 图形前端"
-#define APP_TITLE_EN L"ClamAV Guard 7.8.4  -  Antivirus Frontend"
-#define APP_VER     L"7.8.4"
+#define APP_TITLE   L"ClamAV Guard 7.8.5  -  ClamAV 图形前端"
+#define APP_TITLE_EN L"ClamAV Guard 7.8.5  -  Antivirus Frontend"
+#define APP_VER     L"7.8.5"
 
 /* ---------------- 界面语言 ---------------- */
 #define LANG_ZH  0
@@ -619,6 +619,10 @@ void RtRefreshCfg();
    clamd 在后台线程里载入新库，期间照常用旧库应答扫描请求，
    所以换库不需要停防护。返回 false 表示 clamd 不在/不接受重载。 */
 bool RtReloadDatabase(std::wstring* verOut);
+/* 7.8.5：只问 clamd 当前内存里的库版本（zVERSION 的第二段，几毫秒），
+   不触发重载。用来对账"磁盘上的新库"和"clamd 实际在用的库"是否同一版。
+   verOut 回填纯版本号（如 28213）。返回 false 表示 clamd 不应答/应答看不懂。 */
+bool RtClamdDbVersion(std::wstring* verOut);
 /* 7.8.4：升级在影子目录里做，换库是"改名"，进程若在两次改名之间被强杀，
    下次启动用它把备份目录里的库恢复回来（不做就等于没有病毒库）。 */
 void DbRecoverInterruptedSwap();

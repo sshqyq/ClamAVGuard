@@ -635,6 +635,8 @@ void ScanFiles(const std::vector<std::wstring>& files)
    ================================================================== */
 static int SnapshotDbTotalSigs();
 static std::wstring CurrentDbDateFromHeader();
+static bool ParseDbHeader(const std::wstring& path, std::wstring& ver,
+                          std::wstring& timeStr, long long* epoch, int* sigsOut);
 
 /* ==================================================================
    7.8.4：影子库目录 —— 升级不再动 live 病毒库
@@ -919,6 +921,63 @@ static DbApplyInfo DbApplyStaging()
     }
     DbRemoveTree(bak);
     return r;
+}
+
+/* 7.8.5：磁盘上 daily 库的版本号（clamd 的 zVERSION 报的就是它的版本）。
+   两代文件都在时以 .cld 为准（freshclam 拿到更新是一律写 .cld）。 */
+static std::wstring DbDiskDailyVersion()
+{
+    static const wchar_t* names[2] = { L"daily.cld", L"daily.cvd" };
+    for (int i = 0; i < 2; i++)
+    {
+        std::wstring p = JoinPath(g_cfg.dbDir, names[i]);
+        if (!FileExistsW(p)) continue;
+        std::wstring ver, tm;
+        long long epoch = 0;
+        if (ParseDbHeader(p, ver, tm, &epoch, NULL) && !TrimW(ver).empty()) return TrimW(ver);
+    }
+    return L"";
+}
+
+/* 7.8.5：本次没有换库时，确认 clamd 内存里的库和磁盘是同一版。
+   --------------------------------------------------------------
+   以前只看"换入文件数"：applied==0 就直接跳过重载。但上一次换库之后发的
+   RELOAD 未必真的落地（clamd 忙、应答超时、载入失败都可能），那样磁盘是
+   新库、内存还是旧库；此后每次升级都是"已是最新"，applied 永远 0，
+   这个不一致就再也没人纠正，只能等 clamd 自己的 SelfCheck（默认 600 秒）
+   或重启程序 —— 这中间是"看着在防护、其实用旧签名"的空窗。
+   所以这里问一次 zVERSION（几毫秒，不发 RELOAD），版本不一致才补发一次。
+   返回 true 表示确实补发过重载。 */
+static bool DbReconcileClamdDb(std::wstring& note)
+{
+    note = LS(L"全程未中断（本次无需换库）", L"never interrupted (nothing to swap this time)");
+    std::wstring disk = DbDiskDailyVersion();
+    std::wstring mem;
+    if (disk.empty() || !RtClamdDbVersion(&mem) || mem.empty())
+    {
+        LogLine(LS(L"[实时防护] 无法核对内存库版本（磁盘：", L"[RT] cannot verify in-memory database version (disk: ") +
+                (disk.empty() ? std::wstring(L"-") : disk) + L"）");
+        return false;
+    }
+    if (mem == disk)
+    {
+        LogLine(LS(L"[实时防护] 内存库与磁盘一致（", L"[RT] in-memory database matches disk (") + disk +
+                LS(L"），跳过重载", L"), reload skipped"));
+        return false;
+    }
+
+    LogLine(LS(L"[实时防护] 内存库 ", L"[RT] in-memory database ") + mem + LS(L" ≠ 磁盘 ", L" != disk ") + disk +
+            LS(L"，补发一次重载", L"; reloading to catch up"));
+    DWORD t0 = GetTickCount();
+    std::wstring after;
+    bool ok = RtReloadDatabase(&after);
+    LogLine(LS(L"[实时防护] 补载入", L"[RT] catch-up reload ") +
+            std::wstring(ok ? LS(L"已受理", L"accepted") : LS(L"未被接受", L"not accepted")) +
+            LS(L"（", L" (") + WInt((int)(GetTickCount() - t0)) + LS(L" ms，防护未停）", L" ms, protection never stopped)"));
+    note = ok ? LS(L"全程未中断，已补载入新库", L"never interrupted; missing reload applied")
+              : LS(L"全程未中断（补载入未确认，clamd 自检会在 10 分钟内生效）",
+                   L"never interrupted (catch-up reload unconfirmed; clamd SelfCheck applies it within 10 min)");
+    return true;
 }
 
 /* 进程若在"旧库已挪走、新库还没挪进来"之间被强杀，live 会缺库。
@@ -1492,17 +1551,20 @@ void OnJobFinished(DWORD exitCode)
                 else
                 {
                     if (ap.applied == 0)
-                        rtNote = ap.rtActive
-                            ? LS(L"全程未中断（本次无需换库）", L"never interrupted (nothing to swap this time)")
-                            : LS(L"未开启（新库将在下次开启防护时生效）", L"off (the new database loads when protection is next started)");
+                    {
+                        /* 7.8.5：没换库也要对数 —— 上次的重载可能没落地 */
+                        if (ap.rtActive) DbReconcileClamdDb(rtNote);
+                        else
+                            rtNote = LS(L"未开启（新库将在下次开启防护时生效）", L"off (the new database loads when protection is next started)");
+                    }
                     else if (!ap.rtActive)
                         rtNote = LS(L"未开启（切换到新库，下次开启防护时生效）",
                                     L"off (switched to the new database; active on next start)");
                     else if (ap.reloadOk)
                         rtNote = LS(L"全程未中断，已就地载入新库", L"never interrupted; new database loaded in place");
                     else
-                        rtNote = LS(L"全程未中断（重载未确认，数秒内自动生效）",
-                                    L"never interrupted (reload unconfirmed; effective within seconds)");
+                        rtNote = LS(L"全程未中断（重载未确认，clamd 自检会在 10 分钟内生效）",
+                                    L"never interrupted (reload unconfirmed; clamd SelfCheck applies it within 10 min)");
                 }
             }
             else

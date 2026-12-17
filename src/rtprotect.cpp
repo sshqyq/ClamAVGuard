@@ -558,6 +558,26 @@ bool RtReloadDatabase(std::wstring* verOut)
     return true;
 }
 
+/* 7.8.5：只问版本，不重载。应答形如
+     "ClamAV 1.5.5/28213/Wed Dec 16 14:28:45 2026"
+   第二段就是 clamd 此刻内存里在用的库版本号。 */
+bool RtClamdDbVersion(std::wstring* verOut)
+{
+    if (verOut) verOut->clear();
+    std::string r;
+    if (!RtClamdCommand("zVERSION", r, 1500)) return false;
+    size_t a = r.find('/');
+    if (a == std::string::npos) return false;
+    size_t b = r.find('/', a + 1);
+    std::string v = (b == std::string::npos) ? r.substr(a + 1) : r.substr(a + 1, b - a - 1);
+    while (!v.empty() && (v[v.size() - 1] == '\r' || v[v.size() - 1] == '\n' ||
+                          v[v.size() - 1] == ' ' || v[v.size() - 1] == '\0'))
+        v.erase(v.size() - 1);
+    if (v.empty()) return false;
+    if (verOut) *verOut = AutoWiden(v);
+    return true;
+}
+
 /* 用 zINSTREAM 扫一个文件：返回 true 表示扫完且拿到结论
    verdict 里是病毒名（未命中则为空）
    7.8.2：

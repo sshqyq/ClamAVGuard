@@ -3062,10 +3062,76 @@ static void HoverForceRescan()
     s_hoverForce = true;
 }
 
+/* 光标此刻是不是落在主窗口的顶层窗口上。
+   悬停检测原来是"光标在控件的屏幕矩形里就算悬停"，没管这个矩形上面
+   有没有盖着别的窗口 —— 弹出设置/扫描/提示框时，鼠标在弹窗上移动，
+   底下主界面的行按钮和页签照样跟着亮。8.2.3 起加这一道判断：
+   顶层窗口不是主窗，就当"什么都没悬停"。 */
+static bool CursorOnMainWindow(const POINT& pt)
+{
+    if (!g_hMain || !IsWindow(g_hMain) || !IsWindowVisible(g_hMain)) return false;
+    HWND w = WindowFromPoint(pt);
+    if (!w) return false;
+    HWND root = GetAncestor(w, GA_ROOT);
+    if (!root) return false;
+    if (root == g_hMain) return true;
+    return root == GetAncestor(g_hMain, GA_ROOT);
+}
+
+/* 把主界面所有悬停态清掉（弹窗盖上来 / 光标离开主窗时调用） */
+static void HoverClearAll()
+{
+    if (g_hoverRow)
+    {
+        HWND oldH = g_hoverRow;
+        g_hoverRow = 0;
+        if (IsWindow(oldH)) InvalidateRect(oldH, NULL, FALSE);
+    }
+    if (g_tabHover >= 0)
+    {
+        int old = g_tabHover;
+        g_tabHover = -1;
+        for (int i = 0; i < 3; i++) { g_tabFade[i] = 0.f; g_tabSweep[i] = 0.f; g_tabHold[i] = 0; }
+        if (old < 3 && g_hTab[old] && IsWindow(g_hTab[old]))
+            InvalidateRect(g_hTab[old], NULL, FALSE);
+    }
+    if (g_bigHover)
+    {
+        g_bigHover = false;
+        if (g_hBig && IsWindow(g_hBig)) InvalidateRect(g_hBig, NULL, FALSE);
+    }
+    if (g_capHover)
+    {
+        int oldBtn = g_capHover;
+        g_capHover = 0;
+        if (g_hMain && IsWindow(g_hMain))
+        {
+            RECT cr;
+            CapBtnRect(oldBtn, &cr);
+            InflateRect(&cr, DK(16), DKY(16));
+            InvalidateRect(g_hMain, &cr, FALSE);
+        }
+    }
+}
+
 static void UpdateHoverByCursor(){
     POINT pt;
     pt.x = 0; pt.y = 0;
     if (!GetCursorPos(&pt)) return;
+
+    /* 光标不在主窗口上（被弹窗遮住 / 跑到别的程序上）：直接清悬停，别去问控件矩形 */
+    if (!CursorOnMainWindow(pt))
+    {
+        if (!s_hoverValid || s_hoverForce || pt.x != s_hoverLastPt.x || pt.y != s_hoverLastPt.y)
+        {
+            s_hoverLastPt = pt;
+            s_hoverValid = true;
+            s_hoverForce = false;
+            s_hoverIdle = 0;
+            HoverClearAll();
+        }
+        return;
+    }
 
     /* 每 80ms 一次的悬停检测：鼠标没动时不必把 6 个行按钮 + 3 个页签 + 大按钮的
        屏幕矩形重新问一遍（每次十几趟内核调用）。位置没变就直接沿用上次结果；
@@ -5655,6 +5721,19 @@ static void SwBar(HDC hdc, const RECT& bar, int pct, COLORREF fill)
     DeleteObject(fb);
 }
 
+/* 载库阶段的估计进度：只跟"进程启动到现在多久"有关，单调递增、95% 封顶。
+   t/(t+1200) 的形状是"开头快、越往后越慢"，正好对应戴库那几秒的观感
+   （1 秒≈43%，2 秒≈59%，3 秒≈68%，5 秒≈78%，10 秒≈85%）。 */
+static int SwLoadPct(DWORD ms)
+{
+    int t = (int)ms;
+    if (t < 0) t = 0;
+    int p = (t * 95) / (t + 1200);
+    if (p > 95) p = 95;
+    if (p < 2 && t > 80) p = 2;     /* 前 80ms 只显示 0%，避免刚开窗就跳数 */
+    return p;
+}
+
 static std::wstring SwStageLabel(int i)
 {
     if (i == 0) return LS(L"检查扫描引擎", L"Check the scan engine");
@@ -5779,7 +5858,14 @@ static void SwPaint(HDC hdc, const RECT& rc)
             {
                 st = (g_scan.loadMs > 0) ? 1 : 3;
                 if (st == 1) note = LS(L"用时 ", L"in ") + FormatDuration(g_scan.loadMs / 1000);
-                else note = LS(L"读取中…", L"loading...");
+                else
+                {
+                    /* 8.2.3：戴库这一段 clamscan 不报进度，一直挂"读取中…"看着像死机。
+                       这里按启动到现在的时间给一条只涨不退回的估计值（95% 封顶，
+                       真加载完就直接跳到"用时 xx"），窗口每 400ms 重绘一次，数字会动。 */
+                    DWORD el = GetTickCount() - g_scan.startTick;
+                    note = LS(L"读取中… ", L"loading... ") + WInt(SwLoadPct(el)) + L"%";
+                }
             }
             else if (i == 2)
             {

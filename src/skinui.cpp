@@ -608,6 +608,17 @@ void SkinPaintEnd(HWND h)
     ReleaseDC(h, sc);
 }
 
+/* 8.2.2 补：把缓冲贴到调用方给的 DC（WM_PAINT 里的 BeginPaint DC）。
+   BeginPaint 的 DC 带着"只更新区 + 排除子窗口"的裁剪区，贴图不会盖住
+   输入框/列表这些子窗口；以前整幅 BitBlt 到 GetDC，子窗口被偶发覆盖，
+   要等鼠标移进去触发重绘才现出来。 */
+void SkinPaintEndTo(HWND h, HDC target)
+{
+    SkinBuf* b = (SkinBuf*)GetPropW(h, kBufProp);
+    if (!b || !b->dc || !target) return;
+    BitBlt(target, 0, 0, b->w, b->h, b->dc, 0, 0, SRCCOPY);
+}
+
 void SkinPaintFree(HWND h)
 {
     SkinBuf* b = (SkinBuf*)GetPropW(h, kBufProp);

@@ -224,10 +224,9 @@ static bool SkinShellMsg(HWND h, UINT msg, WPARAM wp, LPARAM lp, LRESULT* res,
     {
         PAINTSTRUCT ps;
         HDC dc0 = BeginPaint(h, &ps);
-        (void)dc0;
         HDC dc = SkinPaintBegin(h);
         SkinShellPaint(h, dc, icon, title, deco);
-        SkinPaintEnd(h);
+        SkinPaintEndTo(h, dc0);          /* 走 BeginPaint 的裁剪区，子窗口不会被盖住 */
         EndPaint(h, &ps);
         return true;
     }
@@ -556,7 +555,12 @@ static void SettingsShowPage(int page)
     {
         BOOL show = (p == page);
         for (size_t i = 0; i < g_pgCtl[p].size(); i++)
+        {
             ShowWindow(g_pgCtl[p][i], show ? SW_SHOW : SW_HIDE);
+            /* 刚亮出来的控件先请它重画一遍：只 ShowWindow 的话，输入框/列表框
+               偶尔会等鼠标移进去才现出来（父窗口的贴图盖过一次，它自己没人叫重绘） */
+            if (show) InvalidateRect(g_pgCtl[p][i], NULL, TRUE);
+        }
     }
 }
 
@@ -721,7 +725,10 @@ static void MgrShowPage(int page)
     {
         BOOL show = (p == page) ? TRUE : FALSE;
         for (size_t i = 0; i < g_mgrPg[p].size(); i++)
+        {
             ShowWindow(g_mgrPg[p][i], show ? SW_SHOW : SW_HIDE);
+            if (show) InvalidateRect(g_mgrPg[p][i], NULL, TRUE);
+        }
     }
 }
 
@@ -2485,8 +2492,16 @@ static void ConfShowPage(ConfUi* u, int page)
 {
     if (!u) return;
     u->page = page;
-    for (int i = 0; i < u->n1; i++) ShowWindow(u->p1[i], page == 0 ? SW_SHOW : SW_HIDE);
-    for (int i = 0; i < u->n2; i++) ShowWindow(u->p2[i], page == 1 ? SW_SHOW : SW_HIDE);
+    for (int i = 0; i < u->n1; i++)
+    {
+        ShowWindow(u->p1[i], page == 0 ? SW_SHOW : SW_HIDE);
+        if (page == 0) InvalidateRect(u->p1[i], NULL, TRUE);
+    }
+    for (int i = 0; i < u->n2; i++)
+    {
+        ShowWindow(u->p2[i], page == 1 ? SW_SHOW : SW_HIDE);
+        if (page == 1) InvalidateRect(u->p2[i], NULL, TRUE);
+    }
 }
 
 static void ConfTabNames(const wchar_t* out[2])
